@@ -1,194 +1,156 @@
-//! The layer that makes compute backends swappable: CPU (default), Metal GPU,
-//! ANE — and future ones (CUDA, ROCm).
-//!
-//! The split is two-level:
-//!   - Engine  = loaded weights, ready to run — read-only, shared across threads/requests
-//!   - Session = the state of one generation run (the growing KV cache) — single-threaded
-//!
-//! This separation lets the server handle concurrent requests without any locks.
+//! A loaded model with its conversation cache, and the generation loop.
 
-use crate::config::ModelConfig;
-use crate::model::{KvCache, Model};
+use crate::n1::{Model, EOS};
+use rand::{Rng, SeedableRng};
+use std::time::Instant;
+use tokenizers::Tokenizer;
 
-pub trait Engine: Send + Sync {
-    fn name(&self) -> &'static str;
-    fn config(&self) -> &ModelConfig;
-    /// Start a new generation run with a KV cache sized for `max_seq` tokens.
-    fn session(&self, max_seq: usize) -> crate::Result<Box<dyn Session + '_>>;
+#[derive(Clone, Debug)]
+pub struct Params {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub max_tokens: usize,
+    pub seed: Option<u64>,
+    pub stop: Vec<String>,
+}
 
-    /// Continuous batching (serve mode): a pool of `n_slots` KV slots of `max_seq`
-    /// positions each, with a decode step that advances every active request in one
-    /// pass. None means the backend doesn't support it — the server then falls back
-    /// to per-request sessions.
-    fn batcher(&self, n_slots: usize, max_seq: usize) -> Option<Box<dyn Batcher + '_>> {
-        let _ = (n_slots, max_seq);
-        None
+impl Default for Params {
+    fn default() -> Self {
+        Self { temperature: 1.0, top_p: 1.0, top_k: 0, max_tokens: 8192, seed: None, stop: Vec::new() }
     }
 }
 
-/// One active request's contribution to a batched decode step.
-pub struct BatchRow {
-    pub token: u32,
-    pub pos: usize,
-    pub slot: usize,
+#[derive(Debug, Default, Clone)]
+pub struct Stats {
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub completion_tokens: usize,
+    pub prefill_s: f64,
+    pub decode_s: f64,
+    pub finish: &'static str,
 }
 
-/// Serve-mode continuous batching. The KV pool is plain static slots
-/// ([slot][max_seq][kv_dim] per layer): macOS commits pages lazily, so an untouched
-/// slot tail costs no physical RAM, and the kernels keep fully linear access —
-/// no block tables. Prefill still runs per request through a slot-backed Session
-/// (which is how the ANE prefill path keeps working); decode is where batching
-/// pays, because one read of the weights serves every active request.
-pub trait Batcher: Send {
-    /// Fill `slot`'s KV cache with the prompt → logits for its last position.
-    fn prefill(&mut self, slot: usize, ids: &[u32]) -> crate::Result<Vec<f32>>;
-    /// One decode step for every row → logits per row, in the same order.
-    fn decode_step(&mut self, rows: &[BatchRow]) -> crate::Result<Vec<Vec<f32>>>;
-}
-
-pub trait Session {
-    /// Process one token at position `pos` → logits (same contract as Model::forward).
-    fn forward(&mut self, token: u32, pos: usize) -> crate::Result<Vec<f32>>;
-
-    /// Process the whole prompt (filling the KV cache) → logits for the last position.
-    /// The default walks token by token; backends with batch support override it.
-    /// This seam is also where alternative prefill hardware (e.g. the ANE) plugs in.
-    fn prefill(&mut self, ids: &[u32]) -> crate::Result<Vec<f32>> {
-        let mut logits = Vec::new();
-        for (pos, &id) in ids.iter().enumerate() {
-            logits = self.forward(id, pos)?;
-        }
-        Ok(logits)
-    }
-
-    /// Process a short batch starting at `pos0` → logits for EVERY position, not just
-    /// the last. This is speculative decoding's verification step: the target model
-    /// checks a whole block of draft tokens in one pass. The default loops over
-    /// `forward`; the Metal backend overrides it with one batched submission.
-    fn forward_batch(&mut self, ids: &[u32], pos0: usize) -> crate::Result<Vec<Vec<f32>>> {
-        ids.iter().enumerate().map(|(i, &t)| self.forward(t, pos0 + i)).collect()
-    }
-}
-
-/// Build an engine by backend name — adding a backend means adding one arm here
-/// (see src/gpu/mod.rs for the checklist). `model_dir` is for backends that keep
-/// extra files next to the model (the ane backend looks for prefill-*.mlmodelc).
-pub fn create(
-    backend: &str,
-    model: Model,
-    model_dir: &std::path::Path,
-    win: Option<(usize, usize)>,
-) -> crate::Result<Box<dyn Engine>> {
-    let _ = (model_dir, win); // unused on platforms without a backend that needs them
-    match backend {
-        "cpu" => {
-            if win.is_some() {
-                return Err("--context-window needs a GPU-windowed backend — use -b metal, -b hybrid, or -b lowmem".into());
-            }
-            Ok(Box::new(CpuEngine { model }))
-        }
-        #[cfg(target_os = "macos")]
-        "metal" => Ok(Box::new(crate::gpu::metal::MetalEngine::new_with_window(model, win)?)),
-        #[cfg(target_os = "macos")]
-        // "ane" is the old name for this backend, kept so existing scripts run.
-        #[cfg(target_os = "macos")]
-        "hybrid" | "ane" => {
-            if model.blocks.first().is_some_and(|b| b.q_norm.is_some()) {
-                return Err(
-                    "this architecture needs per-head q/k RMSNorm, which the ANE prefill \
-                     graphs do not compute — use -b metal or -b lowmem"
-                        .into(),
-                );
-            }
-            Ok(Box::new(crate::ane::AneEngine::new(model, model_dir, win)?))
-        }
-        other => Err(format!(
-            "unknown backend \"{other}\" — available: cpu{}",
-            if cfg!(target_os = "macos") { ", metal, hybrid, lowmem" } else { "" }
-        )
-        .into()),
-    }
-}
-
-/// Everything -b lowmem accepts from the CLI (None = that knob's default).
-/// Lives here rather than in src/lowmem/ so non-macOS builds still parse and
-/// reject the flags with a clear message.
-#[derive(Default, Clone, Copy)]
-pub struct LowMemOpts {
-    pub memory_budget_mb: Option<usize>,
-    pub context_window: Option<usize>,
-    pub attention_sink: Option<usize>,
-}
-
-
-/// The lowmem backend is created from the model DIRECTORY, not a loaded Model —
-/// the whole point of that backend is never materializing the full model in RAM,
-/// so it cannot come through `create`'s Model parameter. main.rs branches here
-/// before calling Model::load.
-pub fn create_lowmem(
-    model_dir: &std::path::Path,
-    cfg: ModelConfig,
-    opts: &LowMemOpts,
-) -> crate::Result<Box<dyn Engine>> {
-    #[cfg(target_os = "macos")]
-    {
-        // GGUF and safetensors both go to the same constructor: which format a
-        // path holds is LowMemSource's question, not this function's (ruling
-        // f02ebab2 — the refusal that used to live here now guards the exact
-        // capability gap, inside lowmem, where it can name what is missing).
-        return Ok(Box::new(crate::lowmem::LowMemEngine::new(model_dir, cfg, opts)?));
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (model_dir, cfg, opts);
-        Err("the lowmem backend needs Metal — macOS only".into())
-    }
-}
-
-/// Quantized-GGUF execution on the Metal backend — built from the file, never
-/// from a materialized Model (the whole point is no f32 expansion).
-pub fn create_metal_quant(
-    path: &std::path::Path,
-    cfg: crate::config::ModelConfig,
-    win: Option<(usize, usize)>,
-) -> crate::Result<Box<dyn Engine>> {
-    #[cfg(target_os = "macos")]
-    return Ok(Box::new(crate::gpu::metal::MetalEngine::new_gguf_quant(path, cfg, win)?));
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (path, cfg, win);
-        Err("quantized GGUF execution needs Metal — macOS only".into())
-    }
-}
-
-// ---------- CPU backend: wraps the reference Model + KvCache in the traits ----------
-
-pub struct CpuEngine {
+pub struct Engine {
     pub model: Model,
+    pub tok: Tokenizer,
+    /// tokens whose effects are in the caches, in order
+    ids: Vec<u32>,
+    rng: rand::rngs::StdRng,
 }
 
-struct CpuSession<'a> {
-    model: &'a Model,
-    cache: KvCache,
-}
+impl Engine {
+    pub fn load(dir: &std::path::Path, max_ctx: usize, chunk: usize) -> crate::Result<Self> {
+        let gpu = crate::backend::open()?;
+        let model = Model::load(dir, gpu, max_ctx, chunk)?;
+        let tok = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
+        Ok(Self { model, tok, ids: Vec::new(), rng: rand::rngs::StdRng::from_os_rng() })
+    }
 
-impl Engine for CpuEngine {
-    fn name(&self) -> &'static str {
-        "cpu"
+    pub fn encode(&self, text: &str) -> crate::Result<Vec<u32>> {
+        Ok(self.tok.encode(text, false).map_err(|e| format!("tokenize: {e}"))?.get_ids().to_vec())
     }
-    fn config(&self) -> &ModelConfig {
-        &self.model.cfg
-    }
-    fn session(&self, max_seq: usize) -> crate::Result<Box<dyn Session + '_>> {
-        Ok(Box::new(CpuSession {
-            model: &self.model,
-            cache: KvCache::new(&self.model.cfg, max_seq, self.model.kv_dim),
-        }))
-    }
-}
 
-impl Session for CpuSession<'_> {
-    fn forward(&mut self, token: u32, pos: usize) -> crate::Result<Vec<f32>> {
-        Ok(self.model.forward(token, pos, &mut self.cache))
+    pub fn decode(&self, ids: &[u32]) -> String { self.tok.decode(ids, false).unwrap_or_default() }
+
+    pub fn reset(&mut self) -> crate::Result<()> {
+        self.ids.clear();
+        self.model.reset()
+    }
+
+    /// Reads the prompt (reusing the cache when the prompt extends what it holds); returns the cached count.
+    pub fn read(&mut self, prompt: &[u32]) -> crate::Result<usize> {
+        let reuse = !self.ids.is_empty() && prompt.len() > self.ids.len() && prompt[..self.ids.len()] == self.ids[..];
+        if !reuse {
+            self.reset()?;
+        }
+        let start = self.ids.len();
+        self.model.prefill(&prompt[start..], start)?;
+        self.ids = prompt.to_vec();
+        Ok(start)
+    }
+
+    fn sample(&mut self, p: &Params) -> crate::Result<u32> {
+        if p.temperature <= 0.0 {
+            return self.model.argmax();
+        }
+        let z = self.model.logits()?;
+        let mut idx: Vec<u32> = (0..z.len() as u32).collect();
+        let k = if p.top_k > 0 { p.top_k.min(z.len()) } else { 1000.min(z.len()) };
+        idx.select_nth_unstable_by(k - 1, |&a, &b| z[b as usize].total_cmp(&z[a as usize]));
+        idx.truncate(k);
+        idx.sort_by(|&a, &b| z[b as usize].total_cmp(&z[a as usize]));
+        let m = z[idx[0] as usize];
+        let mut probs: Vec<f32> = idx.iter().map(|&i| ((z[i as usize] - m) / p.temperature).exp()).collect();
+        let total: f32 = probs.iter().sum();
+        let mut keep = probs.len();
+        if p.top_p < 1.0 {
+            let mut c = 0.0;
+            for (j, q) in probs.iter().enumerate() {
+                c += q / total;
+                if c >= p.top_p {
+                    keep = j + 1;
+                    break;
+                }
+            }
+        }
+        probs.truncate(keep);
+        let total: f32 = probs.iter().sum();
+        let mut r = self.rng.random::<f32>() * total;
+        for (j, q) in probs.iter().enumerate() {
+            r -= q;
+            if r <= 0.0 {
+                return Ok(idx[j]);
+            }
+        }
+        Ok(idx[keep - 1])
+    }
+
+    /// Generates after `prompt`. `on_text(delta_tokens_text_so_far)` is called with the full decoded
+    /// reply after each token; returning false stops. Returns the reply tokens and stats.
+    pub fn generate(&mut self, prompt: &[u32], p: &Params, mut on_text: impl FnMut(&str) -> bool)
+                    -> crate::Result<(Vec<u32>, Stats)> {
+        if let Some(seed) = p.seed {
+            self.rng = rand::rngs::StdRng::seed_from_u64(seed);
+        }
+        let t0 = Instant::now();
+        let cached = self.read(prompt)?;
+        let t1 = Instant::now();
+        let mut out = Vec::new();
+        let mut finish = "length";
+        for _ in 0..p.max_tokens {
+            let t = self.sample(p)?;
+            if t == EOS {
+                finish = "stop";
+                break;
+            }
+            out.push(t);
+            let text = self.decode(&out);
+            // an unfinished UTF-8 character decodes as U+FFFD; wait for the next token
+            if !text.ends_with('\u{FFFD}') && !on_text(&text) {
+                finish = "stop";
+                break;
+            }
+            if p.stop.iter().any(|s| !s.is_empty() && text.ends_with(s.as_str())) {
+                finish = "stop";
+                break;
+            }
+            let pos = self.ids.len();
+            if pos + 1 >= self.model.max_ctx {
+                finish = "length";
+                break;
+            }
+            self.model.step(t, pos)?;
+            self.ids.push(t);
+        }
+        let stats = Stats {
+            prompt_tokens: prompt.len(),
+            cached_tokens: cached,
+            completion_tokens: out.len(),
+            prefill_s: (t1 - t0).as_secs_f64(),
+            decode_s: t1.elapsed().as_secs_f64(),
+            finish,
+        };
+        Ok((out, stats))
     }
 }

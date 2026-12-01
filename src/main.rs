@@ -1,527 +1,394 @@
-//! lokal — a local-first LLM inference engine written from scratch in Rust.
+//! lokal: run lokal-n1 on your own GPU.
 //!
-//! The whole pipeline at a glance:
-//!
-//!   prompt ──tokenizer──→ token ids ──[model forward, token by token]──→ logits
-//!          ──sampler──→ next token ──fed back into forward──→ ... ──decode──→ text
-//!
-//! Module map: hub.rs (downloads) → config.rs (hyperparameters) → weights.rs (tensor loading)
-//! → model.rs (★ the forward pass) → generate.rs (prefill/decode loop) → sampler.rs
-//! → math.rs (CPU kernels) → engine.rs (backend abstraction) → gpu/ + ane.rs (accelerators)
-//! → server.rs (HTTP mode). See DESIGN.md for the full architecture.
+//! Module map: hub (download) -> config / weights (the file) -> backend (GPU operations; cuda now,
+//! hip and metal planned) -> n1 (the forward pass) -> engine (cache reuse, sampling, generation)
+//! -> chat (prompt template, reply parsing) -> server (OpenAI API) / the terminal chat below.
 
-#[cfg(target_os = "macos")]
-mod ane;
-mod batch;
+mod backend;
+mod chat;
 mod config;
-mod deltanet_ref;
 mod engine;
-mod generate;
-mod gguf;
-mod gpu;
 mod hub;
-#[cfg(target_os = "macos")]
-mod lowmem;
-mod math;
-mod model;
-mod sampler;
+mod n1;
 mod server;
 mod weights;
 
-use generate::GenOptions;
-use std::io::Write;
-use std::sync::Arc;
+use engine::{Engine, Params};
+use serde_json::{json, Value as Json};
+use std::io::{BufRead, Write};
 use std::time::Instant;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-struct Args {
-    model: String,
-    draft: Option<String>,
-    backend: String,
-    serve: bool,
-    path_only: bool,
-    graphs_path: bool,
-    port: u16,
-    max_concurrent: usize,
-    lowmem: engine::LowMemOpts,
-    opt: GenOptions,
-}
-
-const USAGE: &str = "lokal — run LLMs on your own machine, fast and simple
+const USAGE: &str = "lokal: run lokal-n1 on your own GPU
 
 Usage:
-  lokal [options]           one-shot generation
-  lokal serve [options]     HTTP server (POST /generate)
-  lokal path [-m <model>]   download if needed, then print the model's local directory
-  lokal path --graphs       …print the model's Core ML graph directory instead (creating it)
+  lokal chat  [options]          chat in the terminal
+  lokal serve [options]          OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/models)
+  lokal run   [options] -p TEXT  one reply to TEXT
+  lokal bench [options]          prompt-reading and writing speed
 
 Options:
-  -m, --model <repo|dir>   Hugging Face repo or local directory [HuggingFaceTB/SmolLM2-135M]
-      --draft <repo|dir>   smaller same-tokenizer model for speculative decoding (greedy only)
-  -b, --backend <name>     cpu, metal (Apple GPU), hybrid (Neural Engine + GPU together),
-                           lowmem (disk-backed paged inference — optimized for models larger
-                           than available RAM; uses a bounded attention window and may reduce
-                           long-context quality) [cpu]
-      --memory-budget <MB> lowmem only: total working-set budget [4096]
-      --context-window <N> sliding attention window in tokens — opt-in on metal/hybrid
-                           (KV memory goes O(window); the model loses sight of tokens
-                           beyond the window, trading long-range recall for flat cost),
-                           always on for lowmem [lowmem: 2048]
-      --attention-sink <N> with --context-window: pinned initial tokens, 0 disables [4]
-  -p, --prompt <text>      prompt text [\"Once upon a time\"]
-  -n, --max-tokens <N>     maximum number of tokens to generate [200]
-  -t, --temperature <T>    0 = greedy (fully deterministic), higher = more adventurous [0.7]
-      --top-p <P>          nucleus sampling threshold [0.9]
-      --seed <N>           RNG seed for reproducible sampling
-      --chat               wrap the prompt in a chat template (use with -Instruct models)
-      --port <N>           port for serve mode [8080]
-      --max-concurrent <N> serve mode: requests generating at once, the rest queue [4]
-  -h, --help               show this help";
+  -m, --model REPO|DIR   Hugging Face repo or local folder [assetsart/lokal-n1-18B-A3B]
+      --ctx N            context length in tokens [32768]
+      --effort X         thinking effort: 0-0.99 or none|low|medium|high|max [0.7]
+  -t, --temp X           temperature [1.0]  (0 = greedy)
+      --top-p X          [1.0]
+  -n, --max-tokens N     [8192]
+      --host H           server address [127.0.0.1]
+      --port N           server port [8000]
+      --name NAME        model name the server reports [lokal-n1]
+      --bash             chat: give the model a bash tool (every command asks y/N first)
+      --raw              run: TEXT is the whole prompt (no chat template)
+  -h, --help
+";
 
-impl Args {
-    fn parse() -> Result<Self> {
-        let mut a = Self {
-            model: "HuggingFaceTB/SmolLM2-135M".into(),
-            draft: None,
-            backend: "cpu".into(),
-            serve: false,
-            path_only: false,
-            graphs_path: false,
-            port: 8080,
-            max_concurrent: 4,
-            lowmem: engine::LowMemOpts::default(),
-            opt: GenOptions { prompt: "Once upon a time".into(), ..Default::default() },
-        };
-        let mut it = std::env::args().skip(1);
-        while let Some(flag) = it.next() {
-            let mut val = || it.next().ok_or(format!("{flag} requires a value"));
-            match flag.as_str() {
-                "serve" => a.serve = true,
-                "path" => a.path_only = true,
-                "--graphs" => a.graphs_path = true,
-                "-m" | "--model" => a.model = val()?,
-                "--draft" => a.draft = Some(val()?),
-                "-b" | "--backend" => a.backend = val()?,
-                "-p" | "--prompt" => a.opt.prompt = val()?,
-                "-n" | "--max-tokens" => a.opt.max_tokens = val()?.parse()?,
-                "-t" | "--temperature" => a.opt.temperature = val()?.parse()?,
-                "--top-p" => a.opt.top_p = val()?.parse()?,
-                "--seed" => a.opt.seed = Some(val()?.parse()?),
-                "--chat" => a.opt.chat = true,
-                "--port" => a.port = val()?.parse()?,
-                "--max-concurrent" => a.max_concurrent = val()?.parse()?,
-                "--memory-budget" => a.lowmem.memory_budget_mb = Some(val()?.parse()?),
-                "--context-window" => a.lowmem.context_window = Some(val()?.parse()?),
-                "--attention-sink" => a.lowmem.attention_sink = Some(val()?.parse()?),
-                "-h" | "--help" => {
-                    println!("{USAGE}");
-                    std::process::exit(0);
-                }
-                other => return Err(format!("unknown option {other} (see --help)").into()),
-            }
-        }
-        Ok(a)
-    }
+struct Args {
+    cmd: String,
+    model: String,
+    ctx: usize,
+    chunk: usize,
+    effort: String,
+    params: Params,
+    host: String,
+    port: u16,
+    name: String,
+    bash: bool,
+    raw: bool,
+    prompt: Option<String>,
+    check: Option<String>,
 }
 
-fn main() {
-    // Print errors with Display rather than Debug so messages stay human-readable.
-    if let Err(e) = run() {
-        eprintln!("\nerror: {e}");
-        std::process::exit(1);
+fn args() -> Result<Args> {
+    let mut a = Args {
+        cmd: String::new(),
+        model: hub::DEFAULT_MODEL.into(),
+        ctx: 32768,
+        chunk: 64,
+        effort: "0.7".into(),
+        params: Params::default(),
+        host: "127.0.0.1".into(),
+        port: 8000,
+        name: "lokal-n1".into(),
+        bash: false,
+        raw: false,
+        prompt: None,
+        check: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(x) = it.next() {
+        let mut v = || it.next().ok_or_else(|| format!("{x} needs a value"));
+        match x.as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
+            "-m" | "--model" => a.model = v()?,
+            "--ctx" => a.ctx = v()?.parse()?,
+            "--chunk" => a.chunk = v()?.parse()?,
+            "--effort" => a.effort = v()?,
+            "-t" | "--temp" => a.params.temperature = v()?.parse()?,
+            "--top-p" => a.params.top_p = v()?.parse()?,
+            "-n" | "--max-tokens" => a.params.max_tokens = v()?.parse()?,
+            "--seed" => a.params.seed = Some(v()?.parse()?),
+            "--host" => a.host = v()?,
+            "--port" => a.port = v()?.parse()?,
+            "--name" => a.name = v()?,
+            "--bash" => a.bash = true,
+            "--raw" => a.raw = true,
+            "-p" | "--prompt" => a.prompt = Some(v()?),
+            "--check" => a.check = Some(v()?),
+            c if a.cmd.is_empty() && !c.starts_with('-') => a.cmd = c.into(),
+            other => return Err(format!("unknown option {other}\n\n{USAGE}").into()),
+        }
     }
+    if a.cmd.is_empty() {
+        a.cmd = "chat".into();
+    }
+    Ok(a)
 }
 
-fn run() -> Result<()> {
-    let args = Args::parse()?;
-
-    // Three ingredients: config, tokenizer, weights.
-    if args.graphs_path && !args.path_only {
-        return Err("--graphs only makes sense with `lokal path` (see --help)".into());
-    }
-
-    let dir = hub::resolve_model(&args.model)?;
-    if args.path_only {
-        if args.graphs_path {
-            // The one place scripts (run.sh) resolve the lokal-owned graph
-            // directory — same rule the ane backend applies at load time.
-            let loc = hub::graph_location(&dir);
-            std::fs::create_dir_all(&loc.dir)?;
-            println!("{}", loc.dir.display());
-        } else {
-            println!("{}", dir.display());
-        }
-        return Ok(());
-    }
-    // --context-window/--attention-sink opt metal and hybrid into sliding-window
-    // attention (lowmem keeps its own wiring); --memory-budget stays lowmem-only.
-    let win: Option<(usize, usize)> = match (args.backend.as_str(), args.lowmem.context_window) {
-        ("lowmem", _) | (_, None) => None,
-        (_, Some(w)) => Some((w, args.lowmem.attention_sink.unwrap_or(4))),
-    };
-    if win.is_some() {
-        if args.lowmem.memory_budget_mb.is_some() {
-            return Err("--memory-budget applies to -b lowmem only".into());
-        }
-        if args.draft.is_some() {
-            return Err(
-                "--draft cannot be combined with --context-window — speculative verification \
-                 under a window is unproven; drop one of the two"
-                    .into(),
-            );
-        }
-    }
-
-    // A .gguf file is its own checkpoint format: config and tokenizer come out
-    // of the file itself, weights are (possibly) quantized. Everything else
-    // stays the config.json + tokenizer.json + safetensors directory layout.
-    let is_gguf =
-        dir.is_file() && dir.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-    #[cfg(not(target_os = "macos"))]
-    if is_gguf {
-        return Err("GGUF checkpoints need the macOS build (Metal / lowmem)".into());
-    }
-
-    #[cfg(target_os = "macos")]
-    let (cfg, tokenizer, engine) = if is_gguf {
-        gguf_setup(&args, &dir, win)?
-    } else {
-        let cfg = config::ModelConfig::load(&dir.join("config.json"))?;
-        let tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))?;
-        (cfg, tokenizer, None)
-    };
-    #[cfg(not(target_os = "macos"))]
-    let (cfg, tokenizer, engine) = {
-        let cfg = config::ModelConfig::load(&dir.join("config.json"))?;
-        let tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))?;
-        (cfg, tokenizer, None)
-    };
-
-    // Wrap the model in the selected backend (cpu uses it directly, metal uploads
-    // to the GPU). lowmem builds itself from the model directory — it must never
-    // go through Model::load's full-RAM materialization (see src/lowmem/).
-    let engine = match engine {
-        Some(e) => e, // already built by the GGUF path
-        None if args.backend == "lowmem" => {
-            engine::create_lowmem(&dir, cfg.clone(), &args.lowmem)?
-        }
-        None if args.lowmem.memory_budget_mb.is_some() => {
-            return Err("--memory-budget applies to -b lowmem only".into());
-        }
-        None if args.lowmem.attention_sink.is_some() && args.lowmem.context_window.is_none() => {
-            return Err("--attention-sink needs --context-window".into());
-        }
-        None => {
-            let t0 = Instant::now();
-            let model = model::Model::load(&dir, cfg.clone())?;
-            eprintln!(
-                "{} | {} layers | hidden {} | {} q heads / {} kv | vocab {} | {:.1}M params (loaded in {:.1}s)",
-                args.model,
-                cfg.num_hidden_layers,
-                cfg.hidden_size,
-                cfg.num_attention_heads,
-                cfg.num_key_value_heads,
-                cfg.vocab_size,
-                model.n_params as f64 / 1e6,
-                t0.elapsed().as_secs_f64(),
-            );
-            engine::create(&args.backend, model, &dir, win)?
-        }
-    };
-    eprintln!("backend: {}", engine.name());
-
-    // Optional draft model for speculative decoding. It must share the target's
-    // tokenizer (same model family); vocab size is the cheap proxy check. The draft
-    // never uses the ane backend — its prompt share is small and the ANE graphs may
-    // not exist for it.
-    let draft = match &args.draft {
-        None => None,
-        Some(name) => {
-            let ddir = hub::resolve_model(name)?;
-            let dcfg = config::ModelConfig::load(&ddir.join("config.json"))?;
-            if dcfg.vocab_size != cfg.vocab_size {
-                return Err(format!(
-                    "draft model {name} has vocab {} but the target has {} — they must share a tokenizer",
-                    dcfg.vocab_size, cfg.vocab_size
-                )
-                .into());
-            }
-            let dmodel = model::Model::load(&ddir, dcfg)?;
-            // A draft model is small: composite/paged backends hand it plain metal.
-            let dbackend = match args.backend.as_str() {
-                "hybrid" | "ane" | "lowmem" => "metal",
-                b => b,
-            };
-            let dengine = engine::create(dbackend, dmodel, &ddir, None)?;
-            eprintln!("draft: {name} ({})", dengine.name());
-            Some(dengine)
-        }
-    };
-
-    if args.serve {
-        return server::serve(
-            Arc::from(engine),
-            draft.map(Arc::from),
-            Arc::new(tokenizer),
-            args.port,
-            args.max_concurrent,
-        );
-    }
-
-    // LOKAL_DEBUG_TOPK=N: prefill the prompt, print the final position's top-N
-    // (token id, logit) pairs, and exit. The perturbation gates assert on these
-    // directly — an argmax flip is never implied by a logits change
-    // (protocol:gate-scripts), so window semantics are proved at logit level.
-    if let Some(k) = std::env::var("LOKAL_DEBUG_TOPK").ok().and_then(|v| v.parse::<usize>().ok()) {
-        let ids = tokenizer
-            .encode(args.opt.prompt.as_str(), true)
-            .map_err(|e| format!("tokenize: {e}"))?
-            .get_ids()
-            .to_vec();
-        println!("ntok\t{}", ids.len()); // gates assert equal lengths across perturbations
-        let mut session = engine.session(ids.len() + 1)?;
-        let logits = session.prefill(&ids)?;
-        let mut ranked: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (id, logit) in ranked.into_iter().take(k) {
-            println!("topk\t{id}\t{logit:.6}");
-        }
-        return Ok(());
-    }
-
-    // CLI mode: echo the prompt, then stream generated text after it.
-    if args.opt.chat {
-        println!("{}", args.opt.prompt); // in chat mode, put question and answer on separate lines
-    } else {
-        print!("{}", args.opt.prompt);
-    }
-    std::io::stdout().flush()?;
-
-    let out = generate::generate(engine.as_ref(), draft.as_deref(), &tokenizer, &args.opt, |piece| {
-        print!("{piece}");
-        let _ = std::io::stdout().flush();
-    })?;
-    println!();
-
+fn load(a: &Args) -> Result<(Engine, chat::Template)> {
+    let t = Instant::now();
+    let dir = hub::resolve(&a.model)?;
+    let e = Engine::load(&dir, a.ctx, a.chunk)?;
+    let tpl = chat::Template::load(&dir)?;
+    let (free, total) = e.model.gpu.free_memory();
     eprintln!(
-        "\nprefill {} tokens in {:.2}s ({:.1} tok/s) | generated {} tokens in {:.2}s ({:.1} tok/s)",
-        out.prompt_tokens,
-        out.prefill_secs,
-        out.prompt_tokens as f64 / out.prefill_secs.max(1e-9),
-        out.generated_tokens,
-        out.decode_secs,
-        out.generated_tokens as f64 / out.decode_secs.max(1e-9),
+        "\x1b[2mlokal-n1 on {} | loaded in {:.1}s | GPU memory used {:.1} of {:.1} GB | context {}\x1b[0m",
+        e.model.gpu.describe(),
+        t.elapsed().as_secs_f64(),
+        (total - free) as f64 / 1e9,
+        total as f64 / 1e9,
+        a.ctx
+    );
+    Ok((e, tpl))
+}
+
+const DIM: &str = "\x1b[2m";
+const YEL: &str = "\x1b[33m";
+const CYA: &str = "\x1b[36m";
+const RST: &str = "\x1b[0m";
+
+/// Terminal view of the reply: thinking dimmed, tool calls yellow.
+fn pretty(raw: &str) -> String {
+    let mut s = String::new();
+    for seg in chat::segments(raw) {
+        match seg.kind {
+            chat::Kind::Thinking => s += &format!("{DIM}{}{RST}{}", seg.body, if seg.closed { "\n" } else { "" }),
+            chat::Kind::Text => s += &format!("{}{}", seg.body, if seg.closed { "\n" } else { "" }),
+            chat::Kind::Tool => s += &format!("{YEL}call {}{RST}{}", seg.body, if seg.closed { "\n" } else { "" }),
+            chat::Kind::Other => {}
+        }
+    }
+    s
+}
+
+fn run_bash(cmd: &str) -> String {
+    println!("{YEL}$ {cmd}{RST}");
+    print!("{CYA}run this command? [y/N] {RST}");
+    let _ = std::io::stdout().flush();
+    let mut ans = String::new();
+    if std::io::stdin().lock().read_line(&mut ans).unwrap_or(0) == 0 {
+        std::process::exit(0);
+    }
+    if !matches!(ans.trim().to_lowercase().as_str(), "y" | "yes") {
+        return "The user declined to run this command.".into();
+    }
+    let out = std::process::Command::new("bash").arg("-c").arg(cmd).output();
+    let mut text = match out {
+        Ok(o) => {
+            let t = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            if t.is_empty() { format!("(no output, exit code {})", o.status.code().unwrap_or(-1)) } else { t }
+        }
+        Err(e) => format!("could not run: {e}"),
+    };
+    if text.len() > 10000 {
+        let head: String = text.chars().take(5000).collect();
+        let tail: String = text.chars().rev().take(5000).collect::<Vec<_>>().into_iter().rev().collect();
+        text = format!("{head}\n...[cut]...\n{tail}");
+    }
+    println!("{DIM}{}{RST}", text.trim_end());
+    text
+}
+
+fn chat_loop(a: Args) -> Result<()> {
+    let (mut e, tpl) = load(&a)?;
+    let tools = a.bash.then(|| json!([{"type": "function", "function": {
+        "name": "bash", "description": "Execute a bash command on the user's machine and return its output",
+        "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "The bash command to execute"}}, "required": ["command"]}}}]));
+    let mut effort = a.effort.clone();
+    let base: Vec<Json> = if a.bash {
+        let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+        vec![json!({"role": "system", "content": format!("You are a helpful assistant on the user's computer. The working directory is {cwd}. Use the bash tool when it helps; the user approves every command.")})]
+    } else {
+        Vec::new()
+    };
+    let mut msgs = base.clone();
+    eprintln!("{DIM}/reset new conversation | /effort X | /quit{RST}");
+    let stdin = std::io::stdin();
+    loop {
+        print!("\n{CYA}you>{RST} ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line)? == 0 {
+            println!();
+            return Ok(());
+        }
+        let line = line.trim();
+        match line {
+            "" => continue,
+            "/quit" | "/exit" => return Ok(()),
+            "/reset" => {
+                msgs = base.clone();
+                e.reset()?;
+                println!("{DIM}new conversation{RST}");
+                continue;
+            }
+            l if l.starts_with("/effort") => {
+                if let Some(x) = l.split_whitespace().nth(1) {
+                    effort = x.to_string();
+                }
+                println!("{DIM}effort {effort}{RST}");
+                continue;
+            }
+            _ => {}
+        }
+        msgs.push(json!({"role": "user", "content": line}));
+        for _ in 0..30 {
+            let text = tpl.render(&msgs, tools.as_ref(), Some(&chat::effort_value(&effort)))?;
+            let ids = e.encode(&text)?;
+            print!("{CYA}lokal>{RST} ");
+            std::io::stdout().flush()?;
+            let mut shown = 0usize;
+            let mut raw = String::new();
+            let (_, st) = e.generate(&ids, &a.params, |t| {
+                raw = t.to_string();
+                let p = pretty(t);
+                if p.len() > shown && p.is_char_boundary(shown) {
+                    print!("{}", &p[shown..]);
+                    let _ = std::io::stdout().flush();
+                    shown = p.len();
+                }
+                true
+            })?;
+            println!(
+                "{RST}{DIM}[read {} tokens in {:.2}s | wrote {} tokens, {:.1} tok/s | context {}]{RST}",
+                st.prompt_tokens - st.cached_tokens,
+                st.prefill_s,
+                st.completion_tokens,
+                st.completion_tokens as f64 / st.decode_s.max(1e-9),
+                st.prompt_tokens + st.completion_tokens
+            );
+            let (msg, calls) = chat::assistant_message(&raw);
+            msgs.push(msg);
+            if calls.is_empty() {
+                break;
+            }
+            for c in calls {
+                let out = if c.name == "bash" && a.bash {
+                    run_bash(c.arguments.get("command").and_then(|v| v.as_str()).unwrap_or(""))
+                } else {
+                    format!("Unknown tool {}.", c.name)
+                };
+                msgs.push(json!({"role": "tool", "name": c.name, "tool_call_id": c.id, "content": out}));
+            }
+        }
+    }
+}
+
+fn run_once(a: Args) -> Result<()> {
+    let prompt = a.prompt.clone().ok_or("run needs -p TEXT")?;
+    let (mut e, tpl) = load(&a)?;
+    let text = if a.raw {
+        prompt
+    } else {
+        tpl.render(&[json!({"role": "user", "content": prompt})], None, Some(&chat::effort_value(&a.effort)))?
+    };
+    let ids = e.encode(&text)?;
+    let mut shown = 0usize;
+    let raw_mode = a.raw;
+    let (_, st) = e.generate(&ids, &a.params, |t| {
+        let p = if raw_mode { t.to_string() } else { pretty(t) };
+        if p.len() > shown && p.is_char_boundary(shown) {
+            print!("{}", &p[shown..]);
+            let _ = std::io::stdout().flush();
+            shown = p.len();
+        }
+        true
+    })?;
+    eprintln!(
+        "\n{DIM}[prompt {} tokens in {:.2}s ({:.0} tok/s) | {} tokens in {:.2}s ({:.1} tok/s)]{RST}",
+        st.prompt_tokens,
+        st.prefill_s,
+        st.prompt_tokens as f64 / st.prefill_s.max(1e-9),
+        st.completion_tokens,
+        st.decode_s,
+        st.completion_tokens as f64 / st.decode_s.max(1e-9)
     );
     Ok(())
 }
 
-
-/// The GGUF rows of the backend×format matrix (docs/gguf-design.md), as one
-/// pure function: None = this backend runs this GGUF; Some(reason) = the
-/// refusal the CLI prints VERBATIM — the tests assert on the same string, so
-/// the printed reason and the tested reason cannot drift. The qwen35 check
-/// outranks the hybrid check on purpose: naming the missing mechanism beats
-/// naming the missing export.
-fn gguf_backend_refusal(
-    backend: &str,
-    arch: &str,
-    m: Option<&gguf::Qwen35Meta>,
-) -> Option<String> {
-    if arch == "qwen35" {
-        let m = m.expect("qwen35 meta is parsed before routing");
-        if !matches!(backend, "lowmem" | "metal") {
-            return Some(format!(
-                "qwen35 runs on -b lowmem and -b metal ({} trunk layers: {} full-attention \
-                 + {} gated-deltanet{}); -b {} has no gated-deltanet path yet",
-                m.trunk_layers,
-                m.is_recurrent.iter().filter(|r| !**r).count(),
-                m.is_recurrent.iter().filter(|r| **r).count(),
-                if m.nextn_layers > 0 { ", +1 MTP block (skipped)" } else { "" },
-                backend,
-            ));
-        }
-        return None;
-    }
-    if matches!(backend, "hybrid" | "ane") {
-        return Some(
-            "the hybrid backend cannot run a GGUF: its ANE prefill graphs are \
-             exported from safetensors (tools/export_prefill.py) — use -b metal, or the \
-             model's safetensors checkpoint"
-                .into(),
+fn bench(a: Args) -> Result<()> {
+    let (mut e, _) = load(&a)?;
+    let mut p = a.params.clone();
+    p.temperature = 0.0;
+    p.max_tokens = if a.params.max_tokens == 8192 { 256 } else { a.params.max_tokens };
+    let filler = "The quick brown fox jumps over the lazy dog. ".repeat(400);
+    for &n in &[128usize, 1024, 4096] {
+        let ids: Vec<u32> = e.encode(&filler)?.into_iter().take(n).collect();
+        e.reset()?;
+        let t = Instant::now();
+        e.read(&ids)?;
+        e.model.gpu.sync()?;
+        let pf = t.elapsed().as_secs_f64();
+        e.reset()?;
+        let (out, st) = e.generate(&ids[..n.min(128)], &p, |_| true)?;
+        println!(
+            "prompt {n:5} tokens: read {:7.0} tok/s | write {} tokens at {:6.1} tok/s",
+            n as f64 / pf,
+            out.len(),
+            st.completion_tokens as f64 / st.decode_s.max(1e-9)
         );
     }
-    None
+    Ok(())
 }
 
-/// Build (config, tokenizer, engine) from a GGUF checkpoint (revised D6):
-/// cpu/metal dequantize everything to f32 when the EXPANDED weights fit RAM,
-/// lowmem is the bounded path, hybrid cannot run GGUF at all.
-#[cfg(target_os = "macos")]
-fn gguf_setup(
-    args: &Args,
-    path: &std::path::Path,
-    win: Option<(usize, usize)>,
-) -> Result<(config::ModelConfig, tokenizers::Tokenizer, Option<Box<dyn engine::Engine>>)> {
-        let g = gguf::GgufFile::open(path)?;
-    // LOKAL_GGUF_INFO=1: dump the tensor table and exit — the cross-check gate
-    // diffs this against `llama-cli --verbose` (parser-only, so it works even
-    // on files whose tokenizer lokal refuses).
-    if std::env::var_os("LOKAL_GGUF_INFO").is_some_and(|v| v == "1") {
-        print!("{}", g.dump_tsv());
-        println!("total\t{}", g.n_tensors());
-        std::process::exit(0);
-    }
-    let (cfg, arch) = gguf::model_config(&g)?;
-    let tokenizer = gguf::build_tokenizer(&g)?;
-    eprintln!(
-        "{} | {} ({}) | {} layers | hidden {} | {} q heads / {} kv | vocab {}",
-        args.model,
-        gguf::summary(&g),
-        arch.arch,
-        cfg.num_hidden_layers,
-        cfg.hidden_size,
-        cfg.num_attention_heads,
-        cfg.num_key_value_heads,
-        cfg.vocab_size,
-    );
-    // qwen35 runs on -b lowmem and -b metal (both walk the same shared kernel
-    // source). Still refused BY NAME rather than attempted, because it would
-    // otherwise produce plausible wrong output instead of an error: a checkpoint
-    // whose rope sections are not the text-broadcast layout the MRoPE
-    // equivalence was verified on (Qwen35Meta::check_rope_sections — neither
-    // engine has a sectioned rope kernel, and both would silently rotate a
-    // vision variant as if it were text). cpu and hybrid keep their own
-    // mechanism-named refusals in gguf_backend_refusal.
-    if arch.arch == "qwen35" {
-        let m = gguf::qwen35_meta(&g)?;
-        m.check_rope_sections()?;
-        if let Some(reason) = gguf_backend_refusal(&args.backend, "qwen35", Some(&m)) {
-            return Err(reason.into());
-        }
-        eprintln!(
-            "qwen35: {} trunk layers — {} full-attention + {} gated-deltanet{}",
-            m.trunk_layers,
-            m.is_recurrent.iter().filter(|r| !**r).count(),
-            m.is_recurrent.iter().filter(|r| **r).count(),
-            if m.nextn_layers > 0 { ", +1 MTP block (skipped)" } else { "" },
-        );
-    }
-    let engine = match args.backend.as_str() {
-        "lowmem" => Some(engine::create_lowmem(path, cfg.clone(), &args.lowmem)?),
-        "hybrid" | "ane" => {
-            let reason = gguf_backend_refusal(&args.backend, &arch.arch, None)
-                .expect("the matrix refuses hybrid+GGUF for every non-qwen35 arch");
-            return Err(reason.into());
-        }
-        "metal" if std::env::var_os("LOKAL_GGUF_EXPAND").is_none() => {
-            // Quant execution (D1): weights stay in their on-disk encoding and
-            // dequantize on read — no f32 expansion, so the fits check is the
-            // FILE size, which is what lets a 27B Q4 run on a 32 GB machine.
-            // qwen3's per-head q/k norm is wired (metal-qwen3 lane), so the
-            // arch needs no refusal here. LOKAL_GGUF_EXPAND=1 forces the old
-            // expand-to-f32 path (the D3 identity gate compares the two).
-            if args.lowmem.memory_budget_mb.is_some() {
-                return Err("--memory-budget applies to -b lowmem only".into());
+/// Compares with reference outputs (`{"cases": [...]}` with prompt_logprobs or greedy_text).
+fn check(a: Args) -> Result<()> {
+    let path = a.check.clone().unwrap();
+    let r: Json = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let (mut e, _) = load(&a)?;
+    for c in r["cases"].as_array().ok_or("no cases")? {
+        let ids: Vec<u32> = c["prompt_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+        let name = c["name"].as_str().unwrap_or("?");
+        if let Some(lp) = c.get("prompt_logprobs").and_then(|v| v.as_array()) {
+            e.reset()?;
+            let (mut diffs, mut top1, mut nll_me, mut nll_ref) = (Vec::new(), 0, 0.0, 0.0);
+            for i in 1..ids.len() {
+                e.model.prefill(&ids[i - 1..i], i - 1)?;
+                let z = e.model.logits()?;
+                let m = z.iter().cloned().fold(f32::MIN, f32::max);
+                let lse = m + z.iter().map(|x| (x - m).exp()).sum::<f32>().ln();
+                let mine = z[ids[i] as usize] - lse;
+                let refe = &lp[i];
+                let ref_lp = refe[ids[i].to_string()]["logprob"].as_f64().unwrap() as f32;
+                let ref_top: u32 = refe.as_object().unwrap().iter()
+                    .min_by_key(|(_, v)| v["rank"].as_i64().unwrap()).unwrap().0.parse().unwrap();
+                let my_top = z.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+                diffs.push((mine - ref_lp).abs());
+                top1 += (my_top == ref_top) as usize;
+                nll_me -= mine as f64;
+                nll_ref -= ref_lp as f64;
             }
-            let engine = engine::create_metal_quant(path, cfg.clone(), win)?;
-            Some(engine)
-        }
-        "cpu" | "metal" => {
-            if args.lowmem.memory_budget_mb.is_some() {
-                return Err("--memory-budget applies to -b lowmem only".into());
-            }
-            // The honest RAM cost is the EXPANDED f32 size, not the file size —
-            // a 4 GB Q4 file is ~28 GB of f32. Checked before any allocation.
-            let expanded = gguf::expanded_f32_bytes(&g);
-            let ram = gguf::phys_ram_bytes();
-            if expanded > ram {
-                return Err(format!(
-                    "this GGUF expands to {:.1} GB of f32 weights, but the machine has {:.1} GB \
-                     of RAM — run it with -b lowmem (weights stay quantized and paged there)",
-                    expanded as f64 / 1e9,
-                    ram as f64 / 1e9
-                )
-                .into());
-            }
-            let quant = gguf::quant_bytes(&g);
-            if expanded >= 4 * quant {
-                eprintln!(
-                    "note: this {:.1} GB file becomes {:.1} GB of f32 in RAM on -b {} — \
-                     -b lowmem keeps the weights quantized instead",
-                    quant as f64 / 1e9,
-                    expanded as f64 / 1e9,
-                    args.backend
-                );
-            }
-            let t0 = Instant::now();
-            let model = model::Model::from_store(cfg.clone(), &mut gguf::load_f32(&g)?)?;
-            eprintln!(
-                "dequantized {:.1}M params to f32 in {:.1}s",
-                model.n_params as f64 / 1e6,
-                t0.elapsed().as_secs_f64()
+            let n = diffs.len() as f64;
+            println!(
+                "{name}: tokens {} | mean |dlogprob| {:.4} max {:.3} | top-1 agree {top1}/{} | nll mine {:.4} ref {:.4}",
+                ids.len(), diffs.iter().map(|&d| d as f64).sum::<f64>() / n,
+                diffs.iter().cloned().fold(0.0, f32::max), diffs.len(), nll_me / n, nll_ref / n
             );
-            let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-            Some(engine::create(&args.backend, model, parent, win)?)
-        }
-        other => {
-            return Err(format!(
-                "unknown backend \"{other}\" for a GGUF — available: cpu, metal, lowmem"
-            )
-            .into())
-        }
-    };
-    Ok((cfg, tokenizer, engine))
-}
-
-#[cfg(test)]
-mod matrix_tests {
-    use super::*;
-
-    fn meta_2b() -> gguf::Qwen35Meta {
-        gguf::Qwen35Meta {
-            trunk_layers: 24,
-            nextn_layers: 1,
-            full_attention_interval: 4,
-            is_recurrent: (0..24).map(|i| (i + 1) % 4 != 0).collect(),
-            d_conv: 4,
-            d_state: 128,
-            n_group: 8,
-            dt_rank: 16,
-            d_inner: 2048,
-            rope_sections: [11, 11, 10, 0],
-            conv_state_elems: 3 * (2048 + 2 * 8 * 128),
-            delta_state_elems: 128 * 2048,
+        } else if let Some(want) = c.get("greedy_text").and_then(|v| v.as_str()) {
+            e.reset()?;
+            let mut p = a.params.clone();
+            p.temperature = 0.0;
+            p.max_tokens = c["greedy_tokens"].as_array().map(|v| v.len()).unwrap_or(64);
+            let t = Instant::now();
+            let (out, _) = e.generate(&ids, &p, |_| true)?;
+            let got = e.decode(&out);
+            let same = got.chars().zip(want.chars()).take_while(|(x, y)| x == y).count();
+            println!("{name}: {} tokens in {:.2}s | same prefix chars {same} of {}", out.len(), t.elapsed().as_secs_f64(), want.chars().count());
+            println!("   lokal: {:?}", got.chars().take(200).collect::<String>());
+            println!("   ref  : {:?}", want.chars().take(200).collect::<String>());
         }
     }
+    Ok(())
+}
 
-    /// The GGUF rows of the backend×format matrix (docs/gguf-design.md): every
-    /// refusal cell by name, every running cell None — the strings here are
-    /// the strings the CLI prints, because both read gguf_backend_refusal.
-    #[test]
-    fn gguf_matrix_refusals_by_name() {
-        let m = meta_2b();
-        // qwen35 column: lowmem AND metal run (metal-deltanet closed that cell);
-        // everything else names the missing mechanism.
-        assert_eq!(gguf_backend_refusal("lowmem", "qwen35", Some(&m)), None);
-        assert_eq!(gguf_backend_refusal("metal", "qwen35", Some(&m)), None);
-        for b in ["cpu", "hybrid", "ane"] {
-            let r = gguf_backend_refusal(b, "qwen35", Some(&m)).expect(b);
-            assert!(r.contains("qwen35 runs on -b lowmem and -b metal"), "{r}");
-            assert!(r.contains("24 trunk layers: 6 full-attention + 18"), "{r}");
-            assert!(r.contains(&format!("-b {b} has no gated-deltanet path")), "{r}");
+fn main() {
+    let r = args().and_then(|a| match a.cmd.as_str() {
+        "chat" => chat_loop(a),
+        "run" => run_once(a),
+        "bench" => bench(a),
+        "check" => check(a),
+        // development: the prompt token ids of {"messages", "tools", "effort"} on stdin (no GPU)
+        "tokens" => (|| -> Result<()> {
+            let dir = hub::resolve(&a.model)?;
+            let tpl = chat::Template::load(&dir)?;
+            let tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
+            let j: Json = serde_json::from_reader(std::io::stdin())?;
+            let text = tpl.render(j["messages"].as_array().unwrap(), j.get("tools"), j.get("effort"))?;
+            let ids = tok.encode(text, false).map_err(|e| e.to_string())?.get_ids().to_vec();
+            println!("{}", serde_json::to_string(&ids)?);
+            Ok(())
+        })(),
+        "serve" => {
+            let (e, tpl) = load(&a)?;
+            server::serve(e, tpl, a.name.clone(), &a.host, a.port)
         }
-        // dense rows: cpu/metal/lowmem run; hybrid (and its ane alias) refuses
-        // with the export reason, never a silent fallback.
-        for arch in ["llama", "qwen2", "qwen3"] {
-            for b in ["cpu", "metal", "lowmem"] {
-                assert_eq!(gguf_backend_refusal(b, arch, None), None, "{b}/{arch}");
-            }
-            for b in ["hybrid", "ane"] {
-                let r = gguf_backend_refusal(b, arch, None).expect(b);
-                assert!(r.contains("cannot run a GGUF"), "{r}");
-                assert!(r.contains("exported from safetensors"), "{r}");
-            }
-        }
+        other => Err(format!("unknown command {other}\n\n{USAGE}").into()),
+    });
+    if let Err(e) = r {
+        eprintln!("error: {e}");
+        std::process::exit(1);
     }
 }

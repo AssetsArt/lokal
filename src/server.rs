@@ -1,149 +1,389 @@
-//! HTTP server mode: serves the model over POST /generate (JSON in → JSON out) via hyper.
-//!
-//! The minimal hyper 1.x setup: tokio accepts TCP connections → hyper speaks HTTP
-//! → service_fn hands requests to our handler.
-//!
-//! Design note worth stealing: model weights are read-only, so the engine is shared
-//! as an Arc across threads, while all mutable generation state (KV cache, sampler)
-//! is created per request — concurrent requests need no locks at all.
+//! OpenAI-compatible HTTP server: /v1/chat/completions (tools, reasoning, streaming),
+//! /v1/completions, /v1/models, /health. One GPU worker thread; requests queue for it.
 
-use crate::engine::Engine;
-use crate::generate::{generate, GenOptions};
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
+use crate::chat::{self, Kind, Template};
+use crate::engine::{Engine, Params, Stats};
+use bytes::Bytes;
+use futures_util::stream::StreamExt;
+use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
-use serde_json::json;
-use std::sync::Arc;
-use tokenizers::Tokenizer;
-use tokio::sync::Semaphore;
+use serde_json::{json, Value as Json};
+use std::convert::Infallible;
+use std::sync::mpsc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc as amp;
 
-pub fn serve(
-    engine: Arc<dyn Engine>,
-    draft: Option<Arc<dyn Engine>>,
-    tokenizer: Arc<Tokenizer>,
-    port: u16,
-    max_concurrent: usize,
-) -> crate::Result<()> {
-    // Continuous batching when the backend supports it: one scheduler thread owns
-    // the KV slot pool and advances every active request per GPU submission. The
-    // channel is the FIFO queue; the cpu backend falls back to the semaphore path.
-    let batch = crate::batch::spawn(engine.clone(), tokenizer.clone(), max_concurrent.max(1));
-    if batch.is_some() {
-        eprintln!("continuous batching: {} slots", max_concurrent.max(1));
-        if draft.is_some() {
-            eprintln!("note: --draft is ignored in batched serving (single-stream only)");
-        }
-    }
+type Body = BoxBody<Bytes, Infallible>;
 
-    // main() is plain sync code — build the tokio runtime here at the async boundary.
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-        // Admission control: the GPU's aggregate decode throughput saturates at a few
-        // concurrent generations (measured ~4 on an M1 Pro) — beyond that, extra
-        // concurrency only splits the same tokens/sec across more requests and holds
-        // more KV caches in RAM. The semaphore is a FIFO queue: max_concurrent
-        // requests generate, the rest wait their turn.
-        let sem = Arc::new(Semaphore::new(max_concurrent.max(1)));
-        eprintln!("listening on http://127.0.0.1:{port} ({max_concurrent} concurrent, rest queue) — try:");
-        eprintln!("  curl http://127.0.0.1:{port}/generate -d '{{\"prompt\": \"Once upon a time\"}}'");
-        loop {
-            let (stream, _) = listener.accept().await?;
-            let (engine, draft, tokenizer, sem, batch) =
-                (engine.clone(), draft.clone(), tokenizer.clone(), sem.clone(), batch.clone());
-            // One connection = one task, so a slow connection never blocks the others.
-            tokio::spawn(async move {
-                let service = service_fn(move |req| {
-                    handle(req, engine.clone(), draft.clone(), tokenizer.clone(), sem.clone(), batch.clone())
-                });
-                let conn = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
-                if let Err(e) = conn.await {
-                    eprintln!("connection error: {e}");
-                }
-            });
-        }
-    })
+enum Ev {
+    /// the reply's decoded text so far
+    Text(String),
+    Done(Stats),
+    Err(String),
 }
 
-async fn handle(
-    req: Request<Incoming>,
-    engine: Arc<dyn Engine>,
-    draft: Option<Arc<dyn Engine>>,
-    tokenizer: Arc<Tokenizer>,
-    sem: Arc<Semaphore>,
-    batch: Option<std::sync::mpsc::Sender<crate::batch::Job>>,
-) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
-    if (req.method(), req.uri().path()) != (&Method::POST, "/generate") {
-        return Ok(reply(
-            StatusCode::NOT_FOUND,
-            json!({"error": "single endpoint: POST /generate — JSON body with prompt (required), max_tokens, temperature, top_p, seed, chat"}),
-        ));
-    }
-
-    let body = req.collect().await?.to_bytes();
-    let opt: GenOptions = match serde_json::from_slice(&body) {
-        Ok(o) => o,
-        Err(e) => {
-            return Ok(reply(StatusCode::BAD_REQUEST, json!({"error": format!("invalid JSON: {e}")})))
-        }
-    };
-
-    // Batched serving: hand the request to the scheduler and await its reply.
-    if let Some(tx) = &batch {
-        let (rtx, rrx) = tokio::sync::oneshot::channel();
-        let sent = tx.send(crate::batch::Job { opt, resp: rtx }).is_ok();
-        let out = if sent { rrx.await.ok() } else { None };
-        return Ok(match out {
-            Some(Ok(out)) => reply(
-                StatusCode::OK,
-                json!({
-                    "text": out.text,
-                    "prompt_tokens": out.prompt_tokens,
-                    "generated_tokens": out.generated_tokens,
-                    "tok_per_sec": out.generated_tokens as f64 / out.decode_secs.max(1e-9),
-                }),
-            ),
-            Some(Err(e)) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
-            None => reply(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error": "the batch scheduler is gone"}),
-            ),
-        });
-    }
-
-    // Wait for a generation slot (FIFO). The permit moves into the blocking task so
-    // the slot frees exactly when generation finishes.
-    let permit = sem.acquire_owned().await.expect("semaphore is never closed");
-
-    // Heavy compute must leave the async threads, or it stalls tokio's event loop.
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        generate(engine.as_ref(), draft.as_deref(), &tokenizer, &opt, |_| {})
-    })
-    .await;
-
-    Ok(match result {
-        Ok(Ok(out)) => reply(
-            StatusCode::OK,
-            json!({
-                "text": out.text,
-                "prompt_tokens": out.prompt_tokens,
-                "generated_tokens": out.generated_tokens,
-                "tok_per_sec": out.generated_tokens as f64 / out.decode_secs.max(1e-9),
-            }),
-        ),
-        Ok(Err(e)) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
-        Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
-    })
+struct Job {
+    prompt: Vec<u32>,
+    params: Params,
+    tx: amp::UnboundedSender<Ev>,
 }
 
-fn reply(status: StatusCode, value: serde_json::Value) -> Response<Full<Bytes>> {
+struct Shared {
+    jobs: mpsc::Sender<Job>,
+    template: Template,
+    tok: tokenizers::Tokenizer,
+    name: String,
+    max_ctx: usize,
+}
+
+fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+
+fn full(status: StatusCode, j: Json) -> Response<Body> {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(value.to_string())))
-        .expect("built from constants; cannot fail")
+        .header("access-control-allow-origin", "*")
+        .body(Full::new(Bytes::from(j.to_string())).boxed())
+        .unwrap()
+}
+
+fn error(status: StatusCode, msg: &str) -> Response<Body> {
+    full(status, json!({"error": {"message": msg, "type": "invalid_request_error"}}))
+}
+
+fn params(req: &Json, default_max: usize) -> Params {
+    let f = |k: &str| req.get(k).and_then(|v| v.as_f64());
+    let stop = match req.get("stop") {
+        Some(Json::String(s)) => vec![s.clone()],
+        Some(Json::Array(a)) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+        _ => Vec::new(),
+    };
+    Params {
+        temperature: f("temperature").unwrap_or(1.0) as f32,
+        top_p: f("top_p").unwrap_or(1.0) as f32,
+        top_k: req.get("top_k").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        max_tokens: req
+            .get("max_completion_tokens")
+            .or_else(|| req.get("max_tokens"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(default_max),
+        seed: req.get("seed").and_then(|v| v.as_u64()),
+        stop,
+    }
+}
+
+fn usage(s: &Stats) -> Json {
+    json!({
+        "prompt_tokens": s.prompt_tokens,
+        "completion_tokens": s.completion_tokens,
+        "total_tokens": s.prompt_tokens + s.completion_tokens,
+        "prompt_tokens_details": {"cached_tokens": s.cached_tokens},
+    })
+}
+
+fn sse(j: &Json) -> Bytes { Bytes::from(format!("data: {j}\n\n")) }
+
+/// Turns the reply's growing text into OpenAI chat deltas.
+#[derive(Default)]
+struct Deltas {
+    sent: Vec<usize>,
+    tools: usize,
+}
+
+impl Deltas {
+    fn next(&mut self, raw: &str, done: bool) -> Vec<Json> {
+        let segs = chat::segments(raw);
+        let mut out = Vec::new();
+        for (i, s) in segs.iter().enumerate() {
+            if self.sent.len() <= i {
+                self.sent.push(0);
+            }
+            match s.kind {
+                Kind::Thinking | Kind::Text => {
+                    let body = if s.kind == Kind::Thinking && self.sent[i] == 0 { s.body.trim_start() } else { &s.body[..] };
+                    let skip = if s.kind == Kind::Thinking { s.body.len() - body.len() } else { 0 };
+                    let have = s.body.len();
+                    let from = self.sent[i].max(skip);
+                    if have > from && s.body.is_char_boundary(from) {
+                        let piece = &s.body[from..];
+                        let key = if s.kind == Kind::Thinking { "reasoning_content" } else { "content" };
+                        out.push(json!({ key: piece }));
+                        self.sent[i] = have;
+                    }
+                }
+                Kind::Tool => {
+                    if (s.closed || done) && self.sent[i] == 0 {
+                        if let Some(c) = chat::tool_call(s, self.tools) {
+                            out.push(json!({"tool_calls": [{
+                                "index": self.tools, "id": c.id, "type": "function",
+                                "function": {"name": c.name, "arguments": c.arguments.to_string()}
+                            }]}));
+                            self.tools += 1;
+                        }
+                        self.sent[i] = 1;
+                    }
+                }
+                Kind::Other => {}
+            }
+        }
+        out
+    }
+}
+
+async fn chat_completions(sh: &'static Shared, req: Json) -> Response<Body> {
+    let Some(messages) = req.get("messages").and_then(|m| m.as_array()) else {
+        return error(StatusCode::BAD_REQUEST, "messages is required");
+    };
+    let effort = req
+        .get("reasoning_effort")
+        .or_else(|| req.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")))
+        .cloned();
+    let tools = req.get("tools").filter(|_| req.get("tool_choice").and_then(|c| c.as_str()) != Some("none"));
+    let text = match sh.template.render(messages, tools, effort.as_ref()) {
+        Ok(t) => t,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &format!("chat template: {e}")),
+    };
+    let prompt = match sh.tok.encode(text, false) {
+        Ok(e) => e.get_ids().to_vec(),
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
+    if prompt.len() >= sh.max_ctx {
+        return error(StatusCode::BAD_REQUEST, &format!("prompt is {} tokens; the context holds {}", prompt.len(), sh.max_ctx));
+    }
+    let p = params(&req, sh.max_ctx - prompt.len());
+    let (tx, mut rx) = amp::unbounded_channel();
+    if sh.jobs.send(Job { prompt, params: p, tx }).is_err() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
+    }
+    let id = format!("chatcmpl-{:x}", now() ^ (std::process::id() as u64) << 20 ^ rand::random::<u32>() as u64);
+    let model = req.get("model").and_then(|m| m.as_str()).unwrap_or(&sh.name).to_string();
+    let stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_usage = req.pointer("/stream_options/include_usage").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    if !stream {
+        let mut raw = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                Ev::Text(t) => raw = t,
+                Ev::Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+                Ev::Done(st) => {
+                    let (msg, calls) = chat::assistant_message(&raw);
+                    let finish = if !calls.is_empty() { "tool_calls" } else { st.finish };
+                    return full(StatusCode::OK, json!({
+                        "id": id, "object": "chat.completion", "created": now(), "model": model,
+                        "choices": [{"index": 0, "message": msg, "finish_reason": finish, "logprobs": null}],
+                        "usage": usage(&st),
+                    }));
+                }
+            }
+        }
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "engine stopped");
+    }
+
+    let (btx, brx) = amp::unbounded_channel::<Bytes>();
+    tokio::spawn(async move {
+        let chunk = |delta: Json, finish: Json| {
+            json!({"id": id, "object": "chat.completion.chunk", "created": now(), "model": model,
+                   "choices": [{"index": 0, "delta": delta, "finish_reason": finish, "logprobs": null}]})
+        };
+        let _ = btx.send(sse(&chunk(json!({"role": "assistant", "content": ""}), Json::Null)));
+        let mut d = Deltas::default();
+        let mut raw = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                Ev::Text(t) => {
+                    raw = t;
+                    for delta in d.next(&raw, false) {
+                        if btx.send(sse(&chunk(delta, Json::Null))).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Ev::Err(e) => {
+                    let _ = btx.send(sse(&json!({"error": {"message": e}})));
+                    break;
+                }
+                Ev::Done(st) => {
+                    for delta in d.next(&raw, true) {
+                        let _ = btx.send(sse(&chunk(delta, Json::Null)));
+                    }
+                    let finish = if d.tools > 0 { "tool_calls" } else { st.finish };
+                    let _ = btx.send(sse(&chunk(json!({}), json!(finish))));
+                    if include_usage {
+                        let mut u = chunk(json!({}), Json::Null);
+                        u["choices"] = json!([]);
+                        u["usage"] = usage(&st);
+                        let _ = btx.send(sse(&u));
+                    }
+                    break;
+                }
+            }
+        }
+        let _ = btx.send(Bytes::from_static(b"data: [DONE]\n\n"));
+    });
+    sse_response(brx)
+}
+
+fn sse_response(brx: amp::UnboundedReceiver<Bytes>) -> Response<Body> {
+    let s = tokio_stream_from(brx).map(|b| Ok::<_, Infallible>(Frame::data(b)));
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .header("access-control-allow-origin", "*")
+        .body(BodyExt::boxed(StreamBody::new(s)))
+        .unwrap()
+}
+
+fn tokio_stream_from(mut rx: amp::UnboundedReceiver<Bytes>) -> impl futures_util::Stream<Item = Bytes> {
+    futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
+}
+
+async fn completions(sh: &'static Shared, req: Json) -> Response<Body> {
+    let text = match req.get("prompt") {
+        Some(Json::String(s)) => s.clone(),
+        Some(Json::Array(a)) if a.len() == 1 && a[0].is_string() => a[0].as_str().unwrap().to_string(),
+        _ => return error(StatusCode::BAD_REQUEST, "prompt must be a string"),
+    };
+    let prompt = match sh.tok.encode(text, false) {
+        Ok(e) => e.get_ids().to_vec(),
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
+    if prompt.is_empty() || prompt.len() >= sh.max_ctx {
+        return error(StatusCode::BAD_REQUEST, "prompt is empty or longer than the context");
+    }
+    let mut p = params(&req, 16);
+    if req.get("max_tokens").is_none() {
+        p.max_tokens = 16;
+    }
+    let (tx, mut rx) = amp::unbounded_channel();
+    if sh.jobs.send(Job { prompt, params: p, tx }).is_err() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
+    }
+    let id = format!("cmpl-{:x}", now() ^ rand::random::<u32>() as u64);
+    let model = req.get("model").and_then(|m| m.as_str()).unwrap_or(&sh.name).to_string();
+    if !req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let mut raw = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                Ev::Text(t) => raw = t,
+                Ev::Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+                Ev::Done(st) => {
+                    return full(StatusCode::OK, json!({
+                        "id": id, "object": "text_completion", "created": now(), "model": model,
+                        "choices": [{"index": 0, "text": raw, "finish_reason": st.finish, "logprobs": null}],
+                        "usage": usage(&st),
+                    }))
+                }
+            }
+        }
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "engine stopped");
+    }
+    let (btx, brx) = amp::unbounded_channel::<Bytes>();
+    tokio::spawn(async move {
+        let mut sent = 0usize;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                Ev::Text(t) => {
+                    if t.len() > sent && t.is_char_boundary(sent) {
+                        let piece = &t[sent..];
+                        let j = json!({"id": id, "object": "text_completion", "created": now(), "model": model,
+                                       "choices": [{"index": 0, "text": piece, "finish_reason": null}]});
+                        if btx.send(sse(&j)).is_err() {
+                            return;
+                        }
+                        sent = t.len();
+                    }
+                }
+                Ev::Err(e) => {
+                    let _ = btx.send(sse(&json!({"error": {"message": e}})));
+                    break;
+                }
+                Ev::Done(st) => {
+                    let j = json!({"id": id, "object": "text_completion", "created": now(), "model": model,
+                                   "choices": [{"index": 0, "text": "", "finish_reason": st.finish}], "usage": usage(&st)});
+                    let _ = btx.send(sse(&j));
+                    break;
+                }
+            }
+        }
+        let _ = btx.send(Bytes::from_static(b"data: [DONE]\n\n"));
+    });
+    sse_response(brx)
+}
+
+async fn handle(sh: &'static Shared, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+    let path = req.uri().path().trim_end_matches('/').to_string();
+    let method = req.method().clone();
+    if method == Method::OPTIONS {
+        return Ok(Response::builder()
+            .header("access-control-allow-origin", "*")
+            .header("access-control-allow-headers", "*")
+            .header("access-control-allow-methods", "GET, POST, OPTIONS")
+            .body(Full::new(Bytes::new()).boxed())
+            .unwrap());
+    }
+    let r = match (method, path.as_str()) {
+        (Method::GET, "/health") => full(StatusCode::OK, json!({"status": "ok"})),
+        (Method::GET, "/v1/models") => full(StatusCode::OK, json!({"object": "list", "data": [
+            {"id": sh.name, "object": "model", "created": now(), "owned_by": "lokal", "max_model_len": sh.max_ctx}
+        ]})),
+        (Method::POST, "/v1/chat/completions") | (Method::POST, "/v1/completions") => {
+            let body = match req.into_body().collect().await {
+                Ok(b) => b.to_bytes(),
+                Err(_) => return Ok(error(StatusCode::BAD_REQUEST, "could not read the body")),
+            };
+            let j: Json = match serde_json::from_slice(&body) {
+                Ok(j) => j,
+                Err(e) => return Ok(error(StatusCode::BAD_REQUEST, &format!("invalid JSON: {e}"))),
+            };
+            if path == "/v1/chat/completions" { chat_completions(sh, j).await } else { completions(sh, j).await }
+        }
+        _ => error(StatusCode::NOT_FOUND, "unknown route"),
+    };
+    Ok(r)
+}
+
+pub fn serve(mut engine: Engine, template: Template, name: String, host: &str, port: u16) -> crate::Result<()> {
+    let (jtx, jrx) = mpsc::channel::<Job>();
+    let tok = engine.tok.clone();
+    let max_ctx = engine.model.max_ctx;
+    std::thread::spawn(move || {
+        for job in jrx {
+            let tx = job.tx.clone();
+            let r = engine.generate(&job.prompt, &job.params, |text| tx.send(Ev::Text(text.to_string())).is_ok());
+            let _ = match r {
+                Ok((_, st)) => {
+                    eprintln!(
+                        "request: prompt {} (cached {}) in {:.2}s | {} tokens in {:.2}s ({:.1} tok/s) | {}",
+                        st.prompt_tokens, st.cached_tokens, st.prefill_s, st.completion_tokens, st.decode_s,
+                        st.completion_tokens as f64 / st.decode_s.max(1e-9), st.finish
+                    );
+                    job.tx.send(Ev::Done(st))
+                }
+                Err(e) => {
+                    let _ = engine.reset();
+                    job.tx.send(Ev::Err(e.to_string()))
+                }
+            };
+        }
+    });
+    let sh: &'static Shared = Box::leak(Box::new(Shared { jobs: jtx, template, tok, name, max_ctx }));
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let addr: std::net::SocketAddr = format!("{host}:{port}").parse()?;
+    rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        eprintln!("serving {} on http://{addr}/v1 (OpenAI-compatible)", sh.name);
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let io = hyper_util::rt::TokioIo::new(stream);
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req| handle(sh, req));
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    })
 }
