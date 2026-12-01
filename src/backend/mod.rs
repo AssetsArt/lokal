@@ -93,8 +93,10 @@ pub trait Backend: Send + Sync {
     fn qr_prep(&self, qraw: Ptr, rraw: Ptr, qs: Ptr, rs: Ptr, full: bool, pos: Ptr, q: Ptr, r: Ptr, t: usize)
                -> crate::Result<()>;
     #[allow(clippy::too_many_arguments)]
-    /// `add` != 0: out = add + bf16(conv), rounded to bf16 when `round`.
-    fn sconv(&self, x: Ptr, w: Ptr, dyn_: Ptr, state: Ptr, out: Ptr, t: usize, c: usize, round: bool, add: Ptr)
+    /// `add` != 0: out = add + bf16(conv), rounded to bf16 when `round`. `wt` != 0: x is the 8 experts' rows
+    /// [t, 8, c] and the input is their bf16 weighted sum.
+    #[allow(clippy::too_many_arguments)]
+    fn sconv(&self, x: Ptr, w: Ptr, dyn_: Ptr, state: Ptr, out: Ptr, t: usize, c: usize, round: bool, add: Ptr, wt: Ptr)
              -> crate::Result<()>;
     #[allow(clippy::too_many_arguments)]
     fn kv_store(&self, k: Ptr, v: Ptr, kc: Ptr, vc: Ptr, pos: Ptr, ring: usize, t: usize) -> crate::Result<()>;
@@ -107,8 +109,9 @@ pub trait Backend: Send + Sync {
     fn topk(&self, scores: Ptr, bias: Ptr, n: usize, idx: Ptr, wt: Ptr, t: usize) -> crate::Result<()>;
     #[allow(clippy::too_many_arguments)]
     fn moe_up(&self, x: Ptr, idx: Ptr, np: usize, p: Part, e: Part, a: Ptr, t: usize) -> crate::Result<()>;
+    /// Each chosen expert's down rows, unweighted: y8 [t, 8, hidden].
     #[allow(clippy::too_many_arguments)]
-    fn moe_down(&self, a: Ptr, idx: Ptr, wt: Ptr, np: usize, p: Part, e: Part, out: Ptr, t: usize) -> crate::Result<()>;
+    fn moe_down8(&self, a: Ptr, idx: Ptr, np: usize, p: Part, e: Part, y8: Ptr, t: usize) -> crate::Result<()>;
     /// Experts for many tokens, grouped by expert (offs: n+1 ints, pairs: 8t ints, a: 8t*I, ypair: 8t*H scratch).
     #[allow(clippy::too_many_arguments)]
     fn moe_grouped(&self, x: Ptr, idx: Ptr, wt: Ptr, n: usize, np: usize, p: Part, e: Part, offs: Ptr, pairs: Ptr,

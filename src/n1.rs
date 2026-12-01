@@ -469,7 +469,7 @@ impl Model {
         if ly.boundary {
             stack.push(h);
         }
-        g.sconv(s.o, ly.aconv, 0, c.ca, s.resid, t, H, ly.boundary, if ly.boundary { 0 } else { h })?;
+        g.sconv(s.o, ly.aconv, 0, c.ca, s.resid, t, H, ly.boundary, if ly.boundary { 0 } else { h }, 0)?;
         let resid = s.resid;
         stack.push(resid);
         if let (Some(gs), Some(m3)) = (&ly.gates, msg(3)) {
@@ -484,11 +484,12 @@ impl Model {
         g.topk(s.scores, ly.bias, ne, s.idx, s.wt, t)?;
         if t <= 2 {
             g.moe_up(s.xn, s.idx, ly.n_p, ly.p, ly.e, s.a, t)?;
-            g.moe_down(s.a, s.idx, s.wt, ly.n_p, ly.p, ly.e, s.y, t)?;
+            g.moe_down8(s.a, s.idx, ly.n_p, ly.p, ly.e, s.ypair, t)?;
+            g.sconv(s.ypair, ly.mconv, 0, c.cm, out, t, H, true, resid, s.wt)?;
         } else {
             g.moe_grouped(s.xn, s.idx, s.wt, ne, ly.n_p, ly.p, ly.e, s.offs, s.pairs, s.a, s.ypair, s.y, t)?;
+            g.sconv(s.y, ly.mconv, 0, c.cm, out, t, H, true, resid, 0)?;
         }
-        g.sconv(s.y, ly.mconv, 0, c.cm, out, t, H, true, resid)?;
         Ok(())
     }
 

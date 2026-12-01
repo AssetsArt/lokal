@@ -305,34 +305,46 @@ __device__ __forceinline__ void q4_rows(const float* x, int ldx, const u8* codes
     int t0 = blockIdx.y * 8;
     int nt = min(8, T - t0);
     if (T == 1) {
-        // one token: inputs straight from global memory (cached), 32 codes per 16-byte load
-        int r = rblock * (blockDim.x / WARP) + threadIdx.x / WARP;
-        if (r >= N) return;
+        // one token: 4 rows per warp share each load of x (from global memory, cached); 32 codes per 16-byte load.
+        // Blocks cover 4 * (block/WARP) rows.
+        const int R = 4;
+        int r0 = (rblock * (blockDim.x / WARP) + threadIdx.x / WARP) * R;
+        if (r0 >= N) return;
         int lane = threadIdx.x % WARP;
-        const uint4* row = (const uint4*)(codes + (long)r * (K / 2));
-        const bf16* srow = scale + (long)r * (K / group);
-        float acc = 0.f;
+        int nr = min(R, N - r0);
+        float acc[R] = {0.f, 0.f, 0.f, 0.f};
         for (int c = lane; c < K / 32; c += WARP) {
-            uint4 w = row[c];
-            unsigned ws[4] = {w.x, w.y, w.z, w.w};
+            float4 xv[8];
             const float4* x4 = (const float4*)(x + c * 32);
-            float a0 = 0.f, a1 = 0.f;
 #pragma unroll
-            for (int q = 0; q < 8; q++) {
-                float4 xv = x4[q];
-                unsigned wq = ws[q / 2] >> ((q % 2) * 16);
-                float d = (float)((int)(wq & 15u) - 8) * xv.x + (float)((int)((wq >> 4) & 15u) - 8) * xv.y +
-                          (float)((int)((wq >> 8) & 15u) - 8) * xv.z + (float)((int)((wq >> 12) & 15u) - 8) * xv.w;
-                if (q < 4) a0 += d; else a1 += d;
+            for (int q = 0; q < 8; q++) xv[q] = x4[q];
+#pragma unroll
+            for (int j = 0; j < R; j++) {
+                if (j >= nr) break;
+                long r = r0 + j;
+                uint4 w = ((const uint4*)(codes + r * (K / 2)))[c];
+                unsigned ws[4] = {w.x, w.y, w.z, w.w};
+                float a0 = 0.f, a1 = 0.f;
+#pragma unroll
+                for (int q = 0; q < 8; q++) {
+                    unsigned wq = ws[q / 2] >> ((q % 2) * 16);
+                    float d = (float)((int)(wq & 15u) - 8) * xv[q].x + (float)((int)((wq >> 4) & 15u) - 8) * xv[q].y +
+                              (float)((int)((wq >> 8) & 15u) - 8) * xv[q].z + (float)((int)((wq >> 12) & 15u) - 8) * xv[q].w;
+                    if (q < 4) a0 += d; else a1 += d;
+                }
+                const bf16* srow = scale + r * (K / group);
+                if (group == 32) acc[j] += (a0 + a1) * bf(srow[c]);
+                else acc[j] += a0 * bf(srow[2 * c]) + a1 * bf(srow[2 * c + 1]);
             }
-            if (group == 32) acc += (a0 + a1) * bf(srow[c]);
-            else acc += a0 * bf(srow[2 * c]) + a1 * bf(srow[2 * c + 1]);
         }
-        acc = warp_sum(acc);
-        if (lane == 0) {
-            if (mode == 0) acc = rbf(acc);
-            else if (mode == 2) acc = tanhf(acc / cap) * cap;
-            y[r] = acc;
+#pragma unroll
+        for (int j = 0; j < R; j++) {
+            float a = warp_sum(acc[j]);
+            if (lane == 0 && j < nr) {
+                if (mode == 0) a = rbf(a);
+                else if (mode == 2) a = tanhf(a / cap) * cap;
+                y[r0 + j] = a;
+            }
         }
         return;
     }
@@ -460,14 +472,23 @@ extern "C" __global__ void qr_prep(const float* qraw, const float* rraw, const b
 // (lag 0 = current token). state[3*C] holds the 3 previous inputs (oldest first) and is updated.
 // out = (conv + x) / sqrt(norm); out_mode 0: f32, 1: rounded to bf16.
 // With add != 0: out = add + bf16(conv) (out_mode 1: then rounded to bf16).
+// With wt != 0, x is y8 [T, 8, C] and the input is bf16(sum_k y8[t, k] * wt[t, k]) (the experts' weighted sum).
 extern "C" __global__ void sconv(const float* x, const bf16* w, const float* dyn, float* state, float* out,
-                                 int T, int C, int out_mode, const float* add) {
+                                 int T, int C, int out_mode, const float* add, const float* wt) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float p0 = state[c], p1 = state[C + c], p2 = state[2 * C + c];
     float norm = dyn ? rsqrtf(9.f) : rsqrtf(5.f);
     for (int t = 0; t < T; t++) {
-        float xc = x[(long)t * C + c];
+        float xc;
+        if (wt) {
+            float acc = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; k++) acc += x[((long)t * 8 + k) * C + c] * wt[t * 8 + k];
+            xc = rbf(acc);
+        } else {
+            xc = x[(long)t * C + c];
+        }
         float y;
         if (dyn) {
             const float* d = dyn + (long)t * NKV * 4 + (c / HD) * 4;
@@ -752,35 +773,117 @@ __device__ __forceinline__ float erow_dot(const u8* row, const bf16* srow, const
     return warp_sum(acc);
 }
 
+// One group of 64 codes times 64 inputs already in registers (x[16] float4).
+template <int BITS>
+__device__ __forceinline__ float group_dot_r(const u8* row, int g, float s, const float4* xv) {
+    float acc = 0.f;
+    if (BITS == 3) {
+        const uint2* p = (const uint2*)(row + g * 24);
+        uint2 a = p[0], b = p[1], c = p[2];
+        unsigned w[6] = {a.x, a.y, b.x, b.y, c.x, c.y};
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            unsigned w0 = w[3 * j], w1 = w[3 * j + 1], w2 = w[3 * j + 2];
+            unsigned u[4] = {w0 & 0xffffffu, (w0 >> 24) | ((w1 & 0xffffu) << 8), (w1 >> 16) | ((w2 & 0xffu) << 16), w2 >> 8};
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                float4 x0 = xv[(j * 4 + k) * 2], x1 = xv[(j * 4 + k) * 2 + 1];
+                unsigned v = u[k];
+                acc += (float)((int)(v & 7u) - 4) * x0.x + (float)((int)((v >> 3) & 7u) - 4) * x0.y +
+                       (float)((int)((v >> 6) & 7u) - 4) * x0.z + (float)((int)((v >> 9) & 7u) - 4) * x0.w +
+                       (float)((int)((v >> 12) & 7u) - 4) * x1.x + (float)((int)((v >> 15) & 7u) - 4) * x1.y +
+                       (float)((int)((v >> 18) & 7u) - 4) * x1.z + (float)((int)((v >> 21) & 7u) - 4) * x1.w;
+            }
+        }
+    } else {
+        uint4 wv = *(const uint4*)(row + g * 16);
+        unsigned ws[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+        for (int q = 0; q < 16; q++) {
+            unsigned wq = ws[q / 4] >> ((q % 4) * 8);
+            acc += (float)((int)(wq & 3u) - 2) * xv[q].x + (float)((int)((wq >> 2) & 3u) - 2) * xv[q].y +
+                   (float)((int)((wq >> 4) & 3u) - 2) * xv[q].z + (float)((int)((wq >> 6) & 3u) - 2) * xv[q].w;
+        }
+    }
+    return acc * s;
+}
+
+// R rows (row pointers rows[j], scale rows srows[j]) of one expert times x (K values), sharing each x load.
+template <int BITS, int R>
+__device__ __forceinline__ void erows_dot(const u8* const* rows, const bf16* const* srows, const float* x, int K, float* out) {
+    int lane = threadIdx.x % WARP;
+    float acc[R];
+#pragma unroll
+    for (int j = 0; j < R; j++) acc[j] = 0.f;
+    for (int g = lane; g < K / 64; g += WARP) {
+        float4 xv[16];
+        const float4* x4 = (const float4*)(x + g * 64);
+#pragma unroll
+        for (int q = 0; q < 16; q++) xv[q] = x4[q];
+#pragma unroll
+        for (int j = 0; j < R; j++) acc[j] += group_dot_r<BITS>(rows[j], g, bf(srows[j][g]), xv);
+    }
+#pragma unroll
+    for (int j = 0; j < R; j++) out[j] = warp_sum(acc[j]);
+}
+
 // Gate/up rows of the 8 chosen experts and the softcapped SwiGLU: a[t, k, i] (bf16 values).
-// grid (I / (block/WARP), 8, T). Part P (3-bit) for e < np, part E (2-bit) otherwise.
+// A warp computes 2 outputs (their 2 gate and 2 up rows). grid (I / (2 * block/WARP), 8, T).
 extern "C" __global__ void moe_up(const float* x, const int* idx, int np, Part P, Part E, int I, float gcap, float ucap,
                                   float* a) {
     int k = blockIdx.y, t = blockIdx.z;
-    int row = blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP;
+    int row = (blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP) * 2;
     if (row >= I) return;
     int e = idx[t * 8 + k];
     bool p = e < np;
     int le = p ? e : e - np;
-    const Part& Q = p ? P : E;
+    const u8* w13 = p ? P.w13 : E.w13;
+    const bf16* s13 = p ? P.s13 : E.s13;
     const float* xr = x + (long)t * H;
     long rb = (long)H / 8 * (p ? 3 : 2), sb = H / 64;
-    const u8* base = Q.w13 + (long)le * 2 * I * rb;
-    const bf16* sbase = Q.s13 + (long)le * 2 * I * sb;
-    float g, u;
-    if (p) {
-        g = erow_dot<3>(base + (long)row * rb, sbase + (long)row * sb, xr, H);
-        u = erow_dot<3>(base + (long)(row + I) * rb, sbase + (long)(row + I) * sb, xr, H);
-    } else {
-        g = erow_dot<2>(base + (long)row * rb, sbase + (long)row * sb, xr, H);
-        u = erow_dot<2>(base + (long)(row + I) * rb, sbase + (long)(row + I) * sb, xr, H);
-    }
+    const u8* base = w13 + (long)le * 2 * I * rb;
+    const bf16* sbase = s13 + (long)le * 2 * I * sb;
+    const u8* rows[4] = {base + (long)row * rb, base + (long)(row + 1) * rb, base + (long)(row + I) * rb, base + (long)(row + 1 + I) * rb};
+    const bf16* srows[4] = {sbase + (long)row * sb, sbase + (long)(row + 1) * sb, sbase + (long)(row + I) * sb, sbase + (long)(row + 1 + I) * sb};
+    float d[4];
+    if (p) erows_dot<3, 4>(rows, srows, xr, H, d);
+    else erows_dot<2, 4>(rows, srows, xr, H, d);
     if (threadIdx.x % WARP == 0) {
-        g = rbf(g);
-        u = rbf(u);
-        float v = (tanhf(g / gcap) * gcap) * sigm(g) * (tanhf(u / ucap) * ucap);
-        a[((long)t * 8 + k) * I + row] = rbf(v);
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            float g = rbf(d[j]), u = rbf(d[2 + j]);
+            float v = (tanhf(g / gcap) * gcap) * sigm(g) * (tanhf(u / ucap) * ucap);
+            a[((long)t * 8 + k) * I + row + j] = rbf(v);
+        }
     }
+}
+
+// Down rows of each chosen expert, unweighted: y8[t, k, row] = bf16(a[t, k] . w2_e[row]); the weighted sum happens
+// in the next convolution (sconv with y8 != 0). A warp computes 8 rows. grid (H / (8 * block/WARP), 8, T).
+extern "C" __global__ void moe_down8(const float* a, const int* idx, int np, Part P, Part E, int I, float* y8) {
+    int k = blockIdx.y, t = blockIdx.z;
+    int row = (blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP) * 8;
+    if (row >= H) return;
+    int e = idx[t * 8 + k];
+    bool p = e < np;
+    int le = p ? e : e - np;
+    const u8* w2 = p ? P.w2 : E.w2;
+    const bf16* s2 = p ? P.s2 : E.s2;
+    long rb = (long)I / 8 * (p ? 3 : 2), sb = I / 64;
+    const u8* rows[8];
+    const bf16* srows[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        rows[j] = w2 + ((long)le * H + row + j) * rb;
+        srows[j] = s2 + ((long)le * H + row + j) * sb;
+    }
+    const float* ar = a + ((long)t * 8 + k) * I;
+    float d[8];
+    if (p) erows_dot<3, 8>(rows, srows, ar, I, d);
+    else erows_dot<2, 8>(rows, srows, ar, I, d);
+    if (threadIdx.x % WARP == 0)
+#pragma unroll
+        for (int j = 0; j < 8; j++) y8[((long)t * 8 + k) * H + row + j] = rbf(d[j]);
 }
 
 // Down rows of the 8 chosen experts, weighted and summed: out[t] (bf16 values). grid (H / (block/WARP), T).

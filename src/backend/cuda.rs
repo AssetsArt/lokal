@@ -29,7 +29,7 @@ unsafe impl Sync for Cuda {}
 
 const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "rms3", "q4mv", "q4seg", "attn_prep", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
-    "router", "topk", "moe_up", "moe_down", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
+    "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
 ];
 
 fn cubin(cc: (i32, i32)) -> crate::Result<Vec<u8>> {
@@ -315,7 +315,7 @@ impl Backend for Cuda {
 
     fn q4seg(&self, segs: &[Seg], t: usize) -> crate::Result<()> {
         assert!(!segs.is_empty() && segs.len() <= 8);
-        let rows = 256 / WARP as usize;
+        let rows = if t == 1 { 4 * 256 / WARP as usize } else { 256 / WARP as usize };
         let mut b = Vec::new();
         let mut total = 0u32;
         for i in 0..8 {
@@ -371,7 +371,7 @@ impl Backend for Cuda {
 
     fn q4mv(&self, x: Ptr, ldx: usize, codes: Ptr, scale: Ptr, n: usize, k: usize, group: usize, y: Ptr, ldy: usize,
             mode: i32, cap: f32, t: usize) -> crate::Result<()> {
-        let rows = 256 / WARP as usize;
+        let rows = if t == 1 { 4 * 256 / WARP as usize } else { 256 / WARP as usize };
         assert!(k % 32 == 0 && (group == 16 || group == 32));
         if t >= MMA_MIN && group == 32 && mode == 0 && k % 64 == 0 {
             return self.go("q4mm", (div(n, 64), div(t, 64), 1), 128, 0,
@@ -406,10 +406,10 @@ impl Backend for Cuda {
         )
     }
 
-    fn sconv(&self, x: Ptr, w: Ptr, dyn_: Ptr, state: Ptr, out: Ptr, t: usize, c: usize, round: bool, add: Ptr)
-             -> crate::Result<()> {
+    fn sconv(&self, x: Ptr, w: Ptr, dyn_: Ptr, state: Ptr, out: Ptr, t: usize, c: usize, round: bool, add: Ptr,
+             wt: Ptr) -> crate::Result<()> {
         self.go("sconv", (div(c, 128), 1, 1), 128, 0,
-                Args::default().p(x).p(w).p(dyn_).p(state).p(out).i(t as i64).i(c as i64).i(round as i64).p(add))
+                Args::default().p(x).p(w).p(dyn_).p(state).p(out).i(t as i64).i(c as i64).i(round as i64).p(add).p(wt))
     }
 
     fn kv_store(&self, k: Ptr, v: Ptr, kc: Ptr, vc: Ptr, pos: Ptr, ring: usize, t: usize) -> crate::Result<()> {
@@ -444,15 +444,15 @@ impl Backend for Cuda {
     fn moe_up(&self, x: Ptr, idx: Ptr, np: usize, p: Part, e: Part, a: Ptr, t: usize) -> crate::Result<()> {
         let c = &crate::n1::C;
         let rows = 256 / WARP as usize;
-        self.go("moe_up", (div(c.inter, rows), 8, t as u32), 256, 0,
+        self.go("moe_up", (div(c.inter, 2 * rows), 8, t as u32), 256, 0,
                 Args::default().p(x).p(idx).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(a))
     }
 
-    fn moe_down(&self, a: Ptr, idx: Ptr, wt: Ptr, np: usize, p: Part, e: Part, out: Ptr, t: usize) -> crate::Result<()> {
+    fn moe_down8(&self, a: Ptr, idx: Ptr, np: usize, p: Part, e: Part, y8: Ptr, t: usize) -> crate::Result<()> {
         let c = &crate::n1::C;
-        let rows = 256 / WARP as usize;
-        self.go("moe_down", (div(c.hidden, rows), t as u32, 1), 256, 0,
-                Args::default().p(a).p(idx).p(wt).i(np as i64).part(p).part(e).i(c.inter as i64).p(out))
+        let rows = 8 * 256 / WARP as usize;
+        self.go("moe_down8", (div(c.hidden, rows), 8, t as u32), 256, 0,
+                Args::default().p(a).p(idx).i(np as i64).part(p).part(e).i(c.inter as i64).p(y8))
     }
 
     fn moe_grouped(&self, x: Ptr, idx: Ptr, wt: Ptr, n: usize, np: usize, p: Part, e: Part, offs: Ptr, pairs: Ptr,
