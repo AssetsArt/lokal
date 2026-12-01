@@ -758,10 +758,10 @@ extern "C" __global__ void attend(const float* q, const float* r, const bf16* pr
     }
 }
 
-// Prompt reading: attention of 16 tokens x the 3 query heads of one kv head per block, so each key and value
-// is read once per 16 tokens. Keys in tiles of 64 in shared memory (K transposed so that lane = key reads
+// Prompt reading: attention of 16 tokens of one query head per block, so each key and value is read once per
+// 16 tokens (and once per query head). Keys in tiles of 64 in shared memory (K transposed so that lane = key reads
 // without bank conflicts); online softmax per query row; same arithmetic as `attend` (relative bias, sink,
-// output gate). grid (NKV, ceil(T / 16)), block 256, dynamic shared memory 76 KB.
+// output gate). grid (NH, ceil(T / 16)), block 256, dynamic shared memory 36 KB.
 #define QT 16
 #define KT 64
 extern "C" __global__ void attend_tile(const float* q, const float* r, const bf16* proj, const float* hq,
@@ -770,17 +770,15 @@ extern "C" __global__ void attend_tile(const float* q, const float* r, const bf1
     extern __shared__ unsigned char smraw[];
     bf16* KsT = (bf16*)smraw;                // [HD][KT]
     bf16* Vs = KsT + KT * HD;                // [KT][HD]
-    bf16* Ps = Vs + KT * HD;                 // [DREL][REL]
     const int GQ = NH / NKV;                 // query heads per kv head
-    const int ROWS = QT * GQ;                // 48
-    bf16* Qs = Ps + DREL * REL;              // [ROWS][HD]
-    int kvh = blockIdx.x, t0 = blockIdx.y * QT;
+    const int ROWS = QT;                     // one query head
+    bf16* Qs = Vs + KT * HD;                 // [ROWS][HD]
+    int qh = blockIdx.x, kvh = qh / GQ, t0 = blockIdx.y * QT;
     int lane = threadIdx.x % WARP, w = threadIdx.x / WARP, nw = blockDim.x / WARP;
     int pos0 = *posp;
-    for (int i = threadIdx.x; i < DREL * REL; i += blockDim.x) Ps[i] = proj[i];
     for (int i = threadIdx.x; i < ROWS * HD; i += blockDim.x) {
-        int row = i / HD, d = i % HD, tk = t0 + row / GQ;
-        Qs[i] = tk < T ? tobf(q[(long)tk * NH * HD + (kvh * GQ + row % GQ) * HD + d]) : (bf16)0;
+        int row = i / HD, d = i % HD, tk = t0 + row;
+        Qs[i] = tk < T ? tobf(q[(long)tk * NH * HD + qh * HD + d]) : (bf16)0;
     }
     const int RPW = (ROWS + 7) / 8;          // rows per warp with 8 warps
     float m[RPW], den[RPW], acc[RPW][4], sk[RPW], rr[RPW][DREL];
@@ -789,9 +787,9 @@ extern "C" __global__ void attend_tile(const float* q, const float* r, const bf1
 #pragma unroll
     for (int j = 0; j < RPW; j++) {
         int row = w + j * nw;
-        live[j] = row < ROWS && t0 + row / GQ < T;
-        tok[j] = t0 + row / GQ;
-        head[j] = kvh * GQ + row % GQ;
+        live[j] = row < ROWS && t0 + row < T;
+        tok[j] = t0 + row;
+        head[j] = qh;
         m[j] = -1e30f; den[j] = 0.f; sk[j] = 0.f;
 #pragma unroll
         for (int d = 0; d < 4; d++) acc[j][d] = 0.f;
@@ -844,7 +842,7 @@ extern "C" __global__ void attend_tile(const float* q, const float* r, const bf1
                     if (dist < REL) {
                         float b = 0.f;
 #pragma unroll
-                        for (int e = 0; e < DREL; e++) b += rr[j][e] * bf(Ps[e * REL + dist]);
+                        for (int e = 0; e < DREL; e++) b += rr[j][e] * bf(proj[e * REL + dist]);
                         d += rbf(b);
                     }
                 }
@@ -1425,17 +1423,21 @@ __device__ __forceinline__ void store_tile(float acc[4][2][4], float (*Cs)[TN + 
         }
 }
 
-struct GemmSmem {
-    bf16 Xs[TM][LDS];
-    bf16 Ws[TN][LDS];
-    float Ss[TN][4];
+// The result tile reuses the input tiles' space (they are dead by then): ~20 KB per block.
+union GemmSmem {
+    struct {
+        bf16 Xs[TM][LDS];
+        bf16 Ws[TN][LDS];
+        float Ss[TN][4];
+    } in;
+    float Cs[TM][TN + 4];
 };
 
 // Dense 4-bit matrices of several segments (as q4seg: K = H, group 32, bf16 outputs), T tokens.
 // grid (sum over segments of ceil(n / TN), ceil(T / TM)), block 128.
-extern "C" __global__ void q4seg_mma(Segs S, int T) {
+extern "C" __global__ void __launch_bounds__(128, 4) q4seg_mma(Segs S, int T) {
     __shared__ GemmSmem sm;
-    __shared__ float Cs[TM][TN + 4];
+    float (*Cs)[TN + 4] = sm.Cs;
     int b = blockIdx.x, i = 0;
     while (i < S.count - 1 && b >= S.s[i].blocks) { b -= S.s[i].blocks; i++; }
     const Seg& g = S.s[i];
@@ -1445,7 +1447,7 @@ extern "C" __global__ void q4seg_mma(Segs S, int T) {
         4, 32, H,
         [&](int r) -> const float* { return t0 + r < T ? g.x + (long)(t0 + r) * H : (const float*)0; },
         [&](int r) -> const u8* { return n0 + r < g.n ? g.codes + (long)(n0 + r) * (H / 2) : (const u8*)0; },
-        [&](int r) -> const bf16* { return g.scale + (long)(n0 + r) * (H / 32); }, sm.Xs, sm.Ws, sm.Ss, acc);
+        [&](int r) -> const bf16* { return g.scale + (long)(n0 + r) * (H / 32); }, sm.in.Xs, sm.in.Ws, sm.in.Ss, acc);
     store_tile(acc, Cs);
     __syncthreads();
     for (int e = threadIdx.x; e < TM * TN; e += blockDim.x) {
@@ -1455,17 +1457,17 @@ extern "C" __global__ void q4seg_mma(Segs S, int T) {
 }
 
 // One dense 4-bit matrix with any K (multiple of 64) and group 32: y = bf16(x W^T). grid (ceil(N/TN), ceil(T/TM)).
-extern "C" __global__ void q4mm(const float* x, int ldx, const u8* codes, const bf16* scale, int N, int K, float* y,
+extern "C" __global__ void __launch_bounds__(128, 4) q4mm(const float* x, int ldx, const u8* codes, const bf16* scale, int N, int K, float* y,
                                 int ldy, int T) {
     __shared__ GemmSmem sm;
-    __shared__ float Cs[TM][TN + 4];
+    float (*Cs)[TN + 4] = sm.Cs;
     int n0 = blockIdx.x * TN, t0 = blockIdx.y * TM;
     float acc[4][2][4] = {};
     tile_gemm(
         4, 32, K,
         [&](int r) -> const float* { return t0 + r < T ? x + (long)(t0 + r) * ldx : (const float*)0; },
         [&](int r) -> const u8* { return n0 + r < N ? codes + (long)(n0 + r) * (K / 2) : (const u8*)0; },
-        [&](int r) -> const bf16* { return scale + (long)(n0 + r) * (K / 32); }, sm.Xs, sm.Ws, sm.Ss, acc);
+        [&](int r) -> const bf16* { return scale + (long)(n0 + r) * (K / 32); }, sm.in.Xs, sm.in.Ws, sm.in.Ss, acc);
     store_tile(acc, Cs);
     __syncthreads();
     for (int e = threadIdx.x; e < TM * TN; e += blockDim.x) {
@@ -1476,10 +1478,10 @@ extern "C" __global__ void q4mm(const float* x, int ldx, const u8* codes, const 
 
 // Experts grouped (pairs sorted by expert, see moe_sort). Up: 32 gate rows and the matching 32 up rows per block,
 // then the softcapped SwiGLU. grid (I / 32, n experts), block 128; token tiles looped inside.
-extern "C" __global__ void moe_up_mma(const float* x, const int* offs, const int* pairs, int np, Part P, Part E, int I,
+extern "C" __global__ void __launch_bounds__(128, 4) moe_up_mma(const float* x, const int* offs, const int* pairs, int np, Part P, Part E, int I,
                                       float gcap, float ucap, float* a) {
     __shared__ GemmSmem sm;
-    __shared__ float Cs[TM][TN + 4];
+    float (*Cs)[TN + 4] = sm.Cs;
     int e = blockIdx.y;
     int b = offs[e], cnt = offs[e + 1] - b;
     if (cnt == 0) return;
@@ -1497,7 +1499,7 @@ extern "C" __global__ void moe_up_mma(const float* x, const int* offs, const int
             [&](int r) -> const float* { return c0 + r < cnt ? x + (long)(pairs[b + c0 + r] / 8) * H : (const float*)0; },
             [&](int r) -> const u8* { return base + (long)(r < 32 ? r0 + r : I + r0 + r - 32) * rb; },
             [&](int r) -> const bf16* { return sbase + (long)(r < 32 ? r0 + r : I + r0 + r - 32) * sb; },
-            sm.Xs, sm.Ws, sm.Ss, acc);
+            sm.in.Xs, sm.in.Ws, sm.in.Ss, acc);
         store_tile(acc, Cs);
         __syncthreads();
         for (int q = threadIdx.x; q < TM * 32; q += blockDim.x) {
@@ -1513,10 +1515,10 @@ extern "C" __global__ void moe_up_mma(const float* x, const int* offs, const int
 }
 
 // Down: ypair[pair, row] = bf16(a[pair] . w2_e[row]). grid (H / TN, n experts), block 128.
-extern "C" __global__ void moe_down_mma(const float* a, const int* offs, const int* pairs, int np, Part P, Part E, int I,
+extern "C" __global__ void __launch_bounds__(128, 4) moe_down_mma(const float* a, const int* offs, const int* pairs, int np, Part P, Part E, int I,
                                         float* ypair) {
     __shared__ GemmSmem sm;
-    __shared__ float Cs[TM][TN + 4];
+    float (*Cs)[TN + 4] = sm.Cs;
     int e = blockIdx.y;
     int b = offs[e], cnt = offs[e + 1] - b;
     if (cnt == 0) return;
@@ -1533,7 +1535,7 @@ extern "C" __global__ void moe_down_mma(const float* a, const int* offs, const i
             bits, 64, I,
             [&](int r) -> const float* { return c0 + r < cnt ? a + (long)pairs[b + c0 + r] * I : (const float*)0; },
             [&](int r) -> const u8* { return base + (long)(r0 + r) * rb; },
-            [&](int r) -> const bf16* { return sbase + (long)(r0 + r) * sb; }, sm.Xs, sm.Ws, sm.Ss, acc);
+            [&](int r) -> const bf16* { return sbase + (long)(r0 + r) * sb; }, sm.in.Xs, sm.in.Ws, sm.in.Ss, acc);
         store_tile(acc, Cs);
         __syncthreads();
         for (int q = threadIdx.x; q < TM * TN; q += blockDim.x) {

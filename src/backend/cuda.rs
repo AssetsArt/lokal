@@ -437,7 +437,7 @@ impl Backend for Cuda {
     fn attend(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, pos: Ptr,
               ring: usize, sliding: bool, out: Ptr, t: usize) -> crate::Result<()> {
         if t >= MMA_MIN {
-            return self.go("attend_tile", (8, div(t, 16), 1), 256, 76 * 1024,
+            return self.go("attend_tile", (24, div(t, 16), 1), 256, 36 * 1024,
                 Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(pos).i(ring as i64)
                     .i(sliding as i64).p(out).i(t as i64));
         }
