@@ -1166,11 +1166,32 @@ extern "C" __global__ void moe_sort(const int* idx, int n, int T, int* offs, int
         offs[n] = a;
     }
     __syncthreads();
-    // stable order: one thread per expert walks the pairs in order
-    for (int e = threadIdx.x; e < n; e += blockDim.x) {
-        int w = pos[e];
-        for (int p = 0; p < T * 8; p++)
-            if (idx[p] == e) pairs[w++] = p;
+    // stable order, a block-wide tile of pairs at a time: a pair's place is its expert's position, plus the
+    // same-expert pairs of earlier warps in the tile, plus those of earlier lanes in its warp.
+    __shared__ int cw[32][129];
+    int lane = threadIdx.x % 32, w = threadIdx.x / 32, nw = blockDim.x / 32;
+    for (int i = threadIdx.x; i < 32 * 129; i += blockDim.x) cw[i / 129][i % 129] = 0;
+    __syncthreads();
+    for (int p0 = 0; p0 < T * 8; p0 += blockDim.x) {
+        int p = p0 + threadIdx.x;
+        int e = p < T * 8 ? idx[p] : n;  // n: no pair
+        unsigned peers = __match_any_sync(0xffffffffu, e);
+        int rank = __popc(peers & ((1u << lane) - 1u));
+        if (rank == 0) cw[w][e] = __popc(peers);
+        __syncthreads();
+        if (e < n) {
+            int base = pos[e];
+            for (int v = 0; v < w; v++) base += cw[v][e];
+            pairs[base + rank] = p;
+        }
+        __syncthreads();
+        for (int x = threadIdx.x; x < n; x += blockDim.x) {
+            int t = 0;
+            for (int v = 0; v < nw; v++) { t += cw[v][x]; cw[v][x] = 0; }
+            pos[x] += t;
+        }
+        if (threadIdx.x < nw) cw[threadIdx.x][n] = 0;
+        __syncthreads();
     }
 }
 
