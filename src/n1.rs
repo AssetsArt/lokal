@@ -7,7 +7,7 @@
 //! bias, per-token sinks, short convolutions, top-8 experts (a few per layer in
 //! 3 bits, the rest in 2 bits), 4-bit attention and token tables.
 
-use crate::backend::{Backend, Part, Ptr};
+use crate::backend::{AttnPrep, Backend, Part, Ptr, Seg};
 use crate::weights::Weights;
 
 pub struct Consts {
@@ -119,6 +119,7 @@ struct Scratch {
     mixo: Ptr,
     msgs: Ptr,
     g: [Ptr; 3],
+    z: Ptr,
     hq: Ptr,
     hk: Ptr,
     hv: Ptr,
@@ -143,6 +144,9 @@ struct Scratch {
     wt: Ptr,
     a: Ptr,
     y: Ptr,
+    offs: Ptr,
+    pairs: Ptr,
+    ypair: Ptr,
     yc: Ptr,
     fin: Ptr,
     logits: Ptr,
@@ -325,6 +329,7 @@ impl Model {
             mixo: f(3 * t * H)?,
             msgs: f(4 * t * H)?,
             g: [f(t * H)?, f(t * H)?, f(t * H)?],
+            z: f(t * 64)?,
             hq: f(t * H)?,
             hk: f(t * H)?,
             hv: f(t * H)?,
@@ -349,6 +354,9 @@ impl Model {
             wt: f(t * 8)?,
             a: f(t * 8 * C.inter)?,
             y: f(t * H)?,
+            offs: f(130)?,
+            pairs: f(t * 8)?,
+            ypair: f(t * 8 * H)?,
             yc: f(t * H)?,
             fin: f(t * H)?,
             logits: f(vocab)?,
@@ -402,7 +410,7 @@ impl Model {
         // attention inputs
         let (mut xq, mut xk, mut xv) = (h, h, h);
         if let Some((q, m)) = ly.q_attn {
-            g.mix(&stack, q, m, s.mixo, t)?;
+            g.mix(&stack, q, m, s.mixo, t, 0)?;
             xq = s.mixo;
             if m == 3 {
                 xk = s.mixo + (n * 4) as u64;
@@ -414,68 +422,73 @@ impl Model {
         }
         if let (Some(gs), Some(_)) = (&ly.gates, msgs) {
             let m = |i| msg(i).unwrap();
-            g.gate(xq, m(0), gs[0].down, gs[0].fw, gs[0].gw, s.g[0], t)?;
-            g.gate(xk, m(1), gs[1].down, gs[1].fw, gs[1].gw, s.g[1], t)?;
-            g.gate(xv, m(2), gs[2].down, gs[2].fw, gs[2].gw, s.g[2], t)?;
+            let io = |i: usize, x: Ptr| [x, m(i), gs[i].down, gs[i].fw, gs[i].gw, s.g[i]];
+            g.gates(&[io(0, xq), io(1, xk), io(2, xv)], s.z, t)?;
             xq = s.g[0];
             xk = s.g[1];
             xv = s.g[2];
         }
-        g.rms_w(xq, ly.norm_q, s.hq, t, H)?;
         let (hk, hv) = if xk == xq && xv == xq && ly.sliding {
+            g.rms3(&[(xq, ly.norm_q, s.hq)], t)?;
             (s.hq, s.hq)
         } else {
-            g.rms_w(xk, ly.norm_k, s.hk, t, H)?;
-            g.rms_w(xv, ly.norm_v, s.hv, t, H)?;
+            g.rms3(&[(xq, ly.norm_q, s.hq), (xk, ly.norm_k, s.hk), (xv, ly.norm_v, s.hv)], t)?;
             (s.hk, s.hv)
         };
-        // attention
-        self.mm(s.hq, &ly.wq, s.qraw, t)?;
-        self.mm(s.hq, &ly.wr, s.rraw, t)?;
-        self.mm(hk, &ly.wk, s.kraw, t)?;
-        self.mm(hv, &ly.wv, s.vraw, t)?;
-        g.qr_prep(s.qraw, s.rraw, ly.q_scale, ly.r_scale, !ly.sliding, s.pos, s.q, s.r, t)?;
+        // attention: all projections in one launch
+        let seg = |w: &Q4, x: Ptr, y: Ptr| Seg { codes: w.codes, scale: w.scale, x, y, n: w.n };
+        let mut segs = vec![
+            seg(&ly.wq, s.hq, s.qraw),
+            seg(&ly.wr, s.hq, s.rraw),
+            seg(&ly.wg, s.hq, s.gatev),
+            seg(&ly.wk, hk, s.kraw),
+            seg(&ly.wv, hv, s.vraw),
+        ];
         let (kd, vd) = match (&ly.kdyn, &ly.vdyn) {
             (Some(kd), Some(vd)) => {
-                self.mm(hk, kd, s.kdyn, t)?;
-                self.mm(hv, vd, s.vdyn, t)?;
+                segs.push(seg(kd, hk, s.kdyn));
+                segs.push(seg(vd, hv, s.vdyn));
                 (s.kdyn, s.vdyn)
             }
             _ => (0, 0),
         };
-        g.sconv(s.kraw, ly.kconv, kd, c.ck, s.kconv, t, NKVD, false)?;
-        g.sconv(s.vraw, ly.vconv, vd, c.cv, s.vconv, t, NKVD, false)?;
-        g.kv_store(s.kconv, s.vconv, c.kc, c.vc, s.pos, c.ring, t)?;
-        g.bmv(s.hq, H, ly.sink, 24, H, s.sink, 24, t)?;
-        g.attend(s.q, s.r, ly.proj, s.sink, c.kc, c.vc, s.pos, c.ring, ly.sliding, s.att, t)?;
-        self.mm(s.hq, &ly.wg, s.gatev, t)?;
-        g.gate_mul(s.att, s.gatev, t * 3072)?;
+        g.q4seg(&segs, t)?;
+        g.attn_prep(
+            &AttnPrep {
+                qraw: s.qraw, rraw: s.rraw, q_scale: ly.q_scale, r_scale: ly.r_scale,
+                kraw: s.kraw, vraw: s.vraw, kw: ly.kconv, vw: ly.vconv, kdyn: kd, vdyn: vd,
+                ck: c.ck, cv: c.cv, kc: c.kc, vc: c.vc, q: s.q, r: s.r, pos: s.pos,
+                ring: c.ring, full: !ly.sliding,
+            },
+            t,
+        )?;
+        g.attend(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, c.kc, c.vc, s.pos, c.ring, ly.sliding, s.att, t)?;
         self.mm(s.att, &ly.wo, s.o, t)?;
-        g.sconv(s.o, ly.aconv, 0, c.ca, s.oc, t, H, true)?;
         // residual and experts
         let mut stack: Vec<Ptr> = blocks.to_vec();
-        let resid = if ly.boundary {
+        if ly.boundary {
             stack.push(h);
-            s.oc
-        } else {
-            g.add(h, s.oc, s.resid, n, false)?;
-            s.resid
-        };
-        stack.push(resid);
-        g.mix(&stack, ly.q_mlp, 1, s.mixo, t)?;
-        let mut x = s.mixo;
-        if let (Some(gs), Some(m3)) = (&ly.gates, msg(3)) {
-            g.gate(x, m3, gs[3].down, gs[3].fw, gs[3].gw, s.g[0], t)?;
-            x = s.g[0];
         }
-        g.rms_w(x, ly.norm_mlp, s.xn, t, H)?;
+        g.sconv(s.o, ly.aconv, 0, c.ca, s.resid, t, H, ly.boundary, if ly.boundary { 0 } else { h })?;
+        let resid = s.resid;
+        stack.push(resid);
+        if let (Some(gs), Some(m3)) = (&ly.gates, msg(3)) {
+            g.mix(&stack, ly.q_mlp, 1, s.mixo, t, 0)?;
+            g.gates(&[[s.mixo, m3, gs[3].down, gs[3].fw, gs[3].gw, s.g[0]]], s.z, t)?;
+            g.rms3(&[(s.g[0], ly.norm_mlp, s.xn)], t)?;
+        } else {
+            g.mix(&stack, ly.q_mlp, 1, s.xn, t, ly.norm_mlp)?;
+        }
         let ne = ly.n_p + ly.n_e;
         g.router(s.xn, ly.router, ne, s.scores, t)?;
         g.topk(s.scores, ly.bias, ne, s.idx, s.wt, t)?;
-        g.moe_up(s.xn, s.idx, ly.n_p, ly.p, ly.e, s.a, t)?;
-        g.moe_down(s.a, s.idx, s.wt, ly.n_p, ly.p, ly.e, s.y, t)?;
-        g.sconv(s.y, ly.mconv, 0, c.cm, s.yc, t, H, true)?;
-        g.add(resid, s.yc, out, n, true)?;
+        if t <= 2 {
+            g.moe_up(s.xn, s.idx, ly.n_p, ly.p, ly.e, s.a, t)?;
+            g.moe_down(s.a, s.idx, s.wt, ly.n_p, ly.p, ly.e, s.y, t)?;
+        } else {
+            g.moe_grouped(s.xn, s.idx, s.wt, ne, ly.n_p, ly.p, ly.e, s.offs, s.pairs, s.a, s.ypair, s.y, t)?;
+        }
+        g.sconv(s.y, ly.mconv, 0, c.cm, out, t, H, true, resid)?;
         Ok(())
     }
 
@@ -513,7 +526,7 @@ impl Model {
                 let cache = if pass == 0 { l } else { NL + (pass - 1) * (LOOP1 - LOOP0) + i };
                 let msgs = if pass > 0 {
                     let prev = 1 - par;
-                    g.mix(&[s.b12[prev], s.pass_h[prev]], self.msg_q + (i * 4 * H * 4) as u64, 4, s.msgs, t)?;
+                    g.mix(&[s.b12[prev], s.pass_h[prev]], self.msg_q + (i * 4 * H * 4) as u64, 4, s.msgs, t, 0)?;
                     Some(s.msgs)
                 } else {
                     None
@@ -535,8 +548,7 @@ impl Model {
         let last = |p: Ptr| p + ((t - 1) * H * 4) as u64;
         let mut stack: Vec<Ptr> = blocks.iter().map(|&b| last(b)).collect();
         stack.push(last(s.h[cur]));
-        g.mix(&stack, self.q_final, 1, s.fin, 1)?;
-        g.rms_w(s.fin, self.norm, s.xn, 1, H)?;
+        g.mix(&stack, self.q_final, 1, s.xn, 1, self.norm)?;
         let hd = &self.head;
         g.q4mv(s.xn, H, hd.codes, hd.scale, hd.n, hd.k, hd.group, s.logits, hd.n, 2, C.logit_cap, 1)?;
         Ok(())
@@ -567,7 +579,7 @@ impl Model {
             return Err(format!("context full: {} tokens", self.max_ctx).into());
         }
         self.set_inputs(&[id], pos)?;
-        if std::env::var_os("LOKAL_NO_GRAPH").is_some() {
+        if std::env::var_os("LOKAL_NO_GRAPH").is_some() || std::env::var_os("LOKAL_PROFILE").is_some() {
             return self.forward_t(1);
         }
         match self.graph {
