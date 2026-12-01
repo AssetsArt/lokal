@@ -932,27 +932,35 @@ extern "C" __global__ void router(const float* x, const float* rw, int n, float*
 extern "C" __global__ void topk(const float* scores, const float* bias, int n, float route_scale, int* idx, float* wt) {
     int t = blockIdx.x, lane = threadIdx.x;
     const float* s = scores + (long)t * n;
-    unsigned long long taken0 = 0ull, taken1 = 0ull;  // n <= 128
+    // n <= 128: each lane holds 4 candidates (e = lane + 32 j) in registers
+    float v[4], sc[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        int e = lane + j * WARP;
+        sc[j] = e < n ? s[e] : 0.f;
+        v[j] = e < n ? sc[j] + bias[e] : -1e30f;
+    }
     float sel[8];
     int ids[8];
     float sum = 0.f;
+#pragma unroll
     for (int k = 0; k < 8; k++) {
-        float best = -1e30f;
+        float best = -1e30f, bs = 0.f;
         int bi = 0x7fffffff;
-        for (int e = lane; e < n; e += WARP) {
-            bool tk = e < 64 ? (taken0 >> e) & 1ull : (taken1 >> (e - 64)) & 1ull;
-            float v = s[e] + bias[e];
-            if (!tk && (v > best || (v == best && e < bi))) { best = v; bi = e; }
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int e = lane + j * WARP;
+            if (v[j] > best || (v[j] == best && e < bi)) { best = v[j]; bi = e; bs = sc[j]; }
         }
         for (int m = WARP / 2; m > 0; m >>= 1) {
-            float ob = SHFL_XOR(best, m);
+            float ob = SHFL_XOR(best, m), os = SHFL_XOR(bs, m);
             int oi = SHFL_XOR(bi, m);
-            if (ob > best || (ob == best && oi < bi)) { best = ob; bi = oi; }
+            if (ob > best || (ob == best && oi < bi)) { best = ob; bi = oi; bs = os; }
         }
-        if (bi < 64) taken0 |= 1ull << bi; else taken1 |= 1ull << (bi - 64);
+        if (bi % WARP == lane) v[bi / WARP] = -1e30f;
         ids[k] = bi;
-        sel[k] = s[bi];
-        sum += sel[k];
+        sel[k] = bs;
+        sum += bs;
     }
     if (lane < 8) {
         idx[t * 8 + lane] = ids[lane];
