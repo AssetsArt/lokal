@@ -73,7 +73,7 @@ pub trait Backend: Send + Sync {
     fn rms_w(&self, x: Ptr, w: Ptr, out: Ptr, t: usize, c: usize) -> crate::Result<()>;
     /// `norm` != 0 (m == 1): the output is RMS-normed with that weight and rounded to bf16.
     fn mix(&self, states: &[Ptr], q: Ptr, m: usize, out: Ptr, t: usize, norm: Ptr) -> crate::Result<()>;
-    /// Up to 3 message controllers; z: scratch of 3 * t * 64 floats.
+    /// Up to 3 message controllers; z: scratch of at least g.len() * t * 64 floats (callers allocate 3 * t * 64).
     fn gates(&self, g: &[GateIo], z: Ptr, t: usize) -> crate::Result<()>;
     /// Up to 3 RMS norms with weights: (x, w, out).
     fn rms3(&self, n: &[(Ptr, Ptr, Ptr)], t: usize) -> crate::Result<()>;

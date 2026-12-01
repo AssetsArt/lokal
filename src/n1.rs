@@ -329,7 +329,7 @@ impl Model {
             mixo: f(3 * t * H)?,
             msgs: f(4 * t * H)?,
             g: [f(t * H)?, f(t * H)?, f(t * H)?],
-            z: f(t * 64)?,
+            z: f(3 * t * 64)?,
             hq: f(t * H)?,
             hk: f(t * H)?,
             hv: f(t * H)?,
