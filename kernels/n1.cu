@@ -577,6 +577,91 @@ extern "C" __global__ void attn_prep(AttnPrep A, int T) {
     st[c] = p0; st[C + c] = p1; st[2 * C + c] = p2;
 }
 
+// ---------------------------------------------------------------------------
+// Prompt reading: short convolutions with the tokens in parallel. Each output reads its 3 previous inputs
+// (from the state before the chunk for the first tokens); the state is updated afterwards by conv_state.
+
+__device__ __forceinline__ float prev_in(const float* x, const float* st, int t, int j, int c, int C) {
+    // input of token t - j (j = 1..3); negative tokens come from the state (oldest first)
+    int u = t - j;
+    return u >= 0 ? x[(long)u * C + c] : st[(3 + u) * C + c];
+}
+
+// out[t, c] like sconv (static taps or dyn), out_mode / add as in sconv. grid (ceil(C/128), T), block 128.
+extern "C" __global__ void sconv_par(const float* x, const bf16* w, const float* dyn, const float* state, float* out,
+                                     int T, int C, int out_mode, const float* add) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (c >= C) return;
+    float xc = x[(long)t * C + c];
+    float p2 = prev_in(x, state, t, 1, c, C), p1 = prev_in(x, state, t, 2, c, C), p0 = prev_in(x, state, t, 3, c, C);
+    float y;
+    if (dyn) {
+        const float* d = dyn + (long)t * NKV * 4 + (c / HD) * 4;
+        y = xc * (bf(w[c]) + d[0]) + p2 * (bf(w[C + c]) + d[1]) + p1 * (bf(w[2 * C + c]) + d[2]) + p0 * (bf(w[3 * C + c]) + d[3]);
+    } else {
+        y = p0 * bf(w[c * 4]) + p1 * bf(w[c * 4 + 1]) + p2 * bf(w[c * 4 + 2]) + xc * bf(w[c * 4 + 3]);
+    }
+    float o = (y + xc) * (dyn ? rsqrtf(9.f) : rsqrtf(5.f));
+    if (add) o = add[(long)t * C + c] + rbf(o);
+    out[(long)t * C + c] = out_mode ? rbf(o) : o;
+}
+
+// state <- the last 3 inputs of [state, x_0..x_{T-1}]. grid ceil(C/128), block 128.
+extern "C" __global__ void conv_state(const float* x, float* state, int T, int C) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float v[3];
+    for (int j = 0; j < 3; j++) v[j] = prev_in(x, state, T, 3 - j, c, C);
+    for (int j = 0; j < 3; j++) state[j * C + c] = v[j];
+}
+
+// Attention inputs with the tokens in parallel (see attn_prep). grid (NH + 2 * NKV, T), block HD.
+// The k/v convolution states are updated afterwards by conv_state.
+struct AttnPrepP {
+    const float* qraw; const float* rraw; const bf16* q_scale; const bf16* r_scale;
+    const float* kraw; const float* vraw; const bf16* kw; const bf16* vw; const float* kdyn; const float* vdyn;
+    float* ck; float* cv; bf16* kc; bf16* vc; float* q; float* r; const int* posp;
+    int ring; int full; float qclip; float rclip; float log_alpha; float log_floor;
+};
+extern "C" __global__ void attn_prep_par(AttnPrepP A, int T) {
+    __shared__ float red[32];
+    int b = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
+    int pos0 = *A.posp;
+    if (b < NH) {
+        int h = b;
+        float ls = 1.f;
+        if (A.full) ls = 1.f + A.log_alpha * logf(fmaxf((float)(pos0 + t + 1) / A.log_floor, 1.f));
+        float v = A.qraw[(long)t * NH * HD + h * HD + d] * bf(A.q_scale[h * HD + d]);
+        float ss = block_sum(v * v, red);
+        A.q[(long)t * NH * HD + h * HD + d] = rbf(v * fminf(A.qclip / (sqrtf(ss) + 1e-6f), 1.f) * ls);
+        float rv = d < DREL ? A.rraw[(long)t * NH * DREL + h * DREL + d] * bf(A.r_scale[h * DREL + d]) : 0.f;
+        float rs = block_sum(rv * rv, red);
+        if (d < DREL) A.r[(long)t * NH * DREL + h * DREL + d] = rbf(rv * fminf(A.rclip / (sqrtf(rs) + 1e-6f), 1.f) * ls);
+        return;
+    }
+    int isv = (b - NH) / NKV, h = (b - NH) % NKV;
+    int c = h * HD + d;
+    const int C = NKV * HD;
+    const float* x = isv ? A.vraw : A.kraw;
+    const bf16* w = isv ? A.vw : A.kw;
+    const float* dyn = isv ? A.vdyn : A.kdyn;
+    const float* st = isv ? A.cv : A.ck;
+    float xc = x[(long)t * C + c];
+    float p2 = prev_in(x, st, t, 1, c, C), p1 = prev_in(x, st, t, 2, c, C), p0 = prev_in(x, st, t, 3, c, C);
+    float y;
+    if (dyn) {
+        const float* dd = dyn + (long)t * NKV * 4 + h * 4;
+        y = xc * (bf(w[c]) + dd[0]) + p2 * (bf(w[C + c]) + dd[1]) + p1 * (bf(w[2 * C + c]) + dd[2]) + p0 * (bf(w[3 * C + c]) + dd[3]);
+    } else {
+        y = p0 * bf(w[c * 4]) + p1 * bf(w[c * 4 + 1]) + p2 * bf(w[c * 4 + 2]) + xc * bf(w[c * 4 + 3]);
+    }
+    float o = (y + xc) * (dyn ? rsqrtf(9.f) : rsqrtf(5.f));
+    float ss = block_sum(o * o, red);
+    float f = isv ? rsqrtf(ss / HD + EPS) : fminf(A.qclip / (sqrtf(ss) + 1e-6f), 1.f);
+    long slot = (long)((pos0 + t) % A.ring);
+    (isv ? A.vc : A.kc)[(slot * NKV + h) * HD + d] = tobf(o * f);
+}
+
 // After the k/v convolutions: k L2-clipped per head, v RMS-normed per head, both bf16 into the cache.
 // slot(pos) = pos % ring. grid (T, 2 * NKV), block WARP.
 extern "C" __global__ void kv_store(const float* k, const float* v, bf16* kc, bf16* vc, const int* posp, int ring, float qclip) {

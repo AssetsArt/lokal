@@ -28,7 +28,7 @@ unsafe impl Send for Cuda {}
 unsafe impl Sync for Cuda {}
 
 const KERNELS: &[&str] = &[
-    "embed", "rms_w", "mix", "gate_z", "gate_out", "rms3", "q4mv", "q4seg", "attn_prep", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
+    "embed", "rms_w", "mix", "gate_z", "gate_out", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
 ];
 
@@ -372,6 +372,11 @@ impl Backend for Cuda {
         for f in [c.qk_clip, c.rel_clip, c.log_alpha, c.log_floor] {
             b.extend_from_slice(&f.to_ne_bytes());
         }
+        if t >= MMA_MIN {
+            self.go("attn_prep_par", (24 + 16, t as u32, 1), 128, 0, Args::default().raw(b).i(t as i64))?;
+            self.go("conv_state", (div(1024, 128), 1, 1), 128, 0, Args::default().p(a.kraw).p(a.ck).i(t as i64).i(1024))?;
+            return self.go("conv_state", (div(1024, 128), 1, 1), 128, 0, Args::default().p(a.vraw).p(a.cv).i(t as i64).i(1024));
+        }
         self.go("attn_prep", (24 + 16, 1, 1), 128, 0, Args::default().raw(b).i(t as i64))
     }
 
@@ -415,6 +420,11 @@ impl Backend for Cuda {
 
     fn sconv(&self, x: Ptr, w: Ptr, dyn_: Ptr, state: Ptr, out: Ptr, t: usize, c: usize, round: bool, add: Ptr,
              wt: Ptr) -> crate::Result<()> {
+        if t >= MMA_MIN && wt == 0 {
+            self.go("sconv_par", (div(c, 128), t as u32, 1), 128, 0,
+                    Args::default().p(x).p(w).p(dyn_).p(state).p(out).i(t as i64).i(c as i64).i(round as i64).p(add))?;
+            return self.go("conv_state", (div(c, 128), 1, 1), 128, 0, Args::default().p(x).p(state).i(t as i64).i(c as i64));
+        }
         self.go("sconv", (div(c, 128), 1, 1), 128, 0,
                 Args::default().p(x).p(w).p(dyn_).p(state).p(out).i(t as i64).i(c as i64).i(round as i64).p(add).p(wt))
     }
