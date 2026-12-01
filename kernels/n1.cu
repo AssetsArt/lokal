@@ -144,10 +144,11 @@ extern "C" __global__ void rms_w(const float* x, const bf16* w, float* out, int 
 // out[j] ([T, H], j < m) = sum_i softmax_i(rms(s_i) . q_j / sqrt(H)) rms(s_i).
 // With nw != 0 (m == 1): out = bf16(rms(out) * nw). grid T, block 768 (3 channels per thread).
 // Loops run to the fixed maxima (6 states, 4 queries) so every array stays in registers.
-extern "C" __global__ void mix(const float* s0, const float* s1, const float* s2, const float* s3,
-                               const float* s4, const float* s5, int n, const float* q, int m, float* out, int T,
-                               const bf16* nw) {
-    const int PER = 3, NT = 768, NS = 6, NQ = 4, NA = NS + NS * NQ;
+template <int NQ>
+__device__ __forceinline__ void mix_body(const float* s0, const float* s1, const float* s2, const float* s3,
+                                         const float* s4, const float* s5, int n, const float* q, int m, float* out,
+                                         int T, const bf16* nw) {
+    const int PER = 3, NT = 768, NS = 6, NA = NS + NS * NQ;
     __shared__ float part[NT / 32][NA];
     __shared__ float tot[NA];
     __shared__ float red[32];
@@ -221,6 +222,15 @@ extern "C" __global__ void mix(const float* s0, const float* s1, const float* s2
             out[((long)j * T + t) * H + c] = nw ? rbf(o[k] * r * bf(nw[c])) : o[k];
         }
     }
+}
+
+// Variants by the number of queries, so only the needed reductions run.
+extern "C" __global__ void mix(const float* s0, const float* s1, const float* s2, const float* s3,
+                               const float* s4, const float* s5, int n, const float* q, int m, float* out, int T,
+                               const bf16* nw) {
+    if (m == 1) mix_body<1>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw);
+    else if (m == 3) mix_body<3>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw);
+    else mix_body<4>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw);
 }
 
 // Message controllers (loop passes 2 and 3): each mixes a pass message m into a stream h:
@@ -301,17 +311,17 @@ extern "C" __global__ void rms3(Norms N) {
 // mode 0: y rounded to bf16; 1: f32; 2: f32 then softcap(cap).
 __device__ __forceinline__ void q4_rows(const float* x, int ldx, const u8* codes, const bf16* scale, int N, int K,
                                         int group, float* y, int ldy, int mode, float cap, int T, int rblock,
-                                        bf16* xs16) {
+                                        bf16* xs16, int rpw) {
     int t0 = blockIdx.y * 8;
     int nt = min(8, T - t0);
     if (T == 1) {
-        // one token: 4 rows per warp share each load of x (from global memory, cached); 32 codes per 16-byte load.
-        // Blocks cover 4 * (block/WARP) rows.
+        // one token: rpw (1, 2 or 4) rows per warp share each load of x (from global memory, cached);
+        // 32 codes per 16-byte load. Blocks cover rpw * (block/WARP) rows.
         const int R = 4;
-        int r0 = (rblock * (blockDim.x / WARP) + threadIdx.x / WARP) * R;
+        int r0 = (rblock * (blockDim.x / WARP) + threadIdx.x / WARP) * rpw;
         if (r0 >= N) return;
         int lane = threadIdx.x % WARP;
-        int nr = min(R, N - r0);
+        int nr = min(rpw, N - r0);
         float acc[R] = {0.f, 0.f, 0.f, 0.f};
         for (int c = lane; c < K / 32; c += WARP) {
             float4 xv[8];
@@ -398,9 +408,9 @@ __device__ __forceinline__ void q4_rows(const float* x, int ldx, const u8* codes
 }
 
 extern "C" __global__ void q4mv(const float* x, int ldx, const u8* codes, const bf16* scale, int N, int K, int group,
-                                float* y, int ldy, int mode, float cap, int T) {
+                                float* y, int ldy, int mode, float cap, int T, int rpw) {
     extern __shared__ bf16 xs16[];
-    q4_rows(x, ldx, codes, scale, N, K, group, y, ldy, mode, cap, T, blockIdx.x, xs16);
+    q4_rows(x, ldx, codes, scale, N, K, group, y, ldy, mode, cap, T, blockIdx.x, xs16, rpw);
 }
 
 // Several 4-bit matrices (K = H, group 32) with their own inputs in one launch, outputs bf16.
@@ -417,12 +427,12 @@ struct Segs {
     int count;
 };
 // grid (sum of blocks, ceil(T / 8)), block 256, shared 8 * H * 2 bytes.
-extern "C" __global__ void q4seg(Segs S, int T) {
+extern "C" __global__ void q4seg(Segs S, int T, int rpw) {
     extern __shared__ bf16 xs16[];
     int b = blockIdx.x, i = 0;
     while (i < S.count - 1 && b >= S.s[i].blocks) { b -= S.s[i].blocks; i++; }
     const Seg& g = S.s[i];
-    q4_rows(g.x, H, g.codes, g.scale, g.n, H, 32, g.y, g.n, 0, 0.f, T, b, xs16);
+    q4_rows(g.x, H, g.codes, g.scale, g.n, H, 32, g.y, g.n, 0, 0.f, T, b, xs16, rpw);
 }
 
 // Same with a bf16 matrix (attention sinks). mode 0 only.

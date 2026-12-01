@@ -108,6 +108,11 @@ impl Args {
 
 fn div(a: usize, b: usize) -> u32 { a.div_ceil(b) as u32 }
 
+/// Rows per warp for one token: as many as keep at least ~200 blocks of 8 warps (one wave on big GPUs).
+fn rows_per_warp(n: usize) -> usize {
+    [4, 2].into_iter().find(|&r| n / (8 * r) >= 200).unwrap_or(1)
+}
+
 impl Cuda {
     pub fn open(ordinal: usize) -> crate::Result<Self> {
         let ctx = CudaContext::new(ordinal).map_err(|e| format!("CUDA driver: {e:?}"))?;
@@ -315,7 +320,8 @@ impl Backend for Cuda {
 
     fn q4seg(&self, segs: &[Seg], t: usize) -> crate::Result<()> {
         assert!(!segs.is_empty() && segs.len() <= 8);
-        let rows = if t == 1 { 4 * 256 / WARP as usize } else { 256 / WARP as usize };
+        let rpw = if t == 1 { rows_per_warp(segs.iter().map(|s| s.n).sum()) } else { 1 };
+        let rows = rpw * 256 / WARP as usize;
         let mut b = Vec::new();
         let mut total = 0u32;
         for i in 0..8 {
@@ -351,7 +357,7 @@ impl Backend for Cuda {
             b2.extend_from_slice(&0i32.to_ne_bytes());
             return self.go("q4seg_mma", (total, div(t, 64), 1), 128, 0, Args::default().raw(b2).i(t as i64));
         }
-        self.go("q4seg", (total, div(t, 8), 1), 256, (8 * h * 2) as u32, Args::default().raw(b).i(t as i64))
+        self.go("q4seg", (total, div(t, 8), 1), 256, (8 * h * 2) as u32, Args::default().raw(b).i(t as i64).i(rpw as i64))
     }
 
     fn attn_prep(&self, a: &AttnPrep, t: usize) -> crate::Result<()> {
@@ -371,7 +377,8 @@ impl Backend for Cuda {
 
     fn q4mv(&self, x: Ptr, ldx: usize, codes: Ptr, scale: Ptr, n: usize, k: usize, group: usize, y: Ptr, ldy: usize,
             mode: i32, cap: f32, t: usize) -> crate::Result<()> {
-        let rows = if t == 1 { 4 * 256 / WARP as usize } else { 256 / WARP as usize };
+        let rpw = if t == 1 { rows_per_warp(n) } else { 1 };
+        let rows = rpw * 256 / WARP as usize;
         assert!(k % 32 == 0 && (group == 16 || group == 32));
         if t >= MMA_MIN && group == 32 && mode == 0 && k % 64 == 0 {
             return self.go("q4mm", (div(n, 64), div(t, 64), 1), 128, 0,
@@ -383,7 +390,7 @@ impl Backend for Cuda {
             256,
             (8 * k * 2) as u32,
             Args::default().p(x).i(ldx as i64).p(codes).p(scale).i(n as i64).i(k as i64).i(group as i64).p(y)
-                .i(ldy as i64).i(mode as i64).f(cap).i(t as i64),
+                .i(ldy as i64).i(mode as i64).f(cap).i(t as i64).i(rpw as i64),
         )
     }
 
