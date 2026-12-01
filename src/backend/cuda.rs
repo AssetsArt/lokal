@@ -207,7 +207,13 @@ impl Backend for Cuda {
 
     fn alloc(&self, bytes: usize) -> crate::Result<Ptr> {
         self.ctx.bind_to_thread()?;
-        let p = unsafe { result::malloc_sync(bytes.max(16)) }?;
+        let p = unsafe { result::malloc_sync(bytes.max(16)) }.map_err(|e| {
+            let (free, total) = self.ctx.mem_get_info().unwrap_or((0, 0));
+            format!(
+                "GPU memory: could not allocate {:.2} GB ({e:?}); {:.1} of {:.1} GB free. Stop other programs using the GPU or lower --ctx",
+                bytes as f64 / 1e9, free as f64 / 1e9, total as f64 / 1e9
+            )
+        })?;
         unsafe { result::memset_d8_sync(p, 0, bytes.max(16)) }?;
         self.allocs.lock().unwrap().push(p);
         Ok(p)
