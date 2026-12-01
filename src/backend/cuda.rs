@@ -28,7 +28,7 @@ unsafe impl Send for Cuda {}
 unsafe impl Sync for Cuda {}
 
 const KERNELS: &[&str] = &[
-    "embed", "rms_w", "mix", "gate_z", "gate_out", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
+    "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
 ];
 
@@ -303,6 +303,10 @@ impl Backend for Cuda {
         let rows = 256 / WARP as usize;
         let n = g.len() as u32;
         self.go("gate_z", (div(64, rows), n, t as u32), 256, 0, Args::default().raw(b.clone()).i(t as i64))?;
+        if t >= MMA_MIN {
+            let h = crate::n1::C.hidden;
+            return self.go("gate_out8", (div(h, rows), n, div(t, 8)), 256, 0, Args::default().raw(b).i(t as i64));
+        }
         self.go("gate_out", (div(crate::n1::C.hidden, rows), n, t as u32), 256, 0, Args::default().raw(b).i(t as i64))
     }
 

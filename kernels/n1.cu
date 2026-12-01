@@ -289,6 +289,29 @@ extern "C" __global__ void gate_out(Gates G, int T) {
     }
 }
 
+// Prompt reading: the second step for 8 tokens per block, so each weight row is read once per 8 tokens.
+// gate_out8: grid (H / (block/WARP), n, ceil(T / 8)), block 256.
+extern "C" __global__ void gate_out8(Gates G, int T) {
+    int gi = blockIdx.y, t0 = blockIdx.z * 8, nt = min(8, T - t0), lane = threadIdx.x % WARP;
+    int i = blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP;
+    if (i >= H) return;
+    float f0 = bf(G.fw[gi][i * 64 + lane]), f1 = bf(G.fw[gi][i * 64 + lane + 32]);
+    float g0 = bf(G.gw[gi][i * 64 + lane]), g1 = bf(G.gw[gi][i * 64 + lane + 32]);
+    for (int tt = 0; tt < nt; tt++) {
+        const float* z = G.z + ((long)gi * T + t0 + tt) * 64;
+        float z0 = z[lane], z1 = z[lane + 32];
+        float f = 0.f, g = 0.f;
+        f += z0 * f0; f += z1 * f1;
+        g += z0 * g0; g += z1 * g1;
+        f = warp_sum(f);
+        g = warp_sum(g);
+        if (lane == 0) {
+            long o = (long)(t0 + tt) * H + i;
+            G.out[gi][o] = (1.f - tanhf(f)) * G.h[gi][o] + tanhf(g) * G.m[gi][o];
+        }
+    }
+}
+
 // Up to 3 RMS norms with weights (output bf16). grid (T, n), block 768.
 struct Norms {
     const float* x[3];
