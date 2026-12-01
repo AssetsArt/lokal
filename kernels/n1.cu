@@ -329,6 +329,8 @@ extern "C" __global__ void rms3(Norms N) {
     for (int i = threadIdx.x; i < H; i += blockDim.x) N.out[j][(long)blockIdx.x * H + i] = rbf(xr[i] * r * bf(N.w[j][i]));
 }
 
+__device__ __forceinline__ unsigned pack2(float a, float b) { return (unsigned)tobf(a) | ((unsigned)tobf(b) << 16); }
+
 // y[t, n] = x[t, :] . W[n, :] for a 4-bit matrix (group 16 or 32), up to 8 tokens per weight read.
 // grid (ceil(N / (block/WARP)), ceil(T / 8)), block 256, shared 8 * K * 2 bytes.
 // mode 0: y rounded to bf16; 1: f32; 2: f32 then softcap(cap).
@@ -338,8 +340,16 @@ __device__ __forceinline__ void q4_rows(const float* x, int ldx, const u8* codes
     int t0 = blockIdx.y * 8;
     int nt = min(8, T - t0);
     if (T == 1) {
-        // one token: rpw (1, 2 or 4) rows per warp share each load of x (from global memory, cached);
-        // 32 codes per 16-byte load. Blocks cover rpw * (block/WARP) rows.
+        // one token: x goes to shared memory once per block as bf16 (its values are bf16 already), in 16-byte
+        // units u stored at u ^ ((u >> 2) & 7) so that the lanes' reads don't conflict. rpw (1, 2 or 4) rows
+        // per warp share each read of x; 32 codes per 16-byte load. Blocks cover rpw * (block/WARP) rows.
+        unsigned* xs = (unsigned*)xs16;
+        for (int u = threadIdx.x; u < K / 8; u += blockDim.x) {
+            const float4* xp = (const float4*)(x + u * 8);
+            float4 a = xp[0], b = xp[1];
+            *(uint4*)(xs + (u ^ ((u >> 2) & 7)) * 4) = make_uint4(pack2(a.x, a.y), pack2(a.z, a.w), pack2(b.x, b.y), pack2(b.z, b.w));
+        }
+        __syncthreads();
         const int R = 4;
         int r0 = (rblock * (blockDim.x / WARP) + threadIdx.x / WARP) * rpw;
         if (r0 >= N) return;
@@ -348,9 +358,15 @@ __device__ __forceinline__ void q4_rows(const float* x, int ldx, const u8* codes
         float acc[R] = {0.f, 0.f, 0.f, 0.f};
         for (int c = lane; c < K / 32; c += WARP) {
             float4 xv[8];
-            const float4* x4 = (const float4*)(x + c * 32);
 #pragma unroll
-            for (int q = 0; q < 8; q++) xv[q] = x4[q];
+            for (int q = 0; q < 4; q++) {
+                int u = c * 4 + q;
+                uint4 v = *(const uint4*)(xs + (u ^ ((u >> 2) & 7)) * 4);
+                xv[2 * q] = make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000u),
+                                        __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xffff0000u));
+                xv[2 * q + 1] = make_float4(__uint_as_float(v.z << 16), __uint_as_float(v.z & 0xffff0000u),
+                                            __uint_as_float(v.w << 16), __uint_as_float(v.w & 0xffff0000u));
+            }
 #pragma unroll
             for (int j = 0; j < R; j++) {
                 if (j >= nr) break;
@@ -1342,7 +1358,6 @@ __device__ __forceinline__ void mma16816(float* d, unsigned a0, unsigned a1, uns
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-__device__ __forceinline__ unsigned pack2(float a, float b) { return (unsigned)tobf(a) | ((unsigned)tobf(b) << 16); }
 
 // 32 codes of a row from k = kofs, as bf16 integers (code - offset), into dst[0..31].
 __device__ __forceinline__ void expand32(int bits, const u8* row, int kofs, bf16* dst) {

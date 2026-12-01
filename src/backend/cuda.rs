@@ -361,7 +361,7 @@ impl Backend for Cuda {
             b2.extend_from_slice(&0i32.to_ne_bytes());
             return self.go("q4seg_mma", (total, div(t, 64), 1), 128, 0, Args::default().raw(b2).i(t as i64));
         }
-        self.go("q4seg", (total, div(t, 8), 1), 256, (8 * h * 2) as u32, Args::default().raw(b).i(t as i64).i(rpw as i64))
+        self.go("q4seg", (total, div(t, 8), 1), 256, (if t == 1 { h * 2 } else { 8 * h * 2 }) as u32, Args::default().raw(b).i(t as i64).i(rpw as i64))
     }
 
     fn attn_prep(&self, a: &AttnPrep, t: usize) -> crate::Result<()> {
@@ -397,7 +397,7 @@ impl Backend for Cuda {
             "q4mv",
             (div(n, rows), div(t, 8), 1),
             256,
-            (8 * k * 2) as u32,
+            (if t == 1 { k * 2 } else { 8 * k * 2 }) as u32,
             Args::default().p(x).i(ldx as i64).p(codes).p(scale).i(n as i64).i(k as i64).i(group as i64).p(y)
                 .i(ldy as i64).i(mode as i64).f(cap).i(t as i64).i(rpw as i64),
         )
