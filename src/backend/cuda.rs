@@ -28,7 +28,7 @@ unsafe impl Send for Cuda {}
 unsafe impl Sync for Cuda {}
 
 const KERNELS: &[&str] = &[
-    "embed", "rms_w", "mix", "gate_z", "gate_out", "rms3", "q4mv", "q4seg", "attn_prep", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
+    "embed", "rms_w", "mix", "gate_z", "gate_out", "rms3", "q4mv", "q4seg", "attn_prep", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
 ];
 
@@ -128,12 +128,12 @@ impl Cuda {
             funcs.insert(k, f);
         }
         // kernels with more than 48 KB of dynamic shared memory
-        for k in ["q4mv", "q4seg", "moe_down"] {
+        for k in ["q4mv", "q4seg", "moe_down", "attend_tile"] {
             unsafe {
                 result::function::set_function_attribute(
                     funcs[k],
                     sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    64 * 1024,
+                    96 * 1024,
                 )?;
             }
         }
@@ -426,6 +426,11 @@ impl Backend for Cuda {
 
     fn attend(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, pos: Ptr,
               ring: usize, sliding: bool, out: Ptr, t: usize) -> crate::Result<()> {
+        if t >= MMA_MIN {
+            return self.go("attend_tile", (8, div(t, 16), 1), 256, 76 * 1024,
+                Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(pos).i(ring as i64)
+                    .i(sliding as i64).p(out).i(t as i64));
+        }
         self.go("attend", (24, t as u32, 1), 1024, 0,
                 Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(pos).i(ring as i64)
                     .i(sliding as i64).p(out))

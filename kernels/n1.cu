@@ -673,6 +673,130 @@ extern "C" __global__ void attend(const float* q, const float* r, const bf16* pr
     }
 }
 
+// Prompt reading: attention of 16 tokens x the 3 query heads of one kv head per block, so each key and value
+// is read once per 16 tokens. Keys in tiles of 64 in shared memory (K transposed so that lane = key reads
+// without bank conflicts); online softmax per query row; same arithmetic as `attend` (relative bias, sink,
+// output gate). grid (NKV, ceil(T / 16)), block 256, dynamic shared memory 76 KB.
+#define QT 16
+#define KT 64
+extern "C" __global__ void attend_tile(const float* q, const float* r, const bf16* proj, const float* hq,
+                                       const bf16* sink_w, const float* gatev, const bf16* kc, const bf16* vc,
+                                       const int* posp, int ring, int sliding, float* out, int T) {
+    extern __shared__ unsigned char smraw[];
+    bf16* KsT = (bf16*)smraw;                // [HD][KT]
+    bf16* Vs = KsT + KT * HD;                // [KT][HD]
+    bf16* Ps = Vs + KT * HD;                 // [DREL][REL]
+    const int GQ = NH / NKV;                 // query heads per kv head
+    const int ROWS = QT * GQ;                // 48
+    bf16* Qs = Ps + DREL * REL;              // [ROWS][HD]
+    int kvh = blockIdx.x, t0 = blockIdx.y * QT;
+    int lane = threadIdx.x % WARP, w = threadIdx.x / WARP, nw = blockDim.x / WARP;
+    int pos0 = *posp;
+    for (int i = threadIdx.x; i < DREL * REL; i += blockDim.x) Ps[i] = proj[i];
+    for (int i = threadIdx.x; i < ROWS * HD; i += blockDim.x) {
+        int row = i / HD, d = i % HD, tk = t0 + row / GQ;
+        Qs[i] = tk < T ? tobf(q[(long)tk * NH * HD + (kvh * GQ + row % GQ) * HD + d]) : (bf16)0;
+    }
+    const int RPW = (ROWS + 7) / 8;          // rows per warp with 8 warps
+    float m[RPW], den[RPW], acc[RPW][4], sk[RPW], rr[RPW][DREL];
+    int tok[RPW], head[RPW];
+    bool live[RPW];
+#pragma unroll
+    for (int j = 0; j < RPW; j++) {
+        int row = w + j * nw;
+        live[j] = row < ROWS && t0 + row / GQ < T;
+        tok[j] = t0 + row / GQ;
+        head[j] = kvh * GQ + row % GQ;
+        m[j] = -1e30f; den[j] = 0.f; sk[j] = 0.f;
+#pragma unroll
+        for (int d = 0; d < 4; d++) acc[j][d] = 0.f;
+        if (live[j]) {
+#pragma unroll
+            for (int d = 0; d < DREL; d++) rr[j][d] = r[(long)tok[j] * NH * DREL + head[j] * DREL + d];
+            float sd = 0.f;
+            for (int i = lane; i < H; i += WARP) sd += hq[(long)tok[j] * H + i] * bf(sink_w[(long)head[j] * H + i]);
+            sk[j] = rbf(warp_sum(sd));
+        }
+    }
+    int last = min(T, t0 + QT) - 1;
+    int klo = sliding ? max(0, pos0 + t0 - (WIN - 1)) : 0;
+    int khi = pos0 + last;
+    const float scale = rsqrtf((float)HD);
+    for (int k0 = klo; k0 <= khi; k0 += KT) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < KT * HD / 8; i += blockDim.x) {
+            int kk = i / (HD / 8), d8 = i % (HD / 8);
+            int p = k0 + kk;
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+            if (p <= khi) {
+                long base = ((long)(p % ring) * NKV + kvh) * HD + d8 * 8;
+                kv = *(const uint4*)(kc + base);
+                vv = *(const uint4*)(vc + base);
+            }
+            *(uint4*)(Vs + kk * HD + d8 * 8) = vv;
+            unsigned kw[4] = {kv.x, kv.y, kv.z, kv.w};
+#pragma unroll
+            for (int e = 0; e < 8; e++) KsT[(d8 * 8 + e) * KT + kk] = (bf16)(kw[e / 2] >> ((e % 2) * 16));
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < RPW; j++) {
+            if (!live[j]) continue;
+            int pos = pos0 + tok[j];
+            const bf16* qr = Qs + (w + j * nw) * HD;
+            float sc[2];
+#pragma unroll
+            for (int h2 = 0; h2 < 2; h2++) {
+                int kk = lane + h2 * WARP, p = k0 + kk;
+                int dist = pos - p;
+                bool ok = p <= khi && dist >= 0 && (!sliding || dist < WIN);
+                float d = -1e30f;
+                if (ok) {
+                    float dd = 0.f;
+#pragma unroll 8
+                    for (int i = 0; i < HD; i++) dd += bf(qr[i]) * bf(KsT[i * KT + kk]);
+                    d = dd * scale;
+                    if (dist < REL) {
+                        float b = 0.f;
+#pragma unroll
+                        for (int e = 0; e < DREL; e++) b += rr[j][e] * bf(Ps[e * REL + dist]);
+                        d += rbf(b);
+                    }
+                }
+                sc[h2] = d;
+            }
+            float tmax = warp_max(fmaxf(sc[0], sc[1]));
+            if (tmax <= -1e29f) continue;
+            float nm = fmaxf(m[j], tmax);
+            float c = __expf(m[j] - nm);
+            float p0 = sc[0] > -1e29f ? __expf(sc[0] - nm) : 0.f;
+            float p1 = sc[1] > -1e29f ? __expf(sc[1] - nm) : 0.f;
+            den[j] = den[j] * c + warp_sum(p0 + p1);
+#pragma unroll
+            for (int d = 0; d < 4; d++) acc[j][d] *= c;
+            for (int kk = 0; kk < KT; kk++) {
+                float pk = __shfl_sync(0xffffffffu, kk < WARP ? p0 : p1, kk % WARP);
+                const bf16* vr = Vs + kk * HD + lane * 4;
+#pragma unroll
+                for (int d = 0; d < 4; d++) acc[j][d] += pk * bf(vr[d]);
+            }
+            m[j] = nm;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < RPW; j++) {
+        if (!live[j]) continue;
+        float M = fmaxf(sk[j], m[j]);
+        float D = __expf(sk[j] - M) + den[j] * __expf(m[j] - M);
+        float f = __expf(m[j] - M) / D;
+#pragma unroll
+        for (int d = 0; d < 4; d++) {
+            long oi = (long)tok[j] * NH * HD + head[j] * HD + lane * 4 + d;
+            out[oi] = rbf(rbf(acc[j][d] * f) * sigm(gatev[oi]));
+        }
+    }
+}
+
 // o * sigmoid(gate), rounded to bf16 (in place on o). n elements.
 extern "C" __global__ void gate_mul(float* o, const float* g, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
