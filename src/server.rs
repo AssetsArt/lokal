@@ -31,6 +31,7 @@ struct Job {
 
 struct Shared {
     jobs: mpsc::Sender<Job>,
+    api_key: Option<String>,
     template: Template,
     tok: tokenizers::Tokenizer,
     name: String,
@@ -39,11 +40,18 @@ struct Shared {
 
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
+static CORS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Adds the CORS header only when the server was started with --cors ORIGIN.
+fn with_cors(b: hyper::http::response::Builder) -> hyper::http::response::Builder {
+    match CORS.get().and_then(|c| c.as_deref()) {
+        Some(o) => b.header("access-control-allow-origin", o),
+        None => b,
+    }
+}
+
 fn full(status: StatusCode, j: Json) -> Response<Body> {
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .header("access-control-allow-origin", "*")
+    with_cors(Response::builder().status(status).header("content-type", "application/json"))
         .body(Full::new(Bytes::from(j.to_string())).boxed())
         .unwrap()
 }
@@ -228,10 +236,7 @@ async fn chat_completions(sh: &'static Shared, req: Json) -> Response<Body> {
 
 fn sse_response(brx: amp::UnboundedReceiver<Bytes>) -> Response<Body> {
     let s = tokio_stream_from(brx).map(|b| Ok::<_, Infallible>(Frame::data(b)));
-    Response::builder()
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache")
-        .header("access-control-allow-origin", "*")
+    with_cors(Response::builder().header("content-type", "text/event-stream").header("cache-control", "no-cache"))
         .body(BodyExt::boxed(StreamBody::new(s)))
         .unwrap()
 }
@@ -317,12 +322,22 @@ async fn handle(sh: &'static Shared, req: Request<Incoming>) -> Result<Response<
     let path = req.uri().path().trim_end_matches('/').to_string();
     let method = req.method().clone();
     if method == Method::OPTIONS {
-        return Ok(Response::builder()
-            .header("access-control-allow-origin", "*")
-            .header("access-control-allow-headers", "*")
+        return Ok(with_cors(Response::builder())
+            .header("access-control-allow-headers", "authorization, content-type")
             .header("access-control-allow-methods", "GET, POST, OPTIONS")
             .body(Full::new(Bytes::new()).boxed())
             .unwrap());
+    }
+    if let Some(key) = &sh.api_key {
+        let ok = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|k| k == key);
+        if !ok && path != "/health" {
+            return Ok(error(StatusCode::UNAUTHORIZED, "missing or wrong API key"));
+        }
     }
     let r = match (method, path.as_str()) {
         (Method::GET, "/health") => full(StatusCode::OK, json!({"status": "ok"})),
@@ -345,7 +360,9 @@ async fn handle(sh: &'static Shared, req: Request<Incoming>) -> Result<Response<
     Ok(r)
 }
 
-pub fn serve(mut engine: Engine, template: Template, name: String, host: &str, port: u16) -> crate::Result<()> {
+pub fn serve(mut engine: Engine, template: Template, name: String, host: &str, port: u16, api_key: Option<String>,
+             cors: Option<String>) -> crate::Result<()> {
+    let _ = CORS.set(cors);
     let (jtx, jrx) = mpsc::channel::<Job>();
     let tok = engine.tok.clone();
     let max_ctx = engine.model.max_ctx;
@@ -369,7 +386,7 @@ pub fn serve(mut engine: Engine, template: Template, name: String, host: &str, p
             };
         }
     });
-    let sh: &'static Shared = Box::leak(Box::new(Shared { jobs: jtx, template, tok, name, max_ctx }));
+    let sh: &'static Shared = Box::leak(Box::new(Shared { jobs: jtx, api_key, template, tok, name, max_ctx }));
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let addr: std::net::SocketAddr = format!("{host}:{port}").parse()?;
     rt.block_on(async move {

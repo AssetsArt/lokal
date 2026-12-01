@@ -38,6 +38,8 @@ Options:
       --host H           server address [127.0.0.1]
       --port N           server port [8000]
       --name NAME        model name the server reports [lokal-n1]
+      --api-key KEY      server: require the header Authorization: Bearer KEY (default: LOKAL_API_KEY, else none)
+      --cors ORIGIN      server: allow browser pages from ORIGIN (e.g. http://localhost:3000, or *)
       --bash             chat: give the model a bash tool (every command asks y/N first)
       --raw              run: TEXT is the whole prompt (no chat template)
   -h, --help
@@ -53,6 +55,8 @@ struct Args {
     host: String,
     port: u16,
     name: String,
+    api_key: Option<String>,
+    cors: Option<String>,
     bash: bool,
     raw: bool,
     prompt: Option<String>,
@@ -70,6 +74,8 @@ fn args() -> Result<Args> {
         host: "127.0.0.1".into(),
         port: 8000,
         name: "lokal-n1".into(),
+        api_key: std::env::var("LOKAL_API_KEY").ok().filter(|k| !k.is_empty()),
+        cors: None,
         bash: false,
         raw: false,
         prompt: None,
@@ -94,6 +100,8 @@ fn args() -> Result<Args> {
             "--host" => a.host = v()?,
             "--port" => a.port = v()?.parse()?,
             "--name" => a.name = v()?,
+            "--api-key" => a.api_key = Some(v()?),
+            "--cors" => a.cors = Some(v()?),
             "--bash" => a.bash = true,
             "--raw" => a.raw = true,
             "-p" | "--prompt" => a.prompt = Some(v()?),
@@ -135,17 +143,24 @@ fn pretty(raw: &str) -> String {
     let mut s = String::new();
     for seg in chat::segments(raw) {
         match seg.kind {
-            chat::Kind::Thinking => s += &format!("{DIM}{}{RST}{}", seg.body, if seg.closed { "\n" } else { "" }),
-            chat::Kind::Text => s += &format!("{}{}", seg.body, if seg.closed { "\n" } else { "" }),
-            chat::Kind::Tool => s += &format!("{YEL}call {}{RST}{}", seg.body, if seg.closed { "\n" } else { "" }),
+            chat::Kind::Thinking => s += &format!("{DIM}{}{RST}{}", visible(&seg.body), if seg.closed { "\n" } else { "" }),
+            chat::Kind::Text => s += &format!("{}{}", visible(&seg.body), if seg.closed { "\n" } else { "" }),
+            chat::Kind::Tool => s += &format!("{YEL}call {}{RST}{}", visible(&seg.body), if seg.closed { "\n" } else { "" }),
             chat::Kind::Other => {}
         }
     }
     s
 }
 
+/// Text from the model or a command, with control characters made visible (no terminal escapes).
+fn visible(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() && c != '\n' && c != '\t' { c.escape_unicode().to_string() } else { c.to_string() })
+        .collect()
+}
+
 fn run_bash(cmd: &str) -> String {
-    println!("{YEL}$ {cmd}{RST}");
+    println!("{YEL}$ {}{RST}", visible(cmd));
     print!("{CYA}run this command? [y/N] {RST}");
     let _ = std::io::stdout().flush();
     let mut ans = String::new();
@@ -168,7 +183,7 @@ fn run_bash(cmd: &str) -> String {
         let tail: String = text.chars().rev().take(5000).collect::<Vec<_>>().into_iter().rev().collect();
         text = format!("{head}\n...[cut]...\n{tail}");
     }
-    println!("{DIM}{}{RST}", text.trim_end());
+    println!("{DIM}{}{RST}", visible(text.trim_end()));
     text
 }
 
@@ -383,7 +398,7 @@ fn main() {
         })(),
         "serve" => {
             let (e, tpl) = load(&a)?;
-            server::serve(e, tpl, a.name.clone(), &a.host, a.port)
+            server::serve(e, tpl, a.name.clone(), &a.host, a.port, a.api_key.clone(), a.cors.clone())
         }
         other => Err(format!("unknown command {other}\n\n{USAGE}").into()),
     });

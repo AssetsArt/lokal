@@ -32,19 +32,49 @@ fn cubin(cc: (i32, i32)) -> crate::Result<Vec<u8>> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     SRC.hash(&mut h);
-    let dir = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".cache/lokal/kernels");
-    let path = dir.join(format!("n1-sm{}{}-{:016x}.cubin", cc.0, cc.1, h.finish()));
-    if let Ok(b) = std::fs::read(&path) {
-        return Ok(b);
+    // cached per user under ~/.cache/lokal/kernels (mode 0700); without a home folder, compile every time
+    let dir = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache/lokal/kernels"));
+    let path = dir.as_ref().map(|d| d.join(format!("n1-sm{}{}-{:016x}.cubin", cc.0, cc.1, h.finish())));
+    if let (Some(d), Some(p)) = (&dir, &path) {
+        if private_dir(d) {
+            if let Ok(b) = std::fs::read(p) {
+                return Ok(b);
+            }
+        }
     }
     let arch = format!("sm_{}{}", cc.0, cc.1);
     let bin = super::nvrtc::compile_cubin(SRC, &arch, &["--std=c++17", "-default-device", "--use_fast_math"])?;
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(&path, &bin);
+    if let (Some(d), Some(p)) = (&dir, &path) {
+        if private_dir(d) {
+            let _ = std::fs::write(p, &bin);
+        }
+    }
     Ok(bin)
+}
+
+/// Creates the folder (0700) if needed; true when it is a folder owned by this user and closed to others.
+fn private_dir(d: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d);
+        match std::fs::metadata(d) {
+            Ok(m) => m.is_dir() && m.uid() == unsafe { libc_getuid() } && m.permissions().mode() & 0o022 == 0,
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(d).is_ok()
+    }
+}
+
+#[cfg(unix)]
+unsafe fn libc_getuid() -> u32 {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    getuid()
 }
 
 /// Kernel arguments, each kept in its own allocation while the launch reads them.
