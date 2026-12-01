@@ -1346,6 +1346,43 @@ __device__ __forceinline__ void expand32(int bits, const u8* row, int kofs, bf16
     }
 }
 
+// The raw words holding 32 codes from k = kofs (4 bits: 4 words, 3 bits: 3, 2 bits: 2), and their expansion.
+__device__ __forceinline__ uint4 load_raw32(int bits, const u8* row, int kofs) {
+    if (bits == 4) return *(const uint4*)(row + kofs / 2);
+    if (bits == 3) {
+        const unsigned* p = (const unsigned*)(row + kofs * 3 / 8);
+        return make_uint4(p[0], p[1], p[2], 0u);
+    }
+    uint2 w = *(const uint2*)(row + kofs / 4);
+    return make_uint4(w.x, w.y, 0u, 0u);
+}
+__device__ __forceinline__ void decode32(int bits, uint4 raw, bf16* dst) {
+    unsigned* d32 = (unsigned*)dst;
+    if (bits == 4) {
+        unsigned ws[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            unsigned b = ws[i / 4] >> ((i % 4) * 8);
+            d32[i] = pack2((float)((int)(b & 15u) - 8), (float)((int)((b >> 4) & 15u) - 8));
+        }
+    } else if (bits == 3) {
+        unsigned w0 = raw.x, w1 = raw.y, w2 = raw.z;
+        unsigned u[4] = {w0 & 0xffffffu, (w0 >> 24) | ((w1 & 0xffffu) << 8), (w1 >> 16) | ((w2 & 0xffu) << 16), w2 >> 8};
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+                d32[j * 4 + i] = pack2((float)((int)((u[j] >> (6 * i)) & 7u) - 4), (float)((int)((u[j] >> (6 * i + 3)) & 7u) - 4));
+    } else {
+        unsigned ws[2] = {raw.x, raw.y};
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            unsigned b = ws[i / 8] >> ((i % 8) * 4);
+            d32[i] = pack2((float)((int)(b & 3u) - 2), (float)((int)((b >> 2) & 3u) - 2));
+        }
+    }
+}
+
 // The shared tile loop. xrow(i) gives the f32 input row of tile row i (0 = masked), wrow(j) the code row
 // and srow(j) the scale row of tile row j. acc[mt][nt][4] accumulates the warp's 64 x 16 result.
 template <typename XR, typename WR, typename SR>
@@ -1357,26 +1394,40 @@ __device__ __forceinline__ void tile_gemm(int bits, int group, int K, XR xrow, W
     const u8* wr = wrow(r);
     const bf16* sr = srow(r);
     int gpk = TK / group;  // groups per K step (1, 2 or 4)
-    for (int k0 = 0; k0 < K; k0 += TK) {
-        // inputs: 32 values per thread
-        unsigned* xd = (unsigned*)&Xs[r][half * 32];
+    // The next step's inputs, weight words and scales are loaded into registers while this step computes.
+    float4 xn[8];
+    uint4 wn = make_uint4(0u, 0u, 0u, 0u);
+    float sn[4] = {0.f, 0.f, 0.f, 0.f};
+    auto fetch = [&](int k0) {
         if (xr) {
             const float4* x4 = (const float4*)(xr + k0 + half * 32);
 #pragma unroll
+            for (int i = 0; i < 8; i++) xn[i] = x4[i];
+        }
+        if (wr) {
+            wn = load_raw32(bits, wr, k0 + half * 32);
+            if (half == 0)
+#pragma unroll
+                for (int g = 0; g < 4; g++) if (g < gpk) sn[g] = bf(sr[k0 / group + g]);
+        }
+    };
+    fetch(0);
+    for (int k0 = 0; k0 < K; k0 += TK) {
+        unsigned* xd = (unsigned*)&Xs[r][half * 32];
+        if (xr) {
+#pragma unroll
             for (int i = 0; i < 8; i++) {
-                float4 v = x4[i];
-                xd[2 * i] = pack2(v.x, v.y);
-                xd[2 * i + 1] = pack2(v.z, v.w);
+                xd[2 * i] = pack2(xn[i].x, xn[i].y);
+                xd[2 * i + 1] = pack2(xn[i].z, xn[i].w);
             }
         } else {
 #pragma unroll
             for (int i = 0; i < 16; i++) xd[i] = 0u;
         }
-        // weights: 32 codes per thread, and the row's scales for this step
         if (wr) {
-            expand32(bits, wr, k0 + half * 32, &Ws[r][half * 32]);
+            decode32(bits, wn, &Ws[r][half * 32]);
             if (half == 0)
-                for (int g = 0; g < gpk; g++) Ss[r][g] = bf(sr[k0 / group + g]);
+                for (int g = 0; g < gpk; g++) Ss[r][g] = sn[g];
         } else {
             unsigned* wd = (unsigned*)&Ws[r][half * 32];
 #pragma unroll
@@ -1384,6 +1435,7 @@ __device__ __forceinline__ void tile_gemm(int bits, int group, int K, XR xrow, W
             if (half == 0)
                 for (int g = 0; g < gpk; g++) Ss[r][g] = 0.f;
         }
+        if (k0 + TK < K) fetch(k0 + TK);
         __syncthreads();
         int ks_per_g = group / 16;
         for (int g = 0; g < gpk; g++) {
@@ -1458,7 +1510,7 @@ union GemmSmem {
 
 // Dense 4-bit matrices of several segments (as q4seg: K = H, group 32, bf16 outputs), T tokens.
 // grid (sum over segments of ceil(n / TN), ceil(T / TM)), block 128.
-extern "C" __global__ void __launch_bounds__(128, 4) q4seg_mma(Segs S, int T) {
+extern "C" __global__ void __launch_bounds__(128, 3) q4seg_mma(Segs S, int T) {
     __shared__ GemmSmem sm;
     float (*Cs)[TN + 4] = sm.Cs;
     int b = blockIdx.x, i = 0;
@@ -1480,7 +1532,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4seg_mma(Segs S, int T) {
 }
 
 // One dense 4-bit matrix with any K (multiple of 64) and group 32: y = bf16(x W^T). grid (ceil(N/TN), ceil(T/TM)).
-extern "C" __global__ void __launch_bounds__(128, 4) q4mm(const float* x, int ldx, const u8* codes, const bf16* scale, int N, int K, float* y,
+extern "C" __global__ void __launch_bounds__(128, 3) q4mm(const float* x, int ldx, const u8* codes, const bf16* scale, int N, int K, float* y,
                                 int ldy, int T) {
     __shared__ GemmSmem sm;
     float (*Cs)[TN + 4] = sm.Cs;
@@ -1501,7 +1553,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4mm(const float* x, int ld
 
 // Experts grouped (pairs sorted by expert, see moe_sort). Up: 32 gate rows and the matching 32 up rows per block,
 // then the softcapped SwiGLU. grid (I / 32, n experts), block 128; token tiles looped inside.
-extern "C" __global__ void __launch_bounds__(128, 4) moe_up_mma(const float* x, const int* offs, const int* pairs, int np, Part P, Part E, int I,
+extern "C" __global__ void __launch_bounds__(128, 3) moe_up_mma(const float* x, const int* offs, const int* pairs, int np, Part P, Part E, int I,
                                       float gcap, float ucap, float* a) {
     __shared__ GemmSmem sm;
     float (*Cs)[TN + 4] = sm.Cs;
@@ -1538,7 +1590,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) moe_up_mma(const float* x, 
 }
 
 // Down: ypair[pair, row] = bf16(a[pair] . w2_e[row]). grid (H / TN, n experts), block 128.
-extern "C" __global__ void __launch_bounds__(128, 4) moe_down_mma(const float* a, const int* offs, const int* pairs, int np, Part P, Part E, int I,
+extern "C" __global__ void __launch_bounds__(128, 3) moe_down_mma(const float* a, const int* offs, const int* pairs, int np, Part P, Part E, int I,
                                         float* ypair) {
     __shared__ GemmSmem sm;
     float (*Cs)[TN + 4] = sm.Cs;
