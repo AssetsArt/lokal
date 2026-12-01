@@ -68,7 +68,7 @@ fn args() -> Result<Args> {
         cmd: String::new(),
         model: hub::DEFAULT_MODEL.into(),
         ctx: 32768,
-        chunk: 256,
+        chunk: 1024,
         effort: "0.7".into(),
         params: Params::default(),
         host: "127.0.0.1".into(),
