@@ -29,8 +29,16 @@ curl http://127.0.0.1:8000/v1/chat/completions -H 'content-type: application/jso
 
 ## Speed
 
-On an RTX PRO 6000 (Blackwell), one request through `lokal serve`: writing about 180 tokens/s, reading
-a prompt about 3,700 tokens/s. GPU memory is about 9 GB with the default 32K context.
+lokal-n1 on an RTX PRO 6000 (Blackwell), tokens written per second through `lokal serve`, all requests
+together (256 tokens each, the average of three runs), next to the vLLM fork with the same client:
+
+| | 1 request | 8 requests | 32 requests |
+|---|---|---|---|
+| lokal | 200 | 1,159 | 2,804 |
+| vLLM (fork) | 179 | 999 | 2,775 |
+
+A prompt is read at about 4,400 tokens/s (1K tokens). GPU memory is about 9 GB for one conversation at the
+default 32K context; each conversation held at once (`--parallel`) adds its own cache.
 
 ## Requirements
 
