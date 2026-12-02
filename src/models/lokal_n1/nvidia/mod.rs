@@ -101,7 +101,7 @@ fn env_kh(var: &str, default: u32) -> u32 {
 }
 
 /// K splits of a few-token dense matrix with `blocks` tiles: enough for about two blocks per SM, dividing K
-/// into 64-value steps (LOKAL_SPLITS: a fixed count instead).
+/// into whole 128-value stages (LOKAL_SPLITS: a fixed count instead).
 fn splits(k: usize, blocks: usize) -> usize {
     let want = match std::env::var("LOKAL_SPLITS").ok().and_then(|v| v.parse::<usize>().ok()) {
         Some(v) => v.clamp(1, MAX_SPLITS),
@@ -109,7 +109,7 @@ fn splits(k: usize, blocks: usize) -> usize {
         None if SPLIT_TARGET == 0 => 1,
         None => (SPLIT_TARGET + blocks - 1) / blocks.max(1),
     };
-    (1..=want.min(MAX_SPLITS)).rev().find(|s| (k / 64) % s == 0).unwrap_or(1)
+    (1..=want.min(MAX_SPLITS)).rev().find(|s| (k / 128) % s == 0).unwrap_or(1)
 }
 
 /// The dense few-token kernel (LOKAL_FEW_OLD=1: the earlier one).

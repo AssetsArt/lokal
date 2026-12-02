@@ -17,6 +17,9 @@ pub struct Cuda {
     cc: (i32, i32),
     /// LOKAL_PROFILE=1: time every launch (synchronizing), print a table on exit
     prof: Option<Mutex<Prof>>,
+    /// programmatic dependent launch (compute capability 9.0+; LOKAL_PDL=0 turns it off): a kernel may start
+    /// while the one before it finishes, and waits for it (griddepcontrol) before reading anything
+    pdl: bool,
 }
 
 unsafe impl Send for Cuda {}
@@ -112,7 +115,8 @@ impl Cuda {
         let cc = ctx.compute_capability()?;
         let name = ctx.name()?;
         let prof = std::env::var_os("LOKAL_PROFILE").map(|_| Mutex::new(Default::default()));
-        Ok(Self { ctx, stream, allocs: Mutex::new(Vec::new()), graphs: Mutex::new(Vec::new()), name, cc, prof })
+        let pdl = cc.0 >= 9 && std::env::var("LOKAL_PDL").map(|v| v != "0").unwrap_or(true);
+        Ok(Self { ctx, stream, allocs: Mutex::new(Vec::new()), graphs: Mutex::new(Vec::new()), name, cc, prof, pdl })
     }
 
     /// Compiles (or takes from the cache) a model's kernel source and looks up `names`; the kernels
@@ -150,7 +154,18 @@ impl Cuda {
             (a, b)
         });
         unsafe {
-            result::launch_kernel(ks.0[k], grid, (block, 1, 1), smem, self.stream.cu_stream(), &mut ptrs)?;
+            if self.pdl {
+                let mut attr: sys::CUlaunchAttribute = std::mem::zeroed();
+                attr.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+                attr.value.programmaticStreamSerializationAllowed = 1;
+                let cfg = sys::CUlaunchConfig {
+                    gridDimX: grid.0, gridDimY: grid.1, gridDimZ: grid.2, blockDimX: block, blockDimY: 1, blockDimZ: 1,
+                    sharedMemBytes: smem, hStream: self.stream.cu_stream(), attrs: &mut attr, numAttrs: 1,
+                };
+                sys::cuLaunchKernelEx(&cfg, ks.0[k], ptrs.as_mut_ptr(), std::ptr::null_mut()).result()?;
+            } else {
+                result::launch_kernel(ks.0[k], grid, (block, 1, 1), smem, self.stream.cu_stream(), &mut ptrs)?;
+            }
         }
         if let (Some(p), Some((a, b))) = (&self.prof, ev) {
             unsafe { result::event::record(b, self.stream.cu_stream())? };
