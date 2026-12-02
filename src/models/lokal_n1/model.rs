@@ -317,6 +317,28 @@ impl Model {
                 if lb.r13 % 64 != 0 || lb.r2 % 64 != 0 || 2 * lb.r13.max(lb.r2) as usize > H {
                     return Err(format!("layer {l}: low-rank ranks {} / {} not supported", lb.r13, lb.r2).into());
                 }
+                // the kernels index these without bounds checks: every shape must be the expected one
+                let (inter, n_p, n_lb) = (C.inter, w.shape(&format!("{lp}p_ids"))?[0], w.shape(&format!("{lp}lb_ids"))?[0]);
+                let mut want: Vec<(String, Vec<usize>)> = vec![
+                    ("p4.w13.codes".into(), vec![n_p, 2 * inter, H / 2]), ("p4.w13.scale".into(), vec![n_p, 2 * inter, H / 16]),
+                    ("p4.w13.factor".into(), vec![n_p]), ("p4.w2.codes".into(), vec![n_p, H, inter / 2]),
+                    ("p4.w2.scale".into(), vec![n_p, H, inter / 16]), ("p4.w2.factor".into(), vec![n_p]),
+                ];
+                for (x, n, k, r) in [("w13", 2 * inter, H, lb.r13 as usize), ("w2", H, inter, lb.r2 as usize)] {
+                    want.push((format!("lb.{x}.u"), vec![n_lb, n, 2 * r / 8]));
+                    want.push((format!("lb.{x}.v"), vec![n_lb, 2 * r, k / 8]));
+                    want.push((format!("lb.{x}.h"), vec![n_lb, 2, n]));
+                    want.push((format!("lb.{x}.g"), vec![n_lb, 2, k]));
+                    want.push((format!("lb.{x}.l"), vec![n_lb, 2, r]));
+                }
+                for (name, shape) in want {
+                    if w.shape(&format!("{lp}{name}"))? != shape {
+                        return Err(format!("layer {l}: {lp}{name} does not have the shape {shape:?}").into());
+                    }
+                }
+                if n_p + n_lb != 128 || w.shape(&format!("{lp}lb.router"))? != vec![n_lb, H] {
+                    return Err(format!("layer {l}: p4lb layers keep all 128 experts").into());
+                }
                 Some((p4, lb))
             } else {
                 None
