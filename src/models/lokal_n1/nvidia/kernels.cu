@@ -41,6 +41,14 @@ __device__ __forceinline__ bf16 tobf(float f) {
 }
 __device__ __forceinline__ float rbf(float f) { return bf(tobf(f)); }
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + __expf(-x)); }
+__device__ __forceinline__ float sval(bf16 v) { return bf(v); }
+__device__ __forceinline__ float sval(float v) { return v; }
+__constant__ float FP4[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+__device__ __forceinline__ float e4m3(unsigned b) {
+    unsigned e = (b >> 3) & 15u, m = b & 7u;
+    float v = e ? ldexpf(1.f + m * 0.125f, (int)e - 7) : ldexpf(m * 0.125f, -6);
+    return (b & 128u) ? -v : v;
+}
 
 // K order within 16 values for `bits` (see decode32): column c of a fragment-ordered row holds value perm_src(c);
 // value o sits in column perm_dst(o).
@@ -1773,13 +1781,6 @@ struct Lb {
     long long r13, r2;
 };
 
-__constant__ float FP4[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
-__device__ __forceinline__ float e4m3(unsigned b) {
-    unsigned e = (b >> 3) & 15u, m = b & 7u;
-    float v = e ? ldexpf(1.f + m * 0.125f, (int)e - 7) : ldexpf(m * 0.125f, -6);
-    return (b & 128u) ? -v : v;
-}
-
 // Up to 8 bf16 rows xs (stride K, shared memory) times one NVFP4 row: acc[j].
 __device__ __forceinline__ void p4_rows_dot(const u8* row, const u8* srow, float f, const bf16* xs, int K, int nx, float* acc) {
     int lane = threadIdx.x % WARP;
@@ -2177,7 +2178,8 @@ __device__ __forceinline__ void expand32(int bits, const u8* row, int kofs, bf16
 
 // The raw words holding 32 codes from k = kofs (4 bits: 4 words, 3 bits: 3, 2 bits: 2), and their expansion.
 __device__ __forceinline__ uint4 load_raw32(int bits, const u8* row, int kofs) {
-    if (bits == 4) return *(const uint4*)(row + kofs / 2);
+    if (bits == 4 || bits == 5) return *(const uint4*)(row + kofs / 2);
+    if (bits == 1) return make_uint4(*(const unsigned*)(row + kofs / 8), 0u, 0u, 0u);
     if (bits == 3) {
         const unsigned* p = (const unsigned*)(row + kofs * 3 / 8);
         return make_uint4(p[0], p[1], p[2], 0u);
@@ -2204,6 +2206,23 @@ __device__ __forceinline__ unsigned pack2h(float a, float b) {
 // holds values (q, q + 4) of 8, or (q, q + 8) of 16.
 __device__ __forceinline__ void decode32(int bits, uint4 raw, bf16* dst) {
     unsigned* d32 = (unsigned*)dst;
+    if (bits == 5) {        // NVFP4: E2M1 values (the scales come per group of 16)
+        unsigned ws[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+#pragma unroll
+            for (int p = 0; p < 4; p++) d32[j * 4 + p] = pack2h(FP4[(ws[j] >> (4 * p)) & 15u], FP4[(ws[j] >> (4 * p + 16)) & 15u]);
+        return;
+    }
+    if (bits == 1) {        // signs: bit i of byte j is value 8j + i, 1 = +1
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            unsigned b = raw.x >> (8 * j);
+#pragma unroll
+            for (int p = 0; p < 4; p++) d32[j * 4 + p] = ((b >> p) & 1u ? 0x3f80u : 0xbf80u) | ((b >> (p + 4)) & 1u ? 0x3f800000u : 0xbf800000u);
+        }
+        return;
+    }
     if (bits == 4) {
         unsigned ws[4] = {raw.x, raw.y, raw.z, raw.w};
 #pragma unroll
@@ -2258,7 +2277,7 @@ __device__ __forceinline__ void tile_gemm(int bits, int group, int K, XR xrow, W
     const bool xrows = r < 16 * MT;
     const float* xr = xrows ? xrow(r) : (const float*)0;
     const u8* wr = wrow(r);
-    const bf16* sr = srow(r);
+    auto sr = srow(r);
     int gpk = TK / group;  // groups per K step (1, 2 or 4)
     // The next step's inputs, weight words and scales are loaded into registers while this step computes.
     float4 xn[8];
@@ -2274,7 +2293,7 @@ __device__ __forceinline__ void tile_gemm(int bits, int group, int K, XR xrow, W
             wn = load_raw32(bits, wr, k0 + half * 32);
             if (half == 0)
 #pragma unroll
-                for (int g = 0; g < 4; g++) if (g < gpk) sn[g] = bf(sr[k0 / group + g]);
+                for (int g = 0; g < 4; g++) if (g < gpk) sn[g] = sval(sr[k0 / group + g]);
         }
     };
     fetch(0);
@@ -3287,4 +3306,190 @@ extern "C" __global__ void vis_merge(const float* x, float* out, int cols, int C
     const float* s = x + src * C;
     float* d = out + ((long)cell * 4 + j) * C;
     for (int i = threadIdx.x; i < C; i += blockDim.x) d[i] = s[i];
+}
+
+// ---------------------------------------------------------------------------
+// p4lb experts for a prompt's tokens on tensor cores (tile_gemm): NVFP4 rows decode to E2M1 values with one scale
+// per 16 (E4M3 times the expert's factor); sign rows decode to +-1. Low-rank first products read their inputs
+// scaled per column by g_p (lb_scale), second products scale path p's columns by h_p.
+struct P4Rows {
+    const u8* s;
+    float f;
+    __device__ float operator[](int i) const { return e4m3(s[i]) * f; }
+};
+struct OneScale {
+    __device__ float operator[](int) const { return 1.f; }
+};
+struct PathScale {
+    const bf16* h;
+    int n, r, row;
+    __device__ float operator[](int g) const { return bf(h[(g * 64 >= r ? n : 0) + row]); }
+};
+
+// xg[pair, p] = in(pair) * g_p of the pair's low-rank expert (other pairs untouched). grid (K / 256, 2, 8T).
+extern "C" __global__ void lb_scale(const float* in, const int* idx, int np, Lb B, int which, int I, float* xg) { pdl_start();
+    int q = blockIdx.z, p = blockIdx.y, k = blockIdx.x * blockDim.x + threadIdx.x;
+    int e = idx[q], K = which ? I : H;
+    if (e < np || k >= K) return;
+    const bf16* g = (which ? B.g2 : B.g13) + ((long)(e - np) * 2 + p) * K;
+    xg[((long)q * 2 + p) * K + k] = in[(long)(which ? q : q / 8) * K + k] * bf(g[k]);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3) p4_up_mma(const float* x, const int* offs, const int* pairs, int np, P4 P, int I,
+                                                              float gcap, float ucap, float* a) { pdl_start();
+    __shared__ GemmSmem sm;
+    float (*Cs)[TN + 4] = sm.Cs;
+    int e = blockIdx.y;
+    if (e >= np) return;
+    int b = offs[e], cnt = offs[e + 1] - b;
+    if (cnt == 0) return;
+    long rb = H / 2, sb = H / 16;
+    const u8* base = P.w13 + (long)e * 2 * I * rb;
+    const u8* sbase = P.s13 + (long)e * 2 * I * sb;
+    float f = P.f13[e];
+    int r0 = blockIdx.x * 32;
+    for (int c0 = 0; c0 < cnt; c0 += TM) {
+        float acc[4][2][4] = {};
+        // tile rows 0..31: gate rows of outputs r0.., 32..63: their up rows (file rows alternate gate and up)
+        tile_gemm<4>(
+            5, 16, H,
+            [&](int r) -> const float* { return c0 + r < cnt ? x + (long)(pairs[b + c0 + r] / 8) * H : (const float*)0; },
+            [&](int r) -> const u8* { return base + (long)(2 * (r0 + r % 32) + r / 32) * rb; },
+            [&](int r) -> P4Rows { return P4Rows{sbase + (long)(2 * (r0 + r % 32) + r / 32) * sb, f}; },
+            sm.in.Xs, sm.in.Ws, sm.in.Ss, acc);
+        store_tile<4>(acc, Cs);
+        __syncthreads();
+        for (int q = threadIdx.x; q < TM * 32; q += blockDim.x) {
+            int m = q / 32, j = q % 32;
+            if (c0 + m < cnt) {
+                float g = rbf(Cs[m][j]), u = rbf(Cs[m][32 + j]);
+                a[(long)pairs[b + c0 + m] * I + r0 + j] = rbf((tanhf(g / gcap) * gcap) * sigm(g) * (tanhf(u / ucap) * ucap));
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3) p4_down_mma(const float* a, const int* offs, const int* pairs, int np, P4 P, int I,
+                                                                float* ypair) { pdl_start();
+    __shared__ GemmSmem sm;
+    float (*Cs)[TN + 4] = sm.Cs;
+    int e = blockIdx.y;
+    if (e >= np) return;
+    int b = offs[e], cnt = offs[e + 1] - b;
+    if (cnt == 0) return;
+    long rb = I / 2, sb = I / 16;
+    const u8* base = P.w2 + (long)e * H * rb;
+    const u8* sbase = P.s2 + (long)e * H * sb;
+    float f = P.f2[e];
+    int r0 = blockIdx.x * TN;
+    for (int c0 = 0; c0 < cnt; c0 += TM) {
+        float acc[4][2][4] = {};
+        tile_gemm<4>(
+            5, 16, I,
+            [&](int r) -> const float* { return c0 + r < cnt ? a + (long)pairs[b + c0 + r] * I : (const float*)0; },
+            [&](int r) -> const u8* { return base + (long)(r0 + r) * rb; },
+            [&](int r) -> P4Rows { return P4Rows{sbase + (long)(r0 + r) * sb, f}; },
+            sm.in.Xs, sm.in.Ws, sm.in.Ss, acc);
+        store_tile<4>(acc, Cs);
+        __syncthreads();
+        for (int q = threadIdx.x; q < TM * TN; q += blockDim.x) {
+            int m = q / TN, j = q % TN;
+            if (c0 + m < cnt) ypair[(long)pairs[b + c0 + m] * H + r0 + j] = rbf(Cs[m][j]);
+        }
+        __syncthreads();
+    }
+}
+
+// Low-rank first product: t[pair, j] = l_p * (V[j] . xg[pair, p]) for the 64 rank rows j of this block (one path).
+// grid (2 rmax / TN, n), block 128.
+extern "C" __global__ void __launch_bounds__(128, 3) lb_v_mma(const float* xg, const int* offs, const int* pairs, int np, Lb B,
+                                                             int which, int I, float* t, int ldt) { pdl_start();
+    __shared__ GemmSmem sm;
+    float (*Cs)[TN + 4] = sm.Cs;
+    int e = blockIdx.y;
+    if (e < np) return;
+    int b = offs[e], cnt = offs[e + 1] - b;
+    int r = (int)(which ? B.r2 : B.r13), r0 = blockIdx.x * TN;
+    if (cnt == 0 || r0 >= 2 * r) return;
+    int le = e - np, K = which ? I : H, p = r0 < r ? 0 : 1;
+    const u8* V = (which ? B.v2 : B.v13) + (long)le * 2 * r * (K / 8);
+    const bf16* L = (which ? B.l2 : B.l13) + ((long)le * 2 + p) * r;
+    for (int c0 = 0; c0 < cnt; c0 += TM) {
+        float acc[4][2][4] = {};
+        tile_gemm<4>(
+            1, 64, K,
+            [&](int i) -> const float* { return c0 + i < cnt ? xg + ((long)pairs[b + c0 + i] * 2 + p) * K : (const float*)0; },
+            [&](int i) -> const u8* { return V + (long)(r0 + i) * (K / 8); },
+            [&](int) -> OneScale { return OneScale{}; },
+            sm.in.Xs, sm.in.Ws, sm.in.Ss, acc);
+        store_tile<4>(acc, Cs);
+        __syncthreads();
+        for (int q = threadIdx.x; q < TM * TN; q += blockDim.x) {
+            int m = q / TN, j = q % TN;
+            if (c0 + m < cnt) t[(long)pairs[b + c0 + m] * ldt + r0 + j] = rbf(Cs[m][j] * bf(L[r0 + j - p * r]));
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3) lb_u13_mma(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
+                                                               int I, float gcap, float ucap, float* a) { pdl_start();
+    __shared__ GemmSmem sm;
+    float (*Cs)[TN + 4] = sm.Cs;
+    int e = blockIdx.y;
+    if (e < np) return;
+    int b = offs[e], cnt = offs[e + 1] - b;
+    if (cnt == 0) return;
+    int le = e - np, r = (int)B.r13, n = 2 * I, r0 = blockIdx.x * 32;
+    const u8* U = B.u13 + (long)le * n * (2 * r / 8);
+    const bf16* hh = B.h13 + (long)le * 2 * n;
+    for (int c0 = 0; c0 < cnt; c0 += TM) {
+        float acc[4][2][4] = {};
+        tile_gemm<4>(
+            1, 64, 2 * r,
+            [&](int i) -> const float* { return c0 + i < cnt ? t + (long)pairs[b + c0 + i] * ldt : (const float*)0; },
+            [&](int i) -> const u8* { return U + (long)(r0 + i % 32 + (i / 32) * I) * (2 * r / 8); },
+            [&](int i) -> PathScale { return PathScale{hh, n, r, r0 + i % 32 + (i / 32) * I}; },
+            sm.in.Xs, sm.in.Ws, sm.in.Ss, acc);
+        store_tile<4>(acc, Cs);
+        __syncthreads();
+        for (int q = threadIdx.x; q < TM * 32; q += blockDim.x) {
+            int m = q / 32, j = q % 32;
+            if (c0 + m < cnt) {
+                float g = rbf(Cs[m][j]), u = rbf(Cs[m][32 + j]);
+                a[(long)pairs[b + c0 + m] * I + r0 + j] = rbf((tanhf(g / gcap) * gcap) * sigm(g) * (tanhf(u / ucap) * ucap));
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3) lb_u2_mma(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
+                                                              float* ypair) { pdl_start();
+    __shared__ GemmSmem sm;
+    float (*Cs)[TN + 4] = sm.Cs;
+    int e = blockIdx.y;
+    if (e < np) return;
+    int b = offs[e], cnt = offs[e + 1] - b;
+    if (cnt == 0) return;
+    int le = e - np, r = (int)B.r2, r0 = blockIdx.x * TN;
+    const u8* U = B.u2 + (long)le * H * (2 * r / 8);
+    const bf16* hh = B.h2 + (long)le * 2 * H;
+    for (int c0 = 0; c0 < cnt; c0 += TM) {
+        float acc[4][2][4] = {};
+        tile_gemm<4>(
+            1, 64, 2 * r,
+            [&](int i) -> const float* { return c0 + i < cnt ? t + (long)pairs[b + c0 + i] * ldt : (const float*)0; },
+            [&](int i) -> const u8* { return U + (long)(r0 + i) * (2 * r / 8); },
+            [&](int i) -> PathScale { return PathScale{hh, H, r, r0 + i}; },
+            sm.in.Xs, sm.in.Ws, sm.in.Ss, acc);
+        store_tile<4>(acc, Cs);
+        __syncthreads();
+        for (int q = threadIdx.x; q < TM * TN; q += blockDim.x) {
+            int m = q / TN, j = q % TN;
+            if (c0 + m < cnt) ypair[(long)pairs[b + c0 + m] * H + r0 + j] = rbf(Cs[m][j]);
+        }
+        __syncthreads();
+    }
 }

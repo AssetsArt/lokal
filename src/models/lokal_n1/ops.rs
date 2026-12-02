@@ -108,9 +108,9 @@ pub trait Ops: Send + Sync {
                    a: Ptr, ypair: Ptr, out: Ptr, t: usize, few: bool) -> crate::Result<()>;
     /// The experts of a p4lb layer (NVFP4 ids < np, binary low-rank after), grouped by expert: each pair's
     /// unweighted down rows into ypair [8t, H] (the weighted sum is left to the caller, as moe_down8's y8).
-    /// offs: n+1 ints, pairs: 8t ints, a: 8t*I floats, lbt: 8t * 2 * max(r13, r2) floats.
+    /// offs: n+1 ints, pairs: 8t ints, a: 8t*I floats, lbt: 8t * 2 * max(r13, r2) floats, lbx: 8t * 2 * H floats.
     fn moe_p4lb(&self, x: Ptr, idx: Ptr, n: usize, np: usize, p: P4, lb: Lb, offs: Ptr, pairs: Ptr, a: Ptr, lbt: Ptr,
-                ypair: Ptr, t: usize) -> crate::Result<()>;
+                lbx: Ptr, ypair: Ptr, t: usize) -> crate::Result<()>;
     /// The index of the largest value of each of `rows` rows of z [rows, n] into out [rows].
     fn argmax(&self, z: Ptr, n: usize, out: Ptr, rows: usize) -> crate::Result<()>;
 

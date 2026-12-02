@@ -207,6 +207,8 @@ struct Scratch {
     ypair: Ptr,
     /// p4lb checkpoints: the low-rank experts' inner products (8t * 2 * the largest rank)
     lbt: Ptr,
+    /// p4lb checkpoints: the low-rank experts' inputs scaled per column (8t * 2 * H)
+    lbx: Ptr,
     yc: Ptr,
     fin: Ptr,
     logits: Ptr,
@@ -514,6 +516,7 @@ impl Model {
             pairs: f(t * 8)?,
             ypair: f(t * 8 * H)?,
             lbt: f(if lb_rank > 0 { t * 8 * 2 * lb_rank } else { 1 })?,
+            lbx: f(if lb_rank > 0 { t * 8 * 2 * H } else { 1 })?,
             yc: f(t * H)?,
             fin: f(t * H)?,
             logits: f(slots * vocab)?,
@@ -686,7 +689,7 @@ impl Model {
         g.router(s.xn, ly.router, ne, s.scores, t)?;
         g.topk(s.scores, ly.bias, ne, s.idx, s.wt, t)?;
         if let Some((p4, lb)) = ly.p4lb {
-            g.moe_p4lb(s.xn, s.idx, ne, ly.n_p, p4, lb, s.offs, s.pairs, s.a, s.lbt, s.ypair, t)?;
+            g.moe_p4lb(s.xn, s.idx, ne, ly.n_p, p4, lb, s.offs, s.pairs, s.a, s.lbt, s.lbx, s.ypair, t)?;
             conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt)?;
         } else if t <= 2 {
             g.moe_up(s.xn, s.idx, ly.n_p, ly.p, ly.e, s.a, t)?;
