@@ -14,6 +14,8 @@ const MMA_MIN: usize = 16;
 /// K parts of q4seg_split.
 /// Most K splits of the few-token dense matrices (the model's partial-sum scratch holds this many).
 pub const MAX_SPLITS: usize = 8;
+/// Values of K per pipeline stage of the dense few-token matrices (kernels.cu DENSE_KS).
+const DENSE_KS: usize = 256;
 /// A matrix with fewer tiles than SPLIT_BELOW is split SPLIT_FEW times over K (measured on G4: 2 is best,
 /// more is slower).
 const SPLIT_FEW: usize = 2;
@@ -32,7 +34,7 @@ pub struct Nvidia {
     gpu: Arc<Cuda>,
     ks: Kernels,
     /// dynamic shared memory of the few-token kernels by their inputs: 16 bf16 rows, 16 f32 rows, 32 bf16 rows
-    few_smem: [u32; 3],
+    few_smem: [u32; 5],
     /// tile counters of the split few-token matrices (each resets its own after use)
     cnt: Ptr,
 }
@@ -48,10 +50,10 @@ impl Nvidia {
         let cnt = gpu.alloc(COUNTERS * 4)?;
         gpu.zero(cnt, COUNTERS * 4)?;
         gpu.launch(&ks, "few_smem_size", (1, 1, 1), 1, 0, Args::default().p(cnt))?;
-        let mut b = [0u8; 12];
+        let mut b = [0u8; 20];
         gpu.read(cnt, &mut b)?;
-        gpu.zero(cnt, 12)?;
-        let few_smem = [0, 1, 2].map(|i| u32::from_ne_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]));
+        gpu.zero(cnt, 20)?;
+        let few_smem = [0, 1, 2, 3, 4].map(|i| u32::from_ne_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]));
         Ok(Self { gpu, ks, few_smem, cnt })
     }
 
@@ -116,7 +118,7 @@ fn env_kh(var: &str, default: u32) -> u32 {
 }
 
 /// K splits of a few-token dense matrix with `blocks` tiles: enough for about two blocks per SM, dividing K
-/// into whole 128-value stages (LOKAL_SPLITS: a fixed count instead).
+/// into whole stages (LOKAL_SPLITS: a fixed count instead).
 fn splits(k: usize, blocks: usize) -> usize {
     let want = match std::env::var("LOKAL_SPLITS").ok().and_then(|v| v.parse::<usize>().ok()) {
         // only a matrix with few tiles (the attention output, 36-72 blocks) gains from splitting
@@ -125,7 +127,7 @@ fn splits(k: usize, blocks: usize) -> usize {
         Some(_) if std::env::var_os("LOKAL_SPLITS_ALL").is_none() && blocks >= SPLIT_BELOW => 1,
         Some(v) => v.clamp(1, MAX_SPLITS),
     };
-    (1..=want.min(MAX_SPLITS)).rev().find(|s| (k / 128) % s == 0).unwrap_or(1)
+    (1..=want.min(MAX_SPLITS)).rev().find(|s| (k / DENSE_KS) % s == 0).unwrap_or(1)
 }
 
 /// The dense few-token kernel (LOKAL_FEW_OLD=1: the earlier one).
@@ -439,10 +441,9 @@ impl Ops for Nvidia {
         let x16 = xh + (t * c.hidden * 2) as u64;
         self.go("moe_sort", (1, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(offs).p(pairs))?;
         self.go("to_perm", (div(c.hidden, 256), t as u32, 1), 256, 0, Args::default().p(x).p(xh).p(x16))?;
-        // measured: the gate/up kernel is faster at two blocks per SM (the larger size keeps it there)
-        self.go("moe_up_few", (div(c.inter, 32), n as u32, 1), 128 * moe_kh(), self.few_smem[2],
+        self.go("moe_up_few", (div(c.inter, 32), n as u32, 1), 128 * moe_kh(), self.few_smem[3],
                 Args::default().p(xh).p(x16).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(ah))?;
-        self.go("moe_down_few", (div(c.hidden, 64), n as u32, 1), 128 * moe_kh(), self.few_smem[0],
+        self.go("moe_down_few", (div(c.hidden, 64), n as u32, 1), 128 * moe_kh(), self.few_smem[4],
                 Args::default().p(ah).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))
     }
 

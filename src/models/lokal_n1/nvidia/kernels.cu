@@ -2301,13 +2301,15 @@ __device__ __forceinline__ void cp4(void* dst, const void* src, bool ok) {
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;"); }
 __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(FS - 2)); }
 
-template <int XS>
+// KS values of K per row and stage, F stages (few_gemm reads them from here).
+template <int XS, int KS = KSTEP, int F = FS>
 struct __align__(16) FewSmemT {
+    static constexpr int KS_ = KS, F_ = F, WP_ = KS / 2 + 16, XP_ = KS + 4, XHP_ = KS + 8;
     union {
         struct {
-            unsigned char w[FS][64][WP];
-            float x[FS][XS];              // the inputs: XS_H, XS_F or XS_H2 floats
-            bf16 s[FS][64][KSTEP / 16];   // the stage's scales of each row (KSTEP / GROUP used)
+            unsigned char w[F][64][WP_];
+            float x[F][XS];               // the inputs: XS_H, XS_F or XS_H2 floats (at KSTEP)
+            bf16 s[F][64][KS / 16];       // the stage's scales of each row (KS / GROUP used)
         } in;
         float Cs[32][TN + 4];
     };
@@ -2316,11 +2318,42 @@ struct __align__(16) FewSmemT {
 #define FEW_SMEM(XS)                                         \
     extern __shared__ __align__(16) unsigned char few_dsm[]; \
     FewSmemT<XS>& sm = *reinterpret_cast<FewSmemT<XS>*>(few_dsm)
+// The expert gate/up kernel's: longer stages (MOE_UP_KS values; more contiguous bytes per weight row).
+#ifndef MOE_UP_KS
+#define MOE_UP_KS 256
+#endif
+#ifndef MOE_UP_FS
+#define MOE_UP_FS 2
+#endif
+typedef FewSmemT<16 * (MOE_UP_KS + 8) / 2, MOE_UP_KS, MOE_UP_FS> MoeUpSmem;
+// The dense matrices' (q4s_few*): DENSE_KS values per stage, DENSE_FS stages.
+#ifndef DENSE_KS
+#define DENSE_KS 256
+#endif
+#ifndef DENSE_FS
+#define DENSE_FS 3
+#endif
+typedef FewSmemT<16 * (DENSE_KS + 8) / 2, DENSE_KS, DENSE_FS> DenseSmemH;
+typedef FewSmemT<16 * (DENSE_KS + 4), DENSE_KS, DENSE_FS> DenseSmemF;
+typedef FewSmemT<32 * (DENSE_KS + 8) / 2, DENSE_KS, DENSE_FS> DenseSmemH2;
+// The expert down kernel's (K = 1152: stages of 128, 384 or 1152 values).
+#ifndef MOE_DOWN_KS
+#define MOE_DOWN_KS 128
+#endif
+#ifndef MOE_DOWN_FS
+#define MOE_DOWN_FS 4
+#endif
+typedef FewSmemT<16 * (MOE_DOWN_KS + 8) / 2, MOE_DOWN_KS, MOE_DOWN_FS> MoeDownSmem;
+#define FEW_SMEM_T(T)                                         \
+    extern __shared__ __align__(16) unsigned char few_dsm[]; \
+    T& sm = *reinterpret_cast<T*>(few_dsm)
 extern "C" __global__ void few_smem_size(int* out) {
     pdl_start();
-    out[0] = (int)sizeof(FewSmemT<XS_H>);
-    out[1] = (int)sizeof(FewSmemT<XS_F>);
-    out[2] = (int)sizeof(FewSmemT<XS_H2>);
+    out[0] = (int)sizeof(DenseSmemH);
+    out[1] = (int)sizeof(DenseSmemF);
+    out[2] = (int)sizeof(DenseSmemH2);
+    out[3] = (int)sizeof(MoeUpSmem);
+    out[4] = (int)sizeof(MoeDownSmem);
 }
 // The same with bf16 inputs (16 rows of XHP bf16 per stage): less shared memory, more blocks per SM.
 struct __align__(16) FewSmemH {
@@ -2366,17 +2399,18 @@ template <int BITS, int GROUP, bool XH, int MT = 1, int KH = 1, bool PRE = false
 __device__ __forceinline__ void few_gemm(int K, const void* xany, XR xrow, WR wrow, SR srow, SM& sm,
                                          float acc[MT][2][4]) {
     static_assert(XH || MT == 1, "two token tiles need bf16 inputs");
-    static_assert(KSTEP == 128, "stages of 128 values");
-    const int RB = BITS * KSTEP / 8;  // bytes of a row per stage
+    constexpr int KSv = SM::KS_, Fv = SM::F_, WPv = SM::WP_, XPv = SM::XP_, XHPv = SM::XHP_;
+    static_assert(KSv % 128 == 0 && Fv >= 2, "stages of 128 values or more");
+    const int RB = BITS * KSv / 8;  // bytes of a row per stage
     // NTT: 8-row tiles per warp (2: 4 warps cover the 64 rows; 1: 8 warps, each half the work)
     static_assert(NTT == 2 || KH == 1, "8 warps only without K groups");
     const int NTH = 128 * KH * (2 / NTT);
     const int WN = 64 * RB / 16;                    // 16-byte weight pieces per stage
-    const int XN = XH ? 16 * MT * KSTEP / 8 : 16 * KSTEP / 4;  // 16-byte input pieces per stage
+    const int XN = XH ? 16 * MT * KSv / 8 : 16 * KSv / 4;  // 16-byte input pieces per stage
     const int WJ = (WN + NTH - 1) / NTH, XJ = (XN + NTH - 1) / NTH;
     int tid = threadIdx.x, lane = tid & 31, l4 = lane & 3, ln = lane >> 2;
     int w = NTT == 1 ? tid >> 5 : (tid >> 5) & 3, kh = NTT == 1 ? 0 : tid >> 7;
-    int steps = K / KSTEP;
+    int steps = K / KSv;
     // this thread's copies, fixed for the whole loop
     const u8* wp[WJ];
     int wo[WJ];
@@ -2385,7 +2419,7 @@ __device__ __forceinline__ void few_gemm(int K, const void* xany, XR xrow, WR wr
         int i = tid + j * NTH;
         int r = i / (RB / 16), c = i % (RB / 16);
         wp[j] = i < WN ? wrow(r) : (const u8*)0;
-        wo[j] = i < WN ? r * WP + c * 16 : -1;
+        wo[j] = i < WN ? r * WPv + c * 16 : -1;
         if (wp[j]) wp[j] += c * 16;
     }
     const char* xp[XJ];
@@ -2393,11 +2427,11 @@ __device__ __forceinline__ void few_gemm(int K, const void* xany, XR xrow, WR wr
 #pragma unroll
     for (int j = 0; j < XJ; j++) {
         int i = tid + j * NTH;
-        const int PR = XH ? KSTEP / 8 : KSTEP / 4;  // pieces per row
+        const int PR = XH ? KSv / 8 : KSv / 4;  // pieces per row
         int r = i / PR, c = i % PR;
         const char* xr = i < XN ? (const char*)xrow(r) : (const char*)0;
         xp[j] = xr ? xr + c * 16 : (const char*)0;
-        xo[j] = i < XN ? (XH ? (r * XHP + c * 8) * 2 : (r * XP + c * 4) * 4) : -1;
+        xo[j] = i < XN ? (XH ? (r * XHPv + c * 8) * 2 : (r * XPv + c * 4) * 4) : -1;
     }
     const bf16* sp = tid < 64 ? srow(tid) : (const bf16*)0;
     auto issue_w = [&](int st, int k0) {  // weights and scales
@@ -2406,9 +2440,19 @@ __device__ __forceinline__ void few_gemm(int K, const void* xany, XR xrow, WR wr
             for (int j = 0; j < WJ; j++)
                 if (wo[j] >= 0) cp16(&sm.in.w[st][0][0] + wo[j], wp[j] ? (const void*)(wp[j] + (long)k0 * BITS / 8) : xany, wp[j] != 0);
             if (tid < 64) {
-                if (GROUP == 16) cp16(&sm.in.s[st][tid][0], sp ? (const void*)(sp + k0 / 16) : xany, sp != 0);
-                else if (GROUP == 32) cp8(&sm.in.s[st][tid][0], sp ? (const void*)(sp + k0 / 32) : xany, sp != 0);
-                else cp4(&sm.in.s[st][tid][0], sp ? (const void*)(sp + k0 / 64) : xany, sp != 0);
+                // KSv / GROUP scales of 2 bytes: 4, 8, 16 or 32 bytes
+                constexpr int SB = KSv / GROUP * 2;
+                const bf16* src = sp + k0 / GROUP;
+                if (SB % 16 == 0) {
+#pragma unroll
+                    for (int q = 0; q < SB / 16; q++) cp16(&sm.in.s[st][tid][q * 8], sp ? (const void*)(src + q * 8) : xany, sp != 0);
+                } else if (SB % 8 == 0) {
+#pragma unroll
+                    for (int q = 0; q < SB / 8; q++) cp8(&sm.in.s[st][tid][q * 4], sp ? (const void*)(src + q * 4) : xany, sp != 0);
+                } else {
+#pragma unroll
+                    for (int q = 0; q < SB / 4; q++) cp4(&sm.in.s[st][tid][q * 2], sp ? (const void*)(src + q * 2) : xany, sp != 0);
+                }
             }
         }
     };
@@ -2427,25 +2471,25 @@ __device__ __forceinline__ void few_gemm(int K, const void* xany, XR xrow, WR wr
     if (PRE) {
         // the weights of the first stages go into the first group, with the first inputs
 #pragma unroll
-        for (int st = 0; st < FS - 1; st++) issue_w(st, st * KSTEP);
+        for (int st = 0; st < Fv - 1; st++) issue_w(st, st * KSv);
         pdl_start();
 #pragma unroll
-        for (int st = 0; st < FS - 1; st++) {
-            issue_x(st, st * KSTEP);
+        for (int st = 0; st < Fv - 1; st++) {
+            issue_x(st, st * KSv);
             cp_commit();
         }
     } else {
 #pragma unroll
-        for (int st = 0; st < FS - 1; st++) issue(st, st * KSTEP);
+        for (int st = 0; st < Fv - 1; st++) issue(st, st * KSv);
     }
     int n0 = w * 8 * NTT + ln;  // this lane's weight rows: n0 (nt 0) and n0 + 8 (nt 1)
     for (int s = 0; s < steps; s++) {
-        cp_wait();
+        asm volatile("cp.async.wait_group %0;" ::"n"(Fv - 2));
         __syncthreads();
-        issue((s + FS - 1) % FS, (s + FS - 1) * KSTEP);
-        int st = s % FS;
+        issue((s + Fv - 1) % Fv, (s + Fv - 1) * KSv);
+        int st = s % Fv;
 #pragma unroll
-        for (int h = 0; h < KSTEP / 64; h++) {
+        for (int h = 0; h < KSv / 64; h++) {
             unsigned rw[NTT][BITS * 2 + 1];
 #pragma unroll
             for (int nt = 0; nt < NTT; nt++) {
@@ -2453,8 +2497,8 @@ __device__ __forceinline__ void few_gemm(int K, const void* xany, XR xrow, WR wr
 #pragma unroll
                 for (int i = 0; i < BITS * 2 + 1; i++) rw[nt][i] = src[i];
             }
-            const float* xa = (const float*)sm.in.x[st] + ln * XP + h * 64;
-            const float* xb = (const float*)sm.in.x[st] + (ln + 8) * XP + h * 64;
+            const float* xa = (const float*)sm.in.x[st] + ln * XPv + h * 64;
+            const float* xb = (const float*)sm.in.x[st] + (ln + 8) * XPv + h * 64;
             float part[MT][2][4];
 #pragma unroll
             for (int g = 0; g < (GROUP < 64 ? 64 / GROUP : 1); g++) {
@@ -2476,7 +2520,7 @@ __device__ __forceinline__ void few_gemm(int K, const void* xany, XR xrow, WR wr
                             int row = m * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, ko = (lane >> 4) * 8;
                             asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                                          : "=r"(A[m][0]), "=r"(A[m][1]), "=r"(A[m][2]), "=r"(A[m][3])
-                                         : "r"(smem_u32(xh + row * XHP + h * 64 + ks * 16 + ko)));
+                                         : "r"(smem_u32(xh + row * XHPv + h * 64 + ks * 16 + ko)));
                         } else {
                             A[m][0] = xpair<BITS>(xa, ks, l4); A[m][1] = xpair<BITS>(xb, ks, l4);
                             A[m][2] = xpair<BITS>(xa, ks, l4 + 4); A[m][3] = xpair<BITS>(xb, ks, l4 + 4);
@@ -2565,7 +2609,8 @@ __device__ __forceinline__ void moe_up_few_t(const bf16* x, int b, int cnt, cons
 extern "C" __global__ void __launch_bounds__(128 * MOE_KH, FEWB / MOE_KH) moe_up_few(const bf16* x8, const bf16* x16, const int* offs,
                                                                 const int* pairs, int np, Part P, Part E, int I,
                                                                 float gcap, float ucap, bf16* a) { pdl_start();
-    FEW_SMEM(XS_H);
+    extern __shared__ __align__(16) unsigned char few_dsm[];
+    MoeUpSmem& sm = *reinterpret_cast<MoeUpSmem*>(few_dsm);
     int e = blockIdx.y;
     int b = offs[e], cnt = offs[e + 1] - b;
     if (cnt == 0) return;
@@ -2601,7 +2646,7 @@ __device__ __forceinline__ void moe_down_few_t(const bf16* a, int b, int cnt, co
 // grid (H / TN, n experts), block 128.
 extern "C" __global__ void __launch_bounds__(128 * MOE_KH, FEWB / MOE_KH) moe_down_few(const bf16* a, const int* offs, const int* pairs, int np,
                                                                   Part P, Part E, int I, float* ypair) { pdl_start();
-    FEW_SMEM(XS_H);
+    FEW_SMEM_T(MoeDownSmem);
     int e = blockIdx.y;
     int b = offs[e], cnt = offs[e + 1] - b;
     if (cnt == 0) return;
@@ -2673,35 +2718,35 @@ __device__ __forceinline__ void q4s_few_t(Segs& S, int T, int K, float* part, in
 
 extern "C" __global__ void __launch_bounds__(128 * DENSE_KH * (2 / DENSE_NTT), FEWB / DENSE_KH) q4s_few(Segs S, int T, int K, float* part, int ntot, int mode,
                                                              float cap, int* cnt) {
-    FEW_SMEM(XS_F);
+    FEW_SMEM_T(DenseSmemF);
     q4s_few_t<32, false, 1>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
 // The same with one scale per 16 values (the output head).
 extern "C" __global__ void __launch_bounds__(128 * DENSE_KH * (2 / DENSE_NTT), FEWB / DENSE_KH) q4s_few16(Segs S, int T, int K, float* part, int ntot, int mode,
                                                                float cap, int* cnt) {
-    FEW_SMEM(XS_F);
+    FEW_SMEM_T(DenseSmemF);
     q4s_few_t<16, false, 1>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
 // q4s_few with bf16 inputs in fragment order (segment x pointers are bf16).
 extern "C" __global__ void __launch_bounds__(128 * DENSE_KH * (2 / DENSE_NTT), FEWB / DENSE_KH) q4s_fewh(Segs S, int T, int K, float* part, int ntot, int mode,
                                                               float cap, int* cnt) {
-    FEW_SMEM(XS_H);
+    FEW_SMEM_T(DenseSmemH);
     q4s_few_t<32, true, 1>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
 extern "C" __global__ void __launch_bounds__(128 * DENSE_KH * (2 / DENSE_NTT), FEWB / DENSE_KH) q4s_fewh2(Segs S, int T, int K, float* part, int ntot, int mode,
                                                                  float cap, int* cnt) {
-    FEW_SMEM(XS_H2);
+    FEW_SMEM_T(DenseSmemH2);
     q4s_few_t<32, true, 2>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
 // The output head (group 16) with bf16 inputs from to_perm4, 16 or 32 tokens per block.
 extern "C" __global__ void __launch_bounds__(128 * DENSE_KH * (2 / DENSE_NTT), FEWB / DENSE_KH) q4s_few16h(Segs S, int T, int K, float* part, int ntot, int mode,
                                                                   float cap, int* cnt) {
-    FEW_SMEM(XS_H);
+    FEW_SMEM_T(DenseSmemH);
     q4s_few_t<16, true, 1>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
 extern "C" __global__ void __launch_bounds__(128 * DENSE_KH * (2 / DENSE_NTT), FEWB / DENSE_KH) q4s_few16h2(Segs S, int T, int K, float* part, int ntot, int mode,
                                                                    float cap, int* cnt) {
-    FEW_SMEM(XS_H2);
+    FEW_SMEM_T(DenseSmemH2);
     q4s_few_t<16, true, 2>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
 
