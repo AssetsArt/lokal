@@ -39,6 +39,36 @@ pub struct Part {
     pub s2: Ptr,
 }
 
+/// The NVFP4 experts of a p4lb layer (kernels.cu, `struct P4`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct P4 {
+    pub w13: Ptr,
+    pub s13: Ptr,
+    pub f13: Ptr,
+    pub w2: Ptr,
+    pub s2: Ptr,
+    pub f2: Ptr,
+}
+
+/// The binary low-rank experts of a p4lb layer (kernels.cu, `struct Lb`); r13, r2: each path's rank.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Lb {
+    pub u13: Ptr,
+    pub v13: Ptr,
+    pub h13: Ptr,
+    pub g13: Ptr,
+    pub l13: Ptr,
+    pub u2: Ptr,
+    pub v2: Ptr,
+    pub h2: Ptr,
+    pub g2: Ptr,
+    pub l2: Ptr,
+    pub r13: i64,
+    pub r2: i64,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub trait Ops: Send + Sync {
     fn embed(&self, ids: Ptr, codes: Ptr, scale: Ptr, norm: Ptr, out: Ptr, t: usize) -> crate::Result<()>;
@@ -76,6 +106,11 @@ pub trait Ops: Send + Sync {
     /// sum is left to the caller (ypair holds each pair's rows, as moe_down8's y8).
     fn moe_grouped(&self, x: Ptr, idx: Ptr, wt: Ptr, n: usize, np: usize, p: Part, e: Part, offs: Ptr, pairs: Ptr,
                    a: Ptr, ypair: Ptr, out: Ptr, t: usize, few: bool) -> crate::Result<()>;
+    /// The experts of a p4lb layer (NVFP4 ids < np, binary low-rank after), grouped by expert: each pair's
+    /// unweighted down rows into ypair [8t, H] (the weighted sum is left to the caller, as moe_down8's y8).
+    /// offs: n+1 ints, pairs: 8t ints, a: 8t*I floats, lbt: 8t * 2 * max(r13, r2) floats.
+    fn moe_p4lb(&self, x: Ptr, idx: Ptr, n: usize, np: usize, p: P4, lb: Lb, offs: Ptr, pairs: Ptr, a: Ptr, lbt: Ptr,
+                ypair: Ptr, t: usize) -> crate::Result<()>;
     /// The index of the largest value of each of `rows` rows of z [rows, n] into out [rows].
     fn argmax(&self, z: Ptr, n: usize, out: Ptr, rows: usize) -> crate::Result<()>;
 

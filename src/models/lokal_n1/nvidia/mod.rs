@@ -2,7 +2,7 @@
 //! each operation launches them.
 
 use super::model::C;
-use super::ops::{AttnPrep, GateIo, Ops, Part, Seg};
+use super::ops::{AttnPrep, GateIo, Lb, Ops, Part, Seg, P4};
 use crate::backend::cuda::{Args, Cuda, Kernels};
 use crate::backend::Ptr;
 use std::sync::Arc;
@@ -26,6 +26,7 @@ const KERNELS: &[&str] = &[
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
     "attn_prep_b", "attend_b", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
+    "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
 const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "moe_up_few", "moe_down_few", "q4s_few",
@@ -83,6 +84,20 @@ impl PartArg for Args {
         }
         self.raw(b)
     }
+}
+
+fn p4_bytes(v: P4) -> Vec<u8> {
+    [v.w13, v.s13, v.f13, v.w2, v.s2, v.f2].iter().flat_map(|x| x.to_ne_bytes()).collect()
+}
+
+fn lb_bytes(v: Lb) -> Vec<u8> {
+    let mut b: Vec<u8> = [v.u13, v.v13, v.h13, v.g13, v.l13, v.u2, v.v2, v.h2, v.g2, v.l2]
+        .iter()
+        .flat_map(|x| x.to_ne_bytes())
+        .collect();
+    b.extend_from_slice(&v.r13.to_ne_bytes());
+    b.extend_from_slice(&v.r2.to_ne_bytes());
+    b
 }
 
 fn div(a: usize, b: usize) -> u32 { a.div_ceil(b) as u32 }
@@ -386,6 +401,30 @@ impl Ops for Nvidia {
             return Ok(());
         }
         self.go("moe_sum", (div(c.hidden, 256), t as u32, 1), 256, 0, Args::default().p(ypair).p(wt).p(out))
+    }
+
+    fn moe_p4lb(&self, x: Ptr, idx: Ptr, n: usize, np: usize, p: P4, lb: Lb, offs: Ptr, pairs: Ptr, a: Ptr, lbt: Ptr,
+                ypair: Ptr, t: usize) -> crate::Result<()> {
+        let c = &C;
+        let rows = 256 / WARP as usize;
+        let ldt = 2 * lb.r13.max(lb.r2) as usize;
+        self.go("moe_sort", (1, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(offs).p(pairs))?;
+        self.go("p4_up_g", (div(c.inter, rows), n as u32, 1), 256, 0,
+                Args::default().p(x).p(offs).p(pairs).i(np as i64).raw(p4_bytes(p)).i(c.inter as i64).f(c.gate_cap)
+                    .f(c.up_cap).p(a))?;
+        self.go("lb_v_g", (div(2 * lb.r13 as usize, rows), n as u32, 1), 256, 0,
+                Args::default().p(x).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(0).i(c.inter as i64).p(lbt)
+                    .i(ldt as i64))?;
+        self.go("lb_u13_g", (div(c.inter, rows), n as u32, 1), 256, 0,
+                Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(c.inter as i64)
+                    .f(c.gate_cap).f(c.up_cap).p(a))?;
+        self.go("p4_down_g", (div(c.hidden, rows), n as u32, 1), 256, 0,
+                Args::default().p(a).p(offs).p(pairs).i(np as i64).raw(p4_bytes(p)).i(c.inter as i64).p(ypair))?;
+        self.go("lb_v_g", (div(2 * lb.r2 as usize, rows), n as u32, 1), 256, 0,
+                Args::default().p(a).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(1).i(c.inter as i64).p(lbt)
+                    .i(ldt as i64))?;
+        self.go("lb_u2_g", (div(c.hidden, rows), n as u32, 1), 256, 0,
+                Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair))
     }
 
     fn argmax(&self, z: Ptr, n: usize, out: Ptr, rows: usize) -> crate::Result<()> {

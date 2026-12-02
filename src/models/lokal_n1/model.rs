@@ -8,7 +8,7 @@
 //! 3 bits, the rest in 2 bits), 4-bit attention and token tables.
 
 use super::config::Config;
-use super::ops::{AttnPrep, Ops, Part, Seg};
+use super::ops::{AttnPrep, Lb, Ops, Part, Seg, P4};
 use super::vision::Vision;
 use crate::backend::{Device, Gpu, Ptr};
 use crate::models::weights::Weights;
@@ -98,6 +98,8 @@ struct Layer {
     bias: Ptr,
     p: Part,
     e: Part,
+    /// p4lb checkpoints: NVFP4 experts (ids < n_p) and binary low-rank experts (n_e of them), else None
+    p4lb: Option<(P4, Lb)>,
 }
 
 /// One attention layer pass's caches for every conversation slot, slot after slot: k/v caches (`ring`
@@ -203,6 +205,8 @@ struct Scratch {
     offs: Ptr,
     pairs: Ptr,
     ypair: Ptr,
+    /// p4lb checkpoints: the low-rank experts' inner products (8t * 2 * the largest rank)
+    lbt: Ptr,
     yc: Ptr,
     fin: Ptr,
     logits: Ptr,
@@ -275,26 +279,47 @@ impl Model {
             } else {
                 None
             };
-            // experts: P (3-bit) rows first, then E (2-bit)
+            // experts: P rows first (3-bit, or NVFP4 in p4lb checkpoints), then E (2-bit) or LB (binary low-rank)
             let lp = format!("lean.layers.{l}.");
+            let lowrank = w.has(&format!("{lp}lb_ids"));
+            let second = if lowrank { "lb" } else { "e" };
             let mut router = f32v(&format!("{lp}p.router"))?;
-            router.extend(f32v(&format!("{lp}e.router"))?);
+            router.extend(f32v(&format!("{lp}{second}.router"))?);
             let gate_bias = f32v(&format!("{p}mlp.gate.bias"))?;
             let mut bias = Vec::new();
-            for part in ["p", "e"] {
+            for part in ["p", second] {
                 for id in w.i16(&format!("{lp}{part}_ids"))? {
                     bias.push(gate_bias[id as usize]);
                 }
             }
             let n_p = w.shape(&format!("{lp}p.router"))?[0];
-            let n_e = w.shape(&format!("{lp}e.router"))?[0];
+            let n_e = w.shape(&format!("{lp}{second}.router"))?[0];
             let part = |x: &str| -> crate::Result<Part> {
+                if lowrank {
+                    return Ok(Part::default());
+                }
                 Ok(Part {
                     w13: up(&format!("{lp}{x}.w13.codes"))?,
                     s13: up(&format!("{lp}{x}.w13.scale"))?,
                     w2: up(&format!("{lp}{x}.w2.codes"))?,
                     s2: up(&format!("{lp}{x}.w2.scale"))?,
                 })
+            };
+            let p4lb = if lowrank {
+                let q = |x: &str| up(&format!("{lp}p4.{x}"));
+                let b = |x: &str| up(&format!("{lp}lb.{x}"));
+                let rank = |x: &str| -> crate::Result<i64> { Ok((w.shape(&format!("{lp}lb.{x}.v"))?[1] / 2) as i64) };
+                let p4 = P4 { w13: q("w13.codes")?, s13: q("w13.scale")?, f13: q("w13.factor")?, w2: q("w2.codes")?,
+                              s2: q("w2.scale")?, f2: q("w2.factor")? };
+                let lb = Lb { u13: b("w13.u")?, v13: b("w13.v")?, h13: b("w13.h")?, g13: b("w13.g")?, l13: b("w13.l")?,
+                              u2: b("w2.u")?, v2: b("w2.v")?, h2: b("w2.h")?, g2: b("w2.g")?, l2: b("w2.l")?,
+                              r13: rank("w13")?, r2: rank("w2")? };
+                if lb.r13 % 64 != 0 || lb.r2 % 64 != 0 || 2 * lb.r13.max(lb.r2) as usize > H {
+                    return Err(format!("layer {l}: low-rank ranks {} / {} not supported", lb.r13, lb.r2).into());
+                }
+                Some((p4, lb))
+            } else {
+                None
             };
             let (kconv, vconv, kdyn, vdyn, norm_q, norm_k, norm_v) = if sliding {
                 let n = up(&format!("{p}attn_norm.weight"))?;
@@ -342,6 +367,7 @@ impl Model {
                 bias: gpu.upload(&f32_bytes(&bias))?,
                 p: part("p")?,
                 e: part("e")?,
+                p4lb,
             });
         }
         // pass messages: per core layer the queries q, k, v, mlp
@@ -396,6 +422,7 @@ impl Model {
             });
         }
         let t = chunk.max(slots);
+        let lb_rank = layers.iter().filter_map(|l| l.p4lb.map(|(_, b)| b.r13.max(b.r2) as usize)).max().unwrap_or(0);
         let f = |n: usize| gpu.alloc(n * 4);
         let s = Scratch {
             ids: f(t)?,
@@ -445,6 +472,7 @@ impl Model {
             offs: f(130)?,
             pairs: f(t * 8)?,
             ypair: f(t * 8 * H)?,
+            lbt: f(if lb_rank > 0 { t * 8 * 2 * lb_rank } else { 1 })?,
             yc: f(t * H)?,
             fin: f(t * H)?,
             logits: f(slots * vocab)?,
@@ -616,7 +644,10 @@ impl Model {
         let ne = ly.n_p + ly.n_e;
         g.router(s.xn, ly.router, ne, s.scores, t)?;
         g.topk(s.scores, ly.bias, ne, s.idx, s.wt, t)?;
-        if t <= 2 {
+        if let Some((p4, lb)) = ly.p4lb {
+            g.moe_p4lb(s.xn, s.idx, ne, ly.n_p, p4, lb, s.offs, s.pairs, s.a, s.lbt, s.ypair, t)?;
+            conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt)?;
+        } else if t <= 2 {
             g.moe_up(s.xn, s.idx, ly.n_p, ly.p, ly.e, s.a, t)?;
             g.moe_down8(s.a, s.idx, ly.n_p, ly.p, ly.e, s.ypair, t)?;
             conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt)?;
