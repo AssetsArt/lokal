@@ -5,7 +5,8 @@
 //! the same steps as their tokens (`start` with `join`), instead of stopping them for its own pass.
 
 use crate::chat::Format;
-use crate::models::{Model, Options};
+use crate::media::Picture;
+use crate::models::{Embeds, ImageTokens, Model, Options};
 use rand::{Rng, SeedableRng};
 use std::time::Instant;
 use tokenizers::Tokenizer;
@@ -36,11 +37,56 @@ pub struct Stats {
     pub finish: &'static str,
 }
 
+/// An image of a prompt: its tokens are prompt[at..at + tokens] (the model's pad token), their input
+/// embeddings the model's encoding of `pic`.
+pub struct Image {
+    pub at: usize,
+    pub tokens: usize,
+    pub pic: Picture,
+    /// `pic.key()`: tells images apart in cached conversations
+    pub key: u64,
+}
+
+/// Places images in a prompt: each `marker pad` the chat template wrote (one per image, in order) becomes
+/// `marker` and the image's `tokens(w, h)` pads.
+pub fn place_images(ids: Vec<u32>, spec: Option<ImageTokens>, pics: Vec<Picture>) -> crate::Result<(Vec<u32>, Vec<Image>)> {
+    let Some(spec) = spec else {
+        return if pics.is_empty() { Ok((ids, Vec::new())) } else { Err("this model does not read images".into()) };
+    };
+    let mut out = Vec::with_capacity(ids.len());
+    let mut images = Vec::new();
+    let mut pics = pics.into_iter();
+    let mut i = 0;
+    while i < ids.len() {
+        out.push(ids[i]);
+        if ids[i] == spec.marker && ids.get(i + 1) == Some(&spec.pad) {
+            let pic = pics.next().ok_or("the prompt has more image places than images")?;
+            let tokens = (spec.tokens)(pic.w, pic.h);
+            images.push(Image { at: out.len(), tokens, key: pic.key(), pic });
+            out.extend(std::iter::repeat_n(spec.pad, tokens));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if pics.next().is_some() {
+        return Err("the chat template wrote fewer image places than there are images".into());
+    }
+    Ok((out, images))
+}
+
+/// (at, tokens, key) of the images whose tokens are in the first `len` tokens.
+fn image_marks(images: impl Iterator<Item = (usize, usize, u64)>, len: usize) -> Vec<(usize, usize, u64)> {
+    images.filter(|m| m.0 < len).collect()
+}
+
 /// A conversation slot of the model.
 #[derive(Default)]
 struct Slot {
     /// tokens whose effects are in the slot's caches, in order
     ids: Vec<u32>,
+    /// the images among them: (at, tokens, key)
+    imgs: Vec<(usize, usize, u64)>,
     busy: bool,
     used: u64,
 }
@@ -76,6 +122,8 @@ pub struct Engine {
     /// how the model writes its replies
     pub format: Format,
     pub tok: Tokenizer,
+    /// how images enter the model's prompts (None: text only)
+    pub image: Option<ImageTokens>,
     slots: Vec<Slot>,
     clock: u64,
     rng: rand::rngs::StdRng,
@@ -122,7 +170,7 @@ impl Engine {
         let model = (arch.load)(dir, &gpu, &Options { ctx: max_ctx, chunk, slots })?;
         let tok = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
         let slots = (0..model.slots()).map(|_| Slot::default()).collect();
-        Ok(Self { model, format: arch.format, tok, slots, clock: 0, rng: rand::rngs::StdRng::from_os_rng() })
+        Ok(Self { model, format: arch.format, tok, image: arch.image, slots, clock: 0, rng: rand::rngs::StdRng::from_os_rng() })
     }
 
     pub fn encode(&self, text: &str) -> crate::Result<Vec<u32>> {
@@ -135,19 +183,22 @@ impl Engine {
     pub fn reset(&mut self) {
         for s in &mut self.slots {
             s.ids.clear();
+            s.imgs.clear();
         }
     }
 
     pub fn free_slots(&self) -> usize { self.slots.iter().filter(|s| !s.busy).count() }
 
-    /// A free slot for `prompt`: the one whose conversation `prompt` extends the most (its cache is reused),
-    /// else the one used longest ago (cleared). Returns (slot, cached tokens).
-    fn acquire(&mut self, prompt: &[u32]) -> crate::Result<(usize, usize)> {
+    /// A free slot for `prompt`: the one whose conversation `prompt` extends the most (its cache is reused; its
+    /// images must be the same), else the one used longest ago (cleared). Returns (slot, cached tokens).
+    fn acquire(&mut self, prompt: &[u32], images: &[Image]) -> crate::Result<(usize, usize)> {
+        let marks = |len| image_marks(images.iter().map(|m| (m.at, m.tokens, m.key)), len);
         let reuse = self
             .slots
             .iter()
             .enumerate()
             .filter(|(_, s)| !s.busy && !s.ids.is_empty() && prompt.len() > s.ids.len() && prompt[..s.ids.len()] == s.ids[..])
+            .filter(|(_, s)| s.imgs == marks(s.ids.len()))
             .max_by_key(|(_, s)| s.ids.len())
             .map(|(i, _)| i);
         let (i, cached) = match reuse {
@@ -162,6 +213,7 @@ impl Engine {
                     .map(|(i, _)| i)
                     .ok_or("all conversation slots are busy")?;
                 self.slots[i].ids.clear();
+                self.slots[i].imgs.clear();
                 self.model.reset(i)?;
                 (i, 0)
             }
@@ -174,14 +226,42 @@ impl Engine {
     }
 
     /// Reads `prompt` into a slot (reusing what it holds); its last logits are row 0. Returns (slot, cached).
-    fn read_into(&mut self, prompt: &[u32]) -> crate::Result<(usize, usize)> {
-        let (slot, cached) = self.acquire(prompt)?;
-        if let Err(e) = self.model.prefill(slot, &prompt[cached..], cached) {
+    fn read_into(&mut self, prompt: &[u32], images: &[Image]) -> crate::Result<(usize, usize)> {
+        let (slot, cached) = self.acquire(prompt, images)?;
+        self.fill(slot, prompt, cached, images)?;
+        Ok((slot, cached))
+    }
+
+    /// Reads prompt[cached..] into an acquired slot, encoding the images not cached yet (the slot is released
+    /// on an error).
+    fn fill(&mut self, slot: usize, prompt: &[u32], cached: usize, images: &[Image]) -> crate::Result<()> {
+        if let Err(e) = self.prefill_with_images(slot, prompt, cached, images) {
             self.release(slot, false);
             return Err(e);
         }
-        self.slots[slot].ids = prompt.to_vec();
-        Ok((slot, cached))
+        let s = &mut self.slots[slot];
+        s.ids = prompt.to_vec();
+        s.imgs = image_marks(images.iter().map(|m| (m.at, m.tokens, m.key)), prompt.len());
+        Ok(())
+    }
+
+    fn prefill_with_images(&mut self, slot: usize, prompt: &[u32], cached: usize, images: &[Image]) -> crate::Result<()> {
+        // (first prompt index, rows) of each image with tokens not cached; an image partly cached from `cached` on
+        let mut enc: Vec<(usize, Vec<f32>, usize)> = Vec::new();
+        for im in images.iter().filter(|im| im.at + im.tokens > cached) {
+            if im.at + im.tokens > prompt.len() {
+                return Err("an image's tokens run past the prompt".into());
+            }
+            let rows = self.model.encode_image(&im.pic)?;
+            if rows.is_empty() || rows.len() % im.tokens != 0 {
+                return Err(format!("image encoder gave {} values for {} tokens", rows.len(), im.tokens).into());
+            }
+            let skip = cached.saturating_sub(im.at);
+            let hid = rows.len() / im.tokens;
+            enc.push((im.at + skip - cached, rows, skip * hid));
+        }
+        let embeds: Vec<Embeds> = enc.iter().map(|(at, rows, from)| Embeds { at: *at, rows: &rows[*from..] }).collect();
+        self.model.prefill(slot, &prompt[cached..], cached, &embeds)
     }
 
     fn release(&mut self, slot: usize, keep: bool) {
@@ -189,41 +269,39 @@ impl Engine {
         s.busy = false;
         if !keep {
             s.ids.clear();
+            s.imgs.clear();
         }
     }
 
     /// Reads a prompt only (speed measurement); returns the cached count.
     pub fn read(&mut self, prompt: &[u32]) -> crate::Result<usize> {
-        let (slot, cached) = self.read_into(prompt)?;
+        let (slot, cached) = self.read_into(prompt, &[])?;
         self.release(slot, true);
         Ok(cached)
     }
 
     /// Starts a reply: reads the prompt and samples the first token. `join` > 0: when the prompt has at most
-    /// that many tokens not cached, it is read one token per step with the other replies instead.
-    pub fn start(&mut self, prompt: &[u32], params: Params, join: usize) -> crate::Result<Seq> {
+    /// that many tokens not cached (and no image among them), it is read one token per step with the other
+    /// replies instead. `images`: the prompt's images, in order.
+    pub fn start(&mut self, prompt: &[u32], images: &[Image], params: Params, join: usize) -> crate::Result<Seq> {
         let t0 = Instant::now();
         let rng = match params.seed {
             Some(seed) => rand::rngs::StdRng::seed_from_u64(seed),
             None => rand::rngs::StdRng::from_rng(&mut self.rng),
         };
         if join > 0 {
-            let (slot, cached) = self.acquire(prompt)?;
-            if prompt.len() - cached <= join {
+            let (slot, cached) = self.acquire(prompt, images)?;
+            if prompt.len() - cached <= join && images.iter().all(|im| im.at + im.tokens <= cached) {
                 self.slots[slot].ids = prompt[..cached].to_vec();
                 let stats = Stats { prompt_tokens: prompt.len(), cached_tokens: cached, ..Default::default() };
                 return Ok(Seq { slot, params, rng, next: 0, out: Vec::new(), text: String::new(), p0: 0, p1: 0,
                                 pending: prompt[cached..].to_vec(), fed: 0, stats, t0, started: t0 });
             }
             // a longer prompt: read it now
-            if let Err(e) = self.model.prefill(slot, &prompt[cached..], cached) {
-                self.release(slot, false);
-                return Err(e);
-            }
-            self.slots[slot].ids = prompt.to_vec();
+            self.fill(slot, prompt, cached, images)?;
             return self.begin(slot, cached, prompt.len(), params, rng, t0);
         }
-        let (slot, cached) = self.read_into(prompt)?;
+        let (slot, cached) = self.read_into(prompt, images)?;
         self.begin(slot, cached, prompt.len(), params, rng, t0)
     }
 
@@ -333,10 +411,11 @@ impl Engine {
     /// Ends a reply after an error; its slot is cleared.
     pub fn abort(&mut self, q: Seq) { self.release(q.slot, false); }
 
-    /// One reply on its own. `on_text(text so far)` is called as the reply grows; returning false stops.
-    pub fn generate(&mut self, prompt: &[u32], p: &Params, mut on_text: impl FnMut(&str) -> bool)
+    /// One reply on its own (`images`: the prompt's, as for `start`). `on_text(text so far)` is called as the
+    /// reply grows; returning false stops.
+    pub fn generate(&mut self, prompt: &[u32], images: &[Image], p: &Params, mut on_text: impl FnMut(&str) -> bool)
                     -> crate::Result<(Vec<u32>, Stats)> {
-        let mut q = self.start(prompt, p.clone(), 0)?;
+        let mut q = self.start(prompt, images, p.clone(), 0)?;
         loop {
             let (grew, mut finish) = self.take(&mut q);
             if grew && !on_text(&q.text) {

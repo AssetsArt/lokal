@@ -10,6 +10,7 @@ mod backend;
 mod chat;
 mod engine;
 mod hub;
+mod media;
 mod models;
 mod server;
 
@@ -45,6 +46,7 @@ Options:
       --cors ORIGIN      server: allow browser pages from ORIGIN (e.g. http://localhost:3000, or *)
       --bash             chat: give the model a bash tool (every command asks y/N first)
       --raw              run: TEXT is the whole prompt (no chat template)
+      --image FILE       run: an image (PNG, JPEG, GIF, WebP, BMP) before TEXT; may be repeated
   -h, --help
 ";
 
@@ -65,6 +67,7 @@ struct Args {
     raw: bool,
     prompt: Option<String>,
     check: Option<String>,
+    images: Vec<String>,
 }
 
 fn args() -> Result<Args> {
@@ -85,6 +88,7 @@ fn args() -> Result<Args> {
         raw: false,
         prompt: None,
         check: None,
+        images: Vec::new(),
     };
     if std::env::args().len() == 1 {
         print!("{USAGE}");
@@ -116,6 +120,7 @@ fn args() -> Result<Args> {
             "--raw" => a.raw = true,
             "-p" | "--prompt" => a.prompt = Some(v()?),
             "--check" => a.check = Some(v()?),
+            "--image" => a.images.push(v()?),
             c if a.cmd.is_empty() && !c.starts_with('-') => a.cmd = c.into(),
             other => return Err(format!("unknown option {other}\n\n{USAGE}").into()),
         }
@@ -261,7 +266,7 @@ fn chat_loop(a: Args) -> Result<()> {
             std::io::stdout().flush()?;
             let mut shown = 0usize;
             let mut raw = String::new();
-            let (_, st) = e.generate(&ids, &a.params, |t| {
+            let (_, st) = e.generate(&ids, &[], &a.params, |t| {
                 raw = t.to_string();
                 let p = pretty(tpl.format, t);
                 if p.len() > shown && p.is_char_boundary(shown) {
@@ -299,15 +304,20 @@ fn chat_loop(a: Args) -> Result<()> {
 fn run_once(a: Args) -> Result<()> {
     let prompt = a.prompt.clone().ok_or("run needs -p TEXT")?;
     let (mut e, tpl) = load(&a)?;
+    let pics = a.images.iter().map(|p| media::open(p)).collect::<Result<Vec<_>>>()?;
     let text = if a.raw {
         prompt
     } else {
-        tpl.render(&[json!({"role": "user", "content": prompt})], None, Some(&chat::effort_value(&a.effort)))?
+        // the images first, then the text
+        let mut parts: Vec<Json> = pics.iter().map(|_| json!({"type": "image_url", "image_url": {"url": ""}})).collect();
+        parts.push(json!({"type": "text", "text": prompt}));
+        let content = if pics.is_empty() { json!(prompt) } else { Json::Array(parts) };
+        tpl.render(&[json!({"role": "user", "content": content})], None, Some(&chat::effort_value(&a.effort)))?
     };
-    let ids = e.encode(&text)?;
+    let (ids, images) = engine::place_images(e.encode(&text)?, e.image, pics)?;
     let mut shown = 0usize;
     let raw_mode = a.raw;
-    let (_, st) = e.generate(&ids, &a.params, |t| {
+    let (_, st) = e.generate(&ids, &images, &a.params, |t| {
         let p = if raw_mode { t.to_string() } else { pretty(tpl.format, t) };
         if p.len() > shown && p.is_char_boundary(shown) {
             print!("{}", &p[shown..]);
@@ -344,7 +354,7 @@ fn bench(a: Args) -> Result<()> {
         e.model.device().sync()?;
         let pf = t.elapsed().as_secs_f64();
         e.reset();
-        let (out, st) = e.generate(&ids[..n.min(128)], &p, |_| true)?;
+        let (out, st) = e.generate(&ids[..n.min(128)], &[], &p, |_| true)?;
         println!(
             "prompt {n:5} tokens: read {:7.0} tok/s | write {} tokens at {:6.1} tok/s",
             n as f64 / pf,
@@ -361,7 +371,7 @@ fn bench(a: Args) -> Result<()> {
         for i in 0..n {
             let mut pi = ids.clone();
             pi.push(i as u32 + 1000);
-            qs.push(e.start(&pi, p.clone(), 0)?);
+            qs.push(e.start(&pi, &[], p.clone(), 0)?);
         }
         e.model.device().sync()?;
         e.model.device().profile_reset();
@@ -390,12 +400,40 @@ fn check(a: Args) -> Result<()> {
     for c in r["cases"].as_array().ok_or("no cases")? {
         let ids: Vec<u32> = c["prompt_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
         let name = c["name"].as_str().unwrap_or("?");
+        // a case with "image": FILE has the image's pad tokens in prompt_ids already; they read its embeddings
+        let (mut img_rows, mut img_at, mut hid) = (Vec::new(), 0usize, 0usize);
+        let mut images = Vec::new();
+        if let Some(path) = c.get("image").and_then(|v| v.as_str()) {
+            let spec = e.image.ok_or("this model does not read images")?;
+            let pic = media::open(path)?;
+            let n = (spec.tokens)(pic.w, pic.h);
+            img_at = ids.iter().position(|&x| x == spec.pad).ok_or("image case without pad tokens")?;
+            if ids[img_at..].iter().take_while(|&&x| x == spec.pad).count() != n {
+                return Err(format!("{name}: the prompt's pads are not the image's {n} tokens").into());
+            }
+            let t = Instant::now();
+            img_rows = e.model.encode_image(&pic)?;
+            hid = img_rows.len() / n;
+            images.push(engine::Image { at: img_at, tokens: n, key: pic.key(), pic: pic.clone() });
+            let (free, total) = e.model.device().free_memory();
+            println!("{name}: image {}x{} -> {n} tokens, encoded in {:.3}s | GPU memory in use {:.2} GB", pic.w, pic.h,
+                     t.elapsed().as_secs_f64(), (total - free) as f64 / 1e9);
+        }
         if let Some(lp) = c.get("prompt_logprobs").and_then(|v| v.as_array()) {
             e.reset();
             e.model.reset(0)?;
             let (mut diffs, mut top1, mut nll_me, mut nll_ref) = (Vec::new(), 0, 0.0, 0.0);
+            // image cases: the same over the targets that are not the image's pad tokens (the text)
+            let (mut tdiffs, mut ttop1) = (Vec::new(), 0);
+            let pad = e.image.map(|s| s.pad);
             for i in 1..ids.len() {
-                e.model.prefill(0, &ids[i - 1..i], i - 1)?;
+                let j = i - 1;
+                let emb = if hid > 0 && j >= img_at && (j - img_at) * hid < img_rows.len() {
+                    vec![models::Embeds { at: 0, rows: &img_rows[(j - img_at) * hid..(j - img_at + 1) * hid] }]
+                } else {
+                    Vec::new()
+                };
+                e.model.prefill(0, &ids[j..i], j, &emb)?;
                 let z = e.model.logits(0)?;
                 let m = z.iter().cloned().fold(f32::MIN, f32::max);
                 let lse = m + z.iter().map(|x| (x - m).exp()).sum::<f32>().ln();
@@ -407,6 +445,10 @@ fn check(a: Args) -> Result<()> {
                 let my_top = z.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
                 diffs.push((mine - ref_lp).abs());
                 top1 += (my_top == ref_top) as usize;
+                if hid > 0 && Some(ids[i]) != pad {
+                    tdiffs.push((mine - ref_lp).abs());
+                    ttop1 += (my_top == ref_top) as usize;
+                }
                 nll_me -= mine as f64;
                 nll_ref -= ref_lp as f64;
             }
@@ -416,13 +458,20 @@ fn check(a: Args) -> Result<()> {
                 ids.len(), diffs.iter().map(|&d| d as f64).sum::<f64>() / n,
                 diffs.iter().cloned().fold(0.0, f32::max), diffs.len(), nll_me / n, nll_ref / n
             );
+            if !tdiffs.is_empty() {
+                println!(
+                    "{name}: text targets (not image pads) {} | mean |dlogprob| {:.4} max {:.3} | top-1 agree {ttop1}/{}",
+                    tdiffs.len(), tdiffs.iter().map(|&d| d as f64).sum::<f64>() / tdiffs.len() as f64,
+                    tdiffs.iter().cloned().fold(0.0, f32::max), tdiffs.len()
+                );
+            }
         } else if let Some(want) = c.get("greedy_text").and_then(|v| v.as_str()) {
             e.reset();
             let mut p = a.params.clone();
             p.temperature = 0.0;
             p.max_tokens = c["greedy_tokens"].as_array().map(|v| v.len()).unwrap_or(64);
             let t = Instant::now();
-            let (out, _) = e.generate(&ids, &p, |_| true)?;
+            let (out, _) = e.generate(&ids, &images, &p, |_| true)?;
             let got = e.decode(&out);
             let same = got.chars().zip(want.chars()).take_while(|(x, y)| x == y).count();
             println!("{name}: {} tokens in {:.2}s | same prefix chars {same} of {}", out.len(), t.elapsed().as_secs_f64(), want.chars().count());
@@ -433,6 +482,7 @@ fn check(a: Args) -> Result<()> {
     // the greedy cases again, written together (each twice), as the server does with several requests
     e.reset();
     let cases: Vec<(String, Vec<u32>, String, usize)> = r["cases"].as_array().unwrap().iter()
+        .filter(|c| c.get("image").is_none())
         .filter_map(|c| {
             let want = c.get("greedy_text")?.as_str()?.to_string();
             let ids = c["prompt_ids"].as_array()?.iter().map(|v| v.as_u64().unwrap() as u32).collect();
@@ -451,7 +501,7 @@ fn check(a: Args) -> Result<()> {
         p.max_tokens = *n;
         // every other pair of cases reads its prompt one token per step, along with the others
         let join = if (i / 2) % 2 == 1 { usize::MAX } else { 0 };
-        qs.push(Some(e.start(ids, p, join)?));
+        qs.push(Some(e.start(ids, &[], p, join)?));
     }
     let mut outs = vec![String::new(); cases.len()];
     while qs.iter().any(|q| q.is_some()) {

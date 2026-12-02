@@ -57,9 +57,14 @@ default 32K context; each conversation held at once (`--parallel`) adds its own 
 
 | endpoint | |
 |---|---|
-| `POST /v1/chat/completions` | messages, `tools`, `tool_choice: "none"`, `reasoning_effort` (0-0.99 or none/low/medium/high/max), `temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `stream` (SSE, with `stream_options.include_usage`) |
+| `POST /v1/chat/completions` | messages (text and images), `tools`, `tool_choice: "none"`, `reasoning_effort` (0-0.99 or none/low/medium/high/max), `temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `stream` (SSE, with `stream_options.include_usage`) |
 | `POST /v1/completions` | raw text completion, streaming too |
 | `GET /v1/models`, `GET /health` | |
+
+Images go in user (or tool) messages as OpenAI content parts, `{"type": "image_url", "image_url": {"url": ...}}`,
+with a base64 `data:` URL or an http(s) URL (PNG, JPEG, GIF, WebP, BMP). As in the vLLM fork, an image is not
+resized: each 40x40-pixel cell is one prompt token (a 448x336 image is 12 x 9 = 108 tokens), so a large photo
+takes many tokens of the context.
 
 Replies carry `reasoning_content` (the model's thinking) and `tool_calls`. Requests are written together:
 each one token per step, each conversation with its own cache. A short prompt that arrives while others
@@ -76,7 +81,7 @@ name the server reports, default the `-m` value),
 ```
 lokal chat  -m MODEL [options]          chat in the terminal (/reset, /effort X, /quit)
 lokal serve -m MODEL [options]          OpenAI-compatible server
-lokal run   -m MODEL [options] -p TEXT  one reply
+lokal run   -m MODEL [options] -p TEXT  one reply (--image FILE: with an image)
 lokal bench -m MODEL [options]          prompt-reading and writing speed
 ```
 
@@ -85,6 +90,7 @@ lokal bench -m MODEL [options]          prompt-reading and writing speed
 ```
 src/
   main.rs, server.rs     terminal chat and OpenAI-compatible server
+  media.rs               images in messages: fetching (data: / http URLs) and decoding
   engine.rs              cache reuse, sampling, generation (any model)
   chat/                  chat template (the model's chat_template.jinja) and reply formats (inkling.rs)
   backend/               the GPU device: memory, CUDA graphs, compiling and running a model's kernels
@@ -94,6 +100,7 @@ src/
     lokal_n1/            one folder per model
       config.rs          what config.json must say
       model.rs           the forward pass
+      vision.rs          the image encoder and how an image becomes its prompt tokens
       ops.rs             the GPU operations the forward pass uses
       nvidia/            those operations on NVIDIA: kernels.cu and how each one launches
 ```
@@ -102,6 +109,12 @@ src/
   messages between the passes, block attention residuals, sliding-window and full attention with learned
   relative position bias and per-token sinks, short convolutions, and top-8 experts (a few per layer in
   3 bits, the rest in 2 bits).
+- Images (`src/models/lokal_n1/vision.rs`): Inkling 2's encoder, a 23-layer ViT (width 1024) over 20x20-pixel
+  patches with 2-D rotary attention, then a 2x2 merge into one prompt token per 40x40 cell, whose input
+  embedding replaces the token table's. Its matrices are 4-bit in the file, as the text model's. The patch
+  values, position table and rotary angles are made on the host with the reference's roundings; the layers
+  run on the GPU, once per image when the prompt is read. A conversation's cache is reused only when its
+  images are the same.
 - The kernels read the file's 2/3/4-bit weights as they are. NVRTC compiles them for the GPU found, so
   there is no PTX left for the driver to JIT.
 - One step (one token for each reply) is recorded once per number of replies as a CUDA graph and replayed.

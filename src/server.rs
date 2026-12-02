@@ -1,8 +1,9 @@
-//! OpenAI-compatible HTTP server: /v1/chat/completions (tools, reasoning, streaming),
+//! OpenAI-compatible HTTP server: /v1/chat/completions (tools, reasoning, images, streaming),
 //! /v1/completions, /v1/models, /health. One GPU worker thread writes all active replies together.
 
 use crate::chat::{Format, Kind, Template};
-use crate::engine::{Engine, Params, Seq, Stats};
+use crate::engine::{Engine, Image, Params, Seq, Stats};
+use crate::models::ImageTokens;
 use bytes::Bytes;
 use futures_util::stream::StreamExt;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
@@ -25,6 +26,7 @@ enum Ev {
 
 struct Job {
     prompt: Vec<u32>,
+    images: Vec<Image>,
     params: Params,
     tx: amp::UnboundedSender<Ev>,
 }
@@ -36,6 +38,8 @@ struct Shared {
     tok: tokenizers::Tokenizer,
     name: String,
     max_ctx: usize,
+    /// how images enter the model's prompts (None: text only)
+    image: Option<ImageTokens>,
 }
 
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
@@ -89,6 +93,36 @@ fn usage(s: &Stats) -> Json {
         "total_tokens": s.prompt_tokens + s.completion_tokens,
         "prompt_tokens_details": {"cached_tokens": s.cached_tokens},
     })
+}
+
+/// The URL of an image content part (`image_url`: {"url"} or a string; also `image` / `url`), None for other parts.
+fn image_url(part: &Json) -> Option<Result<String, String>> {
+    let ty = part.get("type")?.as_str()?;
+    if !matches!(ty, "image" | "input_image" | "image_url") {
+        return None;
+    }
+    let v = part.get("image_url").or_else(|| part.get("image")).or_else(|| part.get("url"));
+    Some(match v {
+        Some(Json::String(u)) => Ok(u.clone()),
+        Some(Json::Object(o)) => o.get("url").and_then(|u| u.as_str()).map(str::to_string).ok_or_else(|| "image_url without url".to_string()),
+        _ => Err(format!("{ty} part without an image URL")),
+    })
+}
+
+/// The messages' images, fetched and decoded, in the order the chat template writes them.
+async fn images(messages: &[Json]) -> Result<Vec<crate::media::Picture>, String> {
+    let mut out = Vec::new();
+    for m in messages {
+        let Some(parts) = m.get("content").and_then(|c| c.as_array()) else { continue };
+        for url in parts.iter().filter_map(image_url) {
+            let bytes = crate::media::fetch(&url?).await.map_err(|e| e.to_string())?;
+            let pic = tokio::task::spawn_blocking(move || crate::media::decode(&bytes).map_err(|e| e.to_string()))
+                .await
+                .map_err(|e| e.to_string())??;
+            out.push(pic);
+        }
+    }
+    Ok(out)
 }
 
 fn sse(j: &Json) -> Bytes { Bytes::from(format!("data: {j}\n\n")) }
@@ -157,12 +191,20 @@ async fn chat_completions(sh: &'static Shared, req: Json) -> Response<Body> {
         Ok(e) => e.get_ids().to_vec(),
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
+    let pics = match images(messages).await {
+        Ok(p) => p,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &format!("image: {e}")),
+    };
+    let (prompt, images) = match crate::engine::place_images(prompt, sh.image, pics) {
+        Ok(x) => x,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
     if prompt.len() >= sh.max_ctx {
         return error(StatusCode::BAD_REQUEST, &format!("prompt is {} tokens; the context holds {}", prompt.len(), sh.max_ctx));
     }
     let p = params(&req, sh.max_ctx - prompt.len());
     let (tx, mut rx) = amp::unbounded_channel();
-    if sh.jobs.send(Job { prompt, params: p, tx }).is_err() {
+    if sh.jobs.send(Job { prompt, images, params: p, tx }).is_err() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
     }
     let id = format!("chatcmpl-{:x}", now() ^ (std::process::id() as u64) << 20 ^ rand::random::<u32>() as u64);
@@ -263,7 +305,7 @@ async fn completions(sh: &'static Shared, req: Json) -> Response<Body> {
         p.max_tokens = 16;
     }
     let (tx, mut rx) = amp::unbounded_channel();
-    if sh.jobs.send(Job { prompt, params: p, tx }).is_err() {
+    if sh.jobs.send(Job { prompt, images: Vec::new(), params: p, tx }).is_err() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
     }
     let id = format!("cmpl-{:x}", now() ^ rand::random::<u32>() as u64);
@@ -382,7 +424,7 @@ fn worker(mut engine: Engine, jobs: mpsc::Receiver<Job>) {
             };
             // while other replies are written, a short prompt is read along with them
             let join = if active.is_empty() { 0 } else { JOIN_MAX };
-            match engine.start(&job.prompt, job.params.clone(), join) {
+            match engine.start(&job.prompt, &job.images, job.params.clone(), join) {
                 Ok(q) => active.push((q, job)),
                 Err(e) => {
                     let _ = job.tx.send(Ev::Err(e.to_string()));
@@ -429,8 +471,9 @@ pub fn serve(engine: Engine, template: Template, name: String, host: &str, port:
     let (jtx, jrx) = mpsc::channel::<Job>();
     let tok = engine.tok.clone();
     let max_ctx = engine.model.max_ctx();
+    let image = engine.image;
     std::thread::spawn(move || worker(engine, jrx));
-    let sh: &'static Shared = Box::leak(Box::new(Shared { jobs: jtx, api_key, template, tok, name, max_ctx }));
+    let sh: &'static Shared = Box::leak(Box::new(Shared { jobs: jtx, api_key, template, tok, name, max_ctx, image }));
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let addr: std::net::SocketAddr = format!("{host}:{port}").parse()?;
     rt.block_on(async move {

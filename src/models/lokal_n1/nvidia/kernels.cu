@@ -2774,3 +2774,146 @@ extern "C" __global__ void argmax(const float* z, int n, int* out) { pdl_start()
         *out = idx;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Image encoder (vision.rs): rows of one image, a CLS row then its native patches; width VW, VNH heads of VHD.
+// Buffers are f32 holding bf16 values, rounded where the reference (vLLM's Inkling 2 vision encoder) rounds.
+
+#define VW 1024
+#define VNH 16
+#define VHD 64
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+#define SHFL(v, src) __shfl((v), (src))
+#else
+#define SHFL(v, src) __shfl_sync(0xffffffffu, (v), (src))
+#endif
+
+// LayerNorm of one row (f32 statistics), as fma(w, (x - mean) * rstd, b) rounded to bf16. Each thread writes only
+// the columns it reads.
+__device__ __forceinline__ void ln_row(const float* xr, const bf16* w, const bf16* b, float* out, int C, float eps,
+                                       float* red) {
+    float s = 0.f;
+    for (int i = threadIdx.x; i < C; i += blockDim.x) s += xr[i];
+    float mean = block_sum(s, red) / C;
+    float v = 0.f;
+    for (int i = threadIdx.x; i < C; i += blockDim.x) { float d = xr[i] - mean; v += d * d; }
+    float rstd = rsqrtf(block_sum(v, red) / C + eps);
+    for (int i = threadIdx.x; i < C; i += blockDim.x) out[i] = rbf(fmaf(bf(w[i]), (xr[i] - mean) * rstd, bf(b[i])));
+}
+
+// grid T, block 256.
+extern "C" __global__ void vis_ln(const float* x, const bf16* w, const bf16* b, float* out, int C, float eps) { pdl_start();
+    __shared__ float red[32];
+    long r = blockIdx.x;
+    ln_row(x + r * C, w, b, out + r * C, C, eps, red);
+}
+
+// y = bf16(y + b) (b != 0), then bf16(gelu(y)) (exact, erf) when gelu. y [total / n, n]. grid ceil(total / 256).
+extern "C" __global__ void vis_bias(float* y, const bf16* b, int n, int total, int gelu) { pdl_start();
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    float v = y[i];
+    if (b) v = rbf(v + bf(b[i % n]));
+    if (gelu) v = rbf(v * 0.5f * (1.f + erff(v * 0.70710678118654752f)));
+    y[i] = v;
+}
+
+// 2-D rotary embedding, in place on the q and k thirds of qkv [T, 3 * VW]: pair p of a head is (2p, 2p + 1),
+// rotated by the angle whose cos / sin are cs[t, p]. grid T, block VNH * 32 (a thread per head and pair).
+extern "C" __global__ void vis_rope(float* qkv, const float* cs) { pdl_start();
+    long t = blockIdx.x;
+    int head = threadIdx.x / 32, p = threadIdx.x % 32;
+    float c = cs[(t * 32 + p) * 2], s = cs[(t * 32 + p) * 2 + 1];
+    float* q = qkv + t * 3 * VW + head * VHD + 2 * p;
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+        float* x = q + j * VW;
+        float e = x[0], o = x[1];
+        x[0] = rbf(fmaf(e, c, -(o * s)));
+        x[1] = rbf(fmaf(o, c, e * s));
+    }
+}
+
+// Attention of each row to all T rows (no mask), scale 1/sqrt(VHD), f32 softmax; out [T, VW] rounded to bf16.
+// grid (ceil(T / 16), VNH), block 512: a query per warp; keys and values in tiles of 64 through shared memory,
+// each lane scoring two keys of a tile and owning two output dimensions.
+#define VKT 64
+extern "C" __global__ void __launch_bounds__(512) vis_attend(const float* qkv, float* out, int T) { pdl_start();
+    __shared__ float Ks[VKT][VHD + 1];
+    __shared__ float Vs[VKT][VHD + 1];
+    __shared__ float Qs[16][VHD];
+    const long ld = 3 * VW;
+    int head = blockIdx.y, w = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int qi = blockIdx.x * 16 + w;
+    const float scale = 0.125f;  // 1 / sqrt(VHD), exact
+    if (qi < T) {
+        Qs[w][lane] = qkv[qi * ld + head * VHD + lane] * scale;
+        Qs[w][lane + 32] = qkv[qi * ld + head * VHD + lane + 32] * scale;
+    }
+    float m = -1e30f, l = 0.f, acc0 = 0.f, acc1 = 0.f;
+    for (int k0 = 0; k0 < T; k0 += VKT) {
+        __syncthreads();
+        for (int e = threadIdx.x; e < VKT * VHD; e += blockDim.x) {
+            int j = e / VHD, d = e % VHD;
+            long r = k0 + j;
+            Ks[j][d] = r < T ? qkv[r * ld + VW + head * VHD + d] : 0.f;
+            Vs[j][d] = r < T ? qkv[r * ld + 2 * VW + head * VHD + d] : 0.f;
+        }
+        __syncthreads();
+        if (qi >= T) continue;
+        float sa = 0.f, sb = 0.f;
+#pragma unroll 16
+        for (int d = 0; d < VHD; d++) {
+            float q = Qs[w][d];
+            sa = fmaf(q, Ks[lane][d], sa);
+            sb = fmaf(q, Ks[lane + 32][d], sb);
+        }
+        if (k0 + lane >= T) sa = -1e30f;
+        if (k0 + lane + 32 >= T) sb = -1e30f;
+        float mn = fmaxf(m, warp_max(fmaxf(sa, sb)));
+        float corr = __expf(m - mn);
+        float pa = __expf(sa - mn), pb = __expf(sb - mn);
+        l = l * corr + warp_sum(pa + pb);
+        acc0 *= corr;
+        acc1 *= corr;
+#pragma unroll 8
+        for (int j = 0; j < 32; j++) {
+            float p = SHFL(pa, j);
+            acc0 = fmaf(p, Vs[j][lane], acc0);
+            acc1 = fmaf(p, Vs[j][lane + 32], acc1);
+        }
+#pragma unroll 8
+        for (int j = 0; j < 32; j++) {
+            float p = SHFL(pb, j);
+            acc0 = fmaf(p, Vs[j + 32][lane], acc0);
+            acc1 = fmaf(p, Vs[j + 32][lane + 32], acc1);
+        }
+        m = mn;
+    }
+    if (qi < T) {
+        out[(long)qi * VW + head * VHD + lane] = rbf(acc0 / l);
+        out[(long)qi * VW + head * VHD + lane + 32] = rbf(acc1 / l);
+    }
+}
+
+// h = bf16(h + bf16(u * gamma)) in place; then normed = LayerNorm(h) with (w, b) when w != 0. grid T, block 256.
+extern "C" __global__ void vis_resid(float* h, const float* u, const bf16* gamma, const bf16* w, const bf16* b,
+                                     float* normed, int C, float eps) { pdl_start();
+    __shared__ float red[32];
+    long r = blockIdx.x;
+    float* hr = h + r * C;
+    const float* ur = u + r * C;
+    for (int i = threadIdx.x; i < C; i += blockDim.x) hr[i] = rbf(hr[i] + rbf(ur[i] * bf(gamma[i])));
+    if (w) ln_row(hr, w, b, normed + r * C, C, eps, red);
+}
+
+// 2x2 merge: out row y * cols + x, part j = (dy, dx) = x's row 1 + (2y + dy) * 2cols + 2x + dx. grid (rows * cols, 4),
+// block 256.
+extern "C" __global__ void vis_merge(const float* x, float* out, int cols, int C) { pdl_start();
+    int cell = blockIdx.x, j = blockIdx.y;
+    int y = cell / cols, xx = cell % cols, dy = j / 2, dx = j % 2;
+    long src = 1 + (long)(2 * y + dy) * (2 * cols) + 2 * xx + dx;
+    const float* s = x + src * C;
+    float* d = out + ((long)cell * 4 + j) * C;
+    for (int i = threadIdx.x; i < C; i += blockDim.x) d[i] = s[i];
+}

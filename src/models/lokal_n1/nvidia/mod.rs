@@ -25,6 +25,7 @@ const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
     "attn_prep_b", "attend_b", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
+    "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
 const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "moe_up_few", "moe_down_few", "q4s_few",
@@ -470,5 +471,33 @@ impl Ops for Nvidia {
                add: Ptr, wt: Ptr) -> crate::Result<()> {
         self.go("sconv_b", (div(c, 128), rows as u32, 1), 128, 0,
                 Args::default().p(x).p(w).p(state).p(slots).i(sts as i64).p(out).i(c as i64).i(round as i64).p(add).p(wt))
+    }
+
+    fn layer_norm(&self, x: Ptr, w: Ptr, b: Ptr, out: Ptr, t: usize, c: usize, eps: f32) -> crate::Result<()> {
+        self.go("vis_ln", (t as u32, 1, 1), 256, 0, Args::default().p(x).p(w).p(b).p(out).i(c as i64).f(eps))
+    }
+
+    fn bias_gelu(&self, y: Ptr, b: Ptr, n: usize, t: usize, gelu: bool) -> crate::Result<()> {
+        self.go("vis_bias", (div(n * t, 256), 1, 1), 256, 0,
+                Args::default().p(y).p(b).i(n as i64).i((n * t) as i64).i(gelu as i64))
+    }
+
+    fn rope2d(&self, qkv: Ptr, cs: Ptr, t: usize) -> crate::Result<()> {
+        self.go("vis_rope", (t as u32, 1, 1), 512, 0, Args::default().p(qkv).p(cs))
+    }
+
+    fn vis_attend(&self, qkv: Ptr, out: Ptr, t: usize) -> crate::Result<()> {
+        // a query per warp, 16 per block, for each of the 16 heads
+        self.go("vis_attend", (div(t, 16), 16, 1), 512, 0, Args::default().p(qkv).p(out).i(t as i64))
+    }
+
+    fn scaled_resid(&self, h: Ptr, u: Ptr, gamma: Ptr, w: Ptr, b: Ptr, normed: Ptr, t: usize, c: usize, eps: f32)
+                    -> crate::Result<()> {
+        self.go("vis_resid", (t as u32, 1, 1), 256, 0,
+                Args::default().p(h).p(u).p(gamma).p(w).p(b).p(normed).i(c as i64).f(eps))
+    }
+
+    fn merge2x2(&self, x: Ptr, out: Ptr, rows: usize, cols: usize, c: usize) -> crate::Result<()> {
+        self.go("vis_merge", ((rows * cols) as u32, 4, 1), 256, 0, Args::default().p(x).p(out).i(cols as i64).i(c as i64))
     }
 }

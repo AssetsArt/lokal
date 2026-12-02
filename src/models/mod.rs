@@ -22,13 +22,33 @@ pub trait Model: Send {
     /// Clears a slot's conversation state.
     fn reset(&mut self, slot: usize) -> crate::Result<()>;
     /// Reads `ids` into a slot at positions pos..; the last token's logits stay on the device as row 0.
-    fn prefill(&mut self, slot: usize, ids: &[u32], pos: usize) -> crate::Result<()>;
+    /// `embeds` replace the token table's rows of some of the ids (an image's tokens).
+    fn prefill(&mut self, slot: usize, ids: &[u32], pos: usize, embeds: &[Embeds]) -> crate::Result<()>;
+    /// The input embeddings of an image's tokens (host floats, tokens x hidden size), for `prefill`.
+    fn encode_image(&mut self, _pic: &crate::media::Picture) -> crate::Result<Vec<f32>> {
+        Err("this model does not read images".into())
+    }
     /// One token for each of several conversations, `(slot, token, position)`; their logits become rows 0...
     fn step(&mut self, rows: &[(usize, u32, usize)]) -> crate::Result<()>;
     /// One row of logits.
     fn logits(&self, row: usize) -> crate::Result<Vec<f32>>;
     /// The largest logit's index of rows 0..rows.
     fn argmax(&self, rows: usize) -> crate::Result<Vec<u32>>;
+}
+
+/// Input embeddings in place of the token table's rows: ids[at..] take `rows` (whole rows of the hidden size).
+pub struct Embeds<'a> {
+    pub at: usize,
+    pub rows: &'a [f32],
+}
+
+/// How images enter a model's prompt: the chat template writes `marker pad` per image, and the pad becomes
+/// `tokens(width, height)` pads, whose input embeddings are the image's (`Model::encode_image`).
+#[derive(Clone, Copy)]
+pub struct ImageTokens {
+    pub marker: u32,
+    pub pad: u32,
+    pub tokens: fn(usize, usize) -> usize,
 }
 
 pub struct Options {
@@ -46,6 +66,8 @@ pub struct Arch {
     pub model_type: &'static str,
     /// how its replies are written
     pub format: Format,
+    /// how images enter its prompts (None: text only)
+    pub image: Option<ImageTokens>,
     pub load: fn(&Path, &Gpu, &Options) -> crate::Result<Box<dyn Model>>,
 }
 

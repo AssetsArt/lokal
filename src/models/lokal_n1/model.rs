@@ -9,8 +9,10 @@
 
 use super::config::Config;
 use super::ops::{AttnPrep, Ops, Part, Seg};
+use super::vision::Vision;
 use crate::backend::{Device, Gpu, Ptr};
 use crate::models::weights::Weights;
+use crate::models::Embeds;
 use std::sync::Arc;
 
 pub struct Consts {
@@ -226,6 +228,8 @@ pub struct Model {
     slots: usize,
     /// recorded writing steps, by number of conversations
     graphs: std::collections::HashMap<usize, usize>,
+    /// the image encoder (None: the checkpoint has none)
+    vision: Option<Vision>,
 }
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).collect() }
@@ -356,6 +360,10 @@ impl Model {
         let vocab = cfg.unpadded_vocab_size;
         let mut head = q4("model.llm.unembed.weight")?;
         head.n = vocab;
+        let vision = match cfg.vision {
+            Some(_) if w.has("model.visual.proj_out.weight.codes4") => Some(Vision::load(&w, gpu, H)?),
+            _ => None,
+        };
 
         let chunk = chunk.max(1);
         let ring = WIN + chunk;
@@ -458,6 +466,7 @@ impl Model {
             max_ctx,
             slots,
             graphs: Default::default(),
+            vision,
             ops,
             dev,
         })
@@ -628,14 +637,18 @@ impl Model {
         Ok(())
     }
 
-    /// Runs t tokens (already in s.ids, position in s.pos) and leaves the last token's softcapped logits in s.logits.
-    /// Leaves softcapped logits in s.logits: of the last token (Seq) or of every row (Batch).
-    fn forward_t(&self, t: usize, rows: Rows) -> crate::Result<()> {
+    /// Runs t tokens (already in s.ids, position in s.pos) and leaves softcapped logits in s.logits: of the last
+    /// token (Seq) or of every row (Batch). `inject`: (row, input embeddings) replacing the token table's rows.
+    fn forward_t(&self, t: usize, rows: Rows, inject: &[(usize, &[f32])]) -> crate::Result<()> {
         let (g, d) = (&*self.ops, &*self.dev);
         let s = &self.s;
         let n = t * H;
         let bytes = n * 4;
         g.embed(s.ids, self.embed_codes, self.embed_scale, self.embed_norm, s.h[0], t)?;
+        for &(row, e) in inject {
+            let b: Vec<u8> = e.iter().flat_map(|x| x.to_ne_bytes()).collect();
+            d.write(s.h[0] + (row * H * 4) as u64, &b)?;
+        }
         let mut cur = 0usize;
         let mut blocks: Vec<Ptr> = Vec::new();
         let run = |l: usize, cache: usize, blocks: &mut Vec<Ptr>, msgs: Option<Ptr>, slot: Option<Ptr>, cur: &mut usize|
@@ -718,16 +731,35 @@ impl crate::models::Model for Model {
     fn reset(&mut self, slot: usize) -> crate::Result<()> { self.reset_slot(slot) }
 
     /// Reads `ids` at positions pos.. in chunks; the last token's logits stay on the device (row 0).
-    fn prefill(&mut self, slot: usize, ids: &[u32], pos: usize) -> crate::Result<()> {
+    fn prefill(&mut self, slot: usize, ids: &[u32], pos: usize, embeds: &[Embeds]) -> crate::Result<()> {
         if pos + ids.len() > self.max_ctx {
             return Err(format!("context full: {} tokens of {}", pos + ids.len(), self.max_ctx).into());
         }
+        for e in embeds {
+            if e.rows.len() % H != 0 || e.at + e.rows.len() / H > ids.len() {
+                return Err("input embeddings do not fit the prompt".into());
+            }
+        }
         for (i, ch) in ids.chunks(self.chunk).enumerate() {
+            let (c0, c1) = (i * self.chunk, i * self.chunk + ch.len());
+            // the embeddings' rows within this chunk
+            let inject: Vec<(usize, &[f32])> = embeds
+                .iter()
+                .filter_map(|e| {
+                    let (a, b) = (e.at.max(c0), (e.at + e.rows.len() / H).min(c1));
+                    (a < b).then(|| (a - c0, &e.rows[(a - e.at) * H..(b - e.at) * H]))
+                })
+                .collect();
             self.write_ints(self.s.ids, &ch.iter().map(|&x| x as usize).collect::<Vec<_>>())?;
-            self.write_ints(self.s.pos, &[pos + i * self.chunk])?;
-            self.forward_t(ch.len(), Rows::Seq(slot))?;
+            self.write_ints(self.s.pos, &[pos + c0])?;
+            self.forward_t(ch.len(), Rows::Seq(slot), &inject)?;
         }
         Ok(())
+    }
+
+    fn encode_image(&mut self, pic: &crate::media::Picture) -> crate::Result<Vec<f32>> {
+        let v = self.vision.as_mut().ok_or("this checkpoint has no image encoder")?;
+        v.encode(&*self.ops, &*self.dev, pic)
     }
 
     /// One token for each of several conversations: (slot, token, position); logits in rows 0.. in that order.
@@ -742,13 +774,13 @@ impl crate::models::Model for Model {
         self.write_ints(self.s.slotb, &rows.iter().map(|r| r.0).collect::<Vec<_>>())?;
         self.write_ints(self.s.posb, &rows.iter().map(|r| r.2).collect::<Vec<_>>())?;
         if std::env::var_os("LOKAL_NO_GRAPH").is_some() || std::env::var_os("LOKAL_PROFILE").is_some() {
-            return self.forward_t(n, Rows::Batch);
+            return self.forward_t(n, Rows::Batch, &[]);
         }
         match self.graphs.get(&n) {
             Some(&gid) => self.dev.replay(gid),
             None => {
                 self.dev.begin_record()?;
-                let r = self.forward_t(n, Rows::Batch);
+                let r = self.forward_t(n, Rows::Batch, &[]);
                 let gid = self.dev.end_record()?;
                 r?;
                 self.graphs.insert(n, gid);

@@ -239,6 +239,16 @@ impl Device for Cuda {
         Ok(p)
     }
 
+    fn free(&self, p: Ptr) -> crate::Result<()> {
+        self.stream.synchronize()?;
+        let mut a = self.allocs.lock().unwrap();
+        if let Some(i) = a.iter().position(|&x| x == p) {
+            a.swap_remove(i);
+            unsafe { result::free_sync(p) }?;
+        }
+        Ok(())
+    }
+
     fn upload(&self, data: &[u8]) -> crate::Result<Ptr> {
         let p = self.alloc(data.len())?;
         unsafe { result::memcpy_htod_sync(p, data) }?;

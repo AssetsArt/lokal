@@ -20,6 +20,8 @@ pub trait Device: Send + Sync {
     fn free_memory(&self) -> (usize, usize);
 
     fn alloc(&self, bytes: usize) -> crate::Result<Ptr>;
+    /// Gives back memory from `alloc` / `upload` (after the work queued so far is done).
+    fn free(&self, p: Ptr) -> crate::Result<()>;
     fn upload(&self, data: &[u8]) -> crate::Result<Ptr>;
     fn write(&self, dst: Ptr, data: &[u8]) -> crate::Result<()>;
     fn read(&self, src: Ptr, out: &mut [u8]) -> crate::Result<()>;

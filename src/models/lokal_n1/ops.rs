@@ -1,4 +1,4 @@
-//! The GPU operations lokal-n1's forward pass is written against, one implementation per platform
+//! The GPU operations lokal-n1's forward pass and image encoder are written against, one implementation per platform
 //! (`nvidia/`: CUDA kernels in nvidia/kernels.cu; planned: AMD through the same source, Apple silicon).
 //!
 //! Activations are f32 buffers; weights stay in the file's 2/3/4-bit formats. t = tokens; `pos` = a
@@ -105,6 +105,24 @@ pub trait Ops: Send + Sync {
     /// sconv with static taps, one step per row.
     fn sconv_b(&self, x: Ptr, w: Ptr, state: Ptr, slots: Ptr, sts: usize, out: Ptr, rows: usize, c: usize, round: bool,
                add: Ptr, wt: Ptr) -> crate::Result<()>;
+
+    // The image encoder (vision.rs): t rows of one image (a CLS row, then its 20x20-pixel patches), f32 buffers
+    // holding bf16 values; width 1024, 16 heads of 64. Its matrices run on q4mv (4-bit) and bmv (bf16).
+    /// LayerNorm with weight and bias (bf16), outputs rounded to bf16.
+    fn layer_norm(&self, x: Ptr, w: Ptr, b: Ptr, out: Ptr, t: usize, c: usize, eps: f32) -> crate::Result<()>;
+    /// In place on y [t, n]: y = bf16(y + b) when b != 0 (bf16 bias), then y = bf16(gelu(y)) when `gelu`.
+    fn bias_gelu(&self, y: Ptr, b: Ptr, n: usize, t: usize, gelu: bool) -> crate::Result<()>;
+    /// In place: 2-D rotary embedding of q and k in qkv [t, 3 * 1024] (pairs of neighbours), with cos and sin of
+    /// each row's 32 pairs in cs [t, 32, 2]; rounded to bf16.
+    fn rope2d(&self, qkv: Ptr, cs: Ptr, t: usize) -> crate::Result<()>;
+    /// Attention of every row to every row (no mask), heads of 64, scale 1/8; qkv [t, 3 * 1024], out [t, 1024].
+    fn vis_attend(&self, qkv: Ptr, out: Ptr, t: usize) -> crate::Result<()>;
+    /// In place on h [t, c]: h = bf16(h + bf16(u * gamma)); then, when w != 0, normed = LayerNorm(h) with (w, b).
+    fn scaled_resid(&self, h: Ptr, u: Ptr, gamma: Ptr, w: Ptr, b: Ptr, normed: Ptr, t: usize, c: usize, eps: f32)
+                    -> crate::Result<()>;
+    /// 2x2 merge of a rows x cols grid of merged cells: out[y * cols + x] = the c-wide rows 1 + (2y + dy) * 2cols +
+    /// 2x + dx of `x` (row 0 is the CLS row) for (dy, dx) = (0, 0), (0, 1), (1, 0), (1, 1), side by side.
+    fn merge2x2(&self, x: Ptr, out: Ptr, rows: usize, cols: usize, c: usize) -> crate::Result<()>;
 }
 
 /// lokal-n1's operations for the GPU found.

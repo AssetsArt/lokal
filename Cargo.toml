@@ -19,6 +19,11 @@ minijinja = { version = "2", features = ["loop_controls", "builtins", "json", "m
 rand = "0.9"
 libloading = "0.8"
 
+# Images in chat messages: decoding, base64 data URLs, http(s) URLs (reqwest is already in the tree via hf-hub)
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+base64 = "0.22"
+reqwest = "0.13"
+
 # HTTP server
 http-body-util = "0.1"
 hyper = { version = "1.11", features = ["http1", "server"] }
