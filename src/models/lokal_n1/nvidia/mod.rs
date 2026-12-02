@@ -29,8 +29,8 @@ const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "moe_up_
 pub struct Nvidia {
     gpu: Arc<Cuda>,
     ks: Kernels,
-    /// dynamic shared memory of the few-token kernels (few_smem_size)
-    few_smem: u32,
+    /// dynamic shared memory of the few-token kernels by their inputs: 16 bf16 rows, 16 f32 rows, 32 bf16 rows
+    few_smem: [u32; 3],
     /// tile counters of the split few-token matrices (each resets its own after use)
     cnt: Ptr,
 }
@@ -46,11 +46,20 @@ impl Nvidia {
         let cnt = gpu.alloc(COUNTERS * 4)?;
         gpu.zero(cnt, COUNTERS * 4)?;
         gpu.launch(&ks, "few_smem_size", (1, 1, 1), 1, 0, Args::default().p(cnt))?;
-        let mut b = [0u8; 4];
+        let mut b = [0u8; 12];
         gpu.read(cnt, &mut b)?;
-        gpu.zero(cnt, 4)?;
-        let few_smem = u32::from_ne_bytes(b);
+        gpu.zero(cnt, 12)?;
+        let few_smem = [0, 1, 2].map(|i| u32::from_ne_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]));
         Ok(Self { gpu, ks, few_smem, cnt })
+    }
+
+    /// Dynamic shared memory of a few-token kernel.
+    fn smem_of(&self, k: &str) -> u32 {
+        match k {
+            "q4s_fewh2" | "q4s_few16h2" => self.few_smem[2],
+            "q4s_few" | "q4s_few16" => self.few_smem[1],
+            _ => self.few_smem[0],
+        }
     }
 
     fn go(&self, k: &'static str, grid: (u32, u32, u32), block: u32, smem: u32, args: Args) -> crate::Result<()> {
@@ -377,12 +386,14 @@ impl Ops for Nvidia {
         assert!(!segs.is_empty() && segs.len() <= 8);
         let (b, tiles) = segs_bytes(segs, 64);
         // bf16 inputs: 32 tokens per block when there are more than 16
-        let (kernel, per) = if !xh { (few_dense(), 16) } else if t > 16 { ("q4s_fewh2", 32) } else { ("q4s_fewh", 16) };
+        // measured: 16 tokens per block (more blocks) beats 32 at 16-32 replies; LOKAL_MT2=1 for 32
+        let two = t > 16 && std::env::var_os("LOKAL_MT2").is_some();
+        let (kernel, per) = if !xh { (few_dense(), 16) } else if two { ("q4s_fewh2", 32) } else { ("q4s_fewh", 16) };
         let blocks = tiles as usize * div(t, per) as usize;
         let splits = splits(k, blocks);
         assert!(blocks <= COUNTERS && splits <= MAX_SPLITS);
         let ntot: usize = segs.iter().map(|s| s.n).sum();
-        self.go(kernel, (tiles, div(t, per), splits as u32), 128 * dense_kh(), self.few_smem,
+        self.go(kernel, (tiles, div(t, per), splits as u32), 128 * dense_kh(), self.smem_of(kernel),
                 Args::default().raw(b).i(t as i64).i(k as i64).p(part).i(ntot as i64).i(0).f(0.0).p(self.cnt))
     }
 
@@ -392,14 +403,14 @@ impl Ops for Nvidia {
             // the head: its input in bf16 fragment order, 32 tokens per block when there are more than 16
             self.go("to_perm4", (div(k, 256), t as u32, 1), 256, 0, Args::default().p(seg.x).p(xh))?;
             seg.x = xh;
-            if t > 16 { ("q4s_few16h2", 32) } else { ("q4s_few16h", 16) }
+            if t > 16 && std::env::var_os("LOKAL_MT2").is_some() { ("q4s_few16h2", 32) } else { ("q4s_few16h", 16) }
         } else if group == 16 {
             ("q4s_few16", 16)
         } else {
             (few_dense(), 16)
         };
         let (b, tiles) = segs_bytes(&[seg], 64);
-        self.go(kernel, (tiles, div(t, per), 1), 128 * dense_kh(), self.few_smem,
+        self.go(kernel, (tiles, div(t, per), 1), 128 * dense_kh(), self.smem_of(kernel),
                 Args::default().raw(b).i(t as i64).i(k as i64).p(0).i(seg.n as i64).i(mode as i64).f(cap).p(self.cnt))
     }
 
@@ -421,9 +432,10 @@ impl Ops for Nvidia {
         let x16 = xh + (t * c.hidden * 2) as u64;
         self.go("moe_sort", (1, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(offs).p(pairs))?;
         self.go("to_perm", (div(c.hidden, 256), t as u32, 1), 256, 0, Args::default().p(x).p(xh).p(x16))?;
-        self.go("moe_up_few", (div(c.inter, 32), n as u32, 1), 128 * moe_kh(), self.few_smem,
+        // measured: the gate/up kernel is faster at two blocks per SM (the larger size keeps it there)
+        self.go("moe_up_few", (div(c.inter, 32), n as u32, 1), 128 * moe_kh(), self.few_smem[2],
                 Args::default().p(xh).p(x16).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(ah))?;
-        self.go("moe_down_few", (div(c.hidden, 64), n as u32, 1), 128 * moe_kh(), self.few_smem,
+        self.go("moe_down_few", (div(c.hidden, 64), n as u32, 1), 128 * moe_kh(), self.few_smem[0],
                 Args::default().p(ah).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))
     }
 

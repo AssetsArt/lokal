@@ -53,10 +53,13 @@ a prompt about 3,700 tokens/s. GPU memory is about 9 GB with the default 32K con
 | `POST /v1/completions` | raw text completion, streaming too |
 | `GET /v1/models`, `GET /health` | |
 
-Replies carry `reasoning_content` (the model's thinking) and `tool_calls`. Requests run one at a time;
-a conversation that extends the previous request reuses its cache (`usage.prompt_tokens_details.cached_tokens`).
+Replies carry `reasoning_content` (the model's thinking) and `tool_calls`. Requests are written together:
+each one token per step, each conversation with its own cache. A short prompt that arrives while others
+are being written is read along with them, one token per step. A conversation that extends an earlier
+request reuses its cache (`usage.prompt_tokens_details.cached_tokens`).
 
-Options: `--host` (default 127.0.0.1), `--port`, `--ctx` (context length, default 32768), `--name` (the model
+Options: `--host` (default 127.0.0.1), `--port`, `--ctx` (context length, default 32768), `--parallel N`
+(conversations held at once, default as many as fit in GPU memory, up to 32), `--name` (the model
 name the server reports, default the `-m` value),
 `--api-key KEY` or `LOKAL_API_KEY` (require `Authorization: Bearer KEY`), `--cors ORIGIN` (allow browser pages).
 
@@ -93,7 +96,11 @@ src/
   3 bits, the rest in 2 bits).
 - The kernels read the file's 2/3/4-bit weights as they are. NVRTC compiles them for the GPU found, so
   there is no PTX left for the driver to JIT.
-- One token is recorded once as a CUDA graph and replayed, so writing costs no per-kernel launch overhead.
+- One step (one token for each reply) is recorded once per number of replies as a CUDA graph and replayed.
+  On compute capability 9.0+ each kernel starts launching while the one before finishes (programmatic
+  dependent launch).
+- Writing several replies uses tensor cores: the 2/3/4-bit weights stream through shared memory and are
+  decoded straight into the MMA fragments, so they are read once per step for all replies.
 - A new model is a new folder under `src/models/` and one line in `REGISTRY`. AMD (HIP, the same kernel
   source) and Apple silicon (Metal) are planned as further platforms: a device in `src/backend/` and an
   `amd/` or `metal/` folder next to a model's `nvidia/`.

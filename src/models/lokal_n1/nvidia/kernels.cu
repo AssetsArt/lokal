@@ -2244,7 +2244,10 @@ extern "C" __global__ void seg_reduce(Segs S, int T, const float* part, int ntot
 #define WP (KSTEP / 2 + 16)      // bytes per weight row and stage (4-bit uses KSTEP / 2; padded against bank conflicts)
 #define XP (KSTEP + 4)           // floats per input row and stage
 #define XHP (KSTEP + 8)          // bf16 per input row and stage when the inputs are bf16
-#define XSZ (16 * KSTEP + 128)   // floats per stage for the inputs: max(16 * XP, 32 * XHP / 2)
+// floats per stage for the inputs: 16 bf16 rows (XS_H), 16 f32 rows (XS_F), 32 bf16 rows (XS_H2)
+#define XS_H (16 * XHP / 2)
+#define XS_F (16 * XP)
+#define XS_H2 (32 * XHP / 2)
 
 // x [T, H] (f32) -> bf16 copies in fragment order for 3-bit (x8) and 2-bit (x16) experts. grid (H / 256, T).
 // x [T, H] (f32) -> bf16 in the 4-bit fragment order. grid (H / 256, T).
@@ -2279,21 +2282,27 @@ __device__ __forceinline__ void cp4(void* dst, const void* src, bool ok) {
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;"); }
 __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(FS - 2)); }
 
-struct __align__(16) FewSmem {
+template <int XS>
+struct __align__(16) FewSmemT {
     union {
         struct {
             unsigned char w[FS][64][WP];
-            float x[FS][XSZ];             // 16 f32 rows of XP, or up to 32 bf16 rows of XHP
+            float x[FS][XS];              // the inputs: XS_H, XS_F or XS_H2 floats
             bf16 s[FS][64][KSTEP / 16];   // the stage's scales of each row (KSTEP / GROUP used)
         } in;
         float Cs[32][TN + 4];
     };
 };
-// In dynamic shared memory (its size: few_smem_size).
-#define FEW_SMEM                                         \
+// In dynamic shared memory, as small as the kernel's inputs allow (sizes: few_smem_size).
+#define FEW_SMEM(XS)                                         \
     extern __shared__ __align__(16) unsigned char few_dsm[]; \
-    FewSmem& sm = *reinterpret_cast<FewSmem*>(few_dsm)
-extern "C" __global__ void few_smem_size(int* out) { pdl_start(); *out = (int)sizeof(FewSmem); }
+    FewSmemT<XS>& sm = *reinterpret_cast<FewSmemT<XS>*>(few_dsm)
+extern "C" __global__ void few_smem_size(int* out) {
+    pdl_start();
+    out[0] = (int)sizeof(FewSmemT<XS_H>);
+    out[1] = (int)sizeof(FewSmemT<XS_F>);
+    out[2] = (int)sizeof(FewSmemT<XS_H2>);
+}
 // The same with bf16 inputs (16 rows of XHP bf16 per stage): less shared memory, more blocks per SM.
 struct __align__(16) FewSmemH {
     union {
@@ -2505,10 +2514,10 @@ __device__ __forceinline__ void few_store(float acc[MT][2][4], float (*Cs)[TN + 
 }
 
 // Gate/up of expert blockIdx.y for its tokens (as moe_up_mma16). grid (I / 32, n experts), block 128.
-template <int BITS>
+template <int BITS, typename SMT>
 __device__ __forceinline__ void moe_up_few_t(const bf16* x, int b, int cnt, const u8* base, const bf16* sbase, long rb,
                                              long sb, int I, int r0, float gcap, float ucap, const int* pairs, bf16* a,
-                                             FewSmem& sm) {
+                                             SMT& sm) {
     for (int c0 = 0; c0 < cnt; c0 += 16) {
         float acc[1][2][4] = {};
         few_gemm<BITS, 64, true, 1, MOE_KH>(
@@ -2533,7 +2542,7 @@ __device__ __forceinline__ void moe_up_few_t(const bf16* x, int b, int cnt, cons
 extern "C" __global__ void __launch_bounds__(128 * MOE_KH, FEWB / MOE_KH) moe_up_few(const bf16* x8, const bf16* x16, const int* offs,
                                                                 const int* pairs, int np, Part P, Part E, int I,
                                                                 float gcap, float ucap, bf16* a) { pdl_start();
-    FEW_SMEM;
+    FEW_SMEM(XS_H);
     int e = blockIdx.y;
     int b = offs[e], cnt = offs[e + 1] - b;
     if (cnt == 0) return;
@@ -2548,9 +2557,9 @@ extern "C" __global__ void __launch_bounds__(128 * MOE_KH, FEWB / MOE_KH) moe_up
     else moe_up_few_t<2>(x16, b, cnt, base, sbase, rb, sb, I, r0, gcap, ucap, pairs, a, sm);
 }
 
-template <int BITS>
+template <int BITS, typename SMT>
 __device__ __forceinline__ void moe_down_few_t(const bf16* a, int b, int cnt, const u8* base, const bf16* sbase, long rb,
-                                               long sb, int I, int r0, const int* pairs, float* ypair, FewSmem& sm) {
+                                               long sb, int I, int r0, const int* pairs, float* ypair, SMT& sm) {
     for (int c0 = 0; c0 < cnt; c0 += 16) {
         float acc[1][2][4] = {};
         few_gemm<BITS, 64, true, 1, MOE_KH>(
@@ -2569,7 +2578,7 @@ __device__ __forceinline__ void moe_down_few_t(const bf16* a, int b, int cnt, co
 // grid (H / TN, n experts), block 128.
 extern "C" __global__ void __launch_bounds__(128 * MOE_KH, FEWB / MOE_KH) moe_down_few(const bf16* a, const int* offs, const int* pairs, int np,
                                                                   Part P, Part E, int I, float* ypair) { pdl_start();
-    FEW_SMEM;
+    FEW_SMEM(XS_H);
     int e = blockIdx.y;
     int b = offs[e], cnt = offs[e + 1] - b;
     if (cnt == 0) return;
@@ -2641,35 +2650,35 @@ __device__ __forceinline__ void q4s_few_t(Segs& S, int T, int K, float* part, in
 
 extern "C" __global__ void __launch_bounds__(128 * DENSE_KH, FEWB / DENSE_KH) q4s_few(Segs S, int T, int K, float* part, int ntot, int mode,
                                                              float cap, int* cnt) {
-    FEW_SMEM;
+    FEW_SMEM(XS_F);
     q4s_few_t<32, false, 1>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
 // The same with one scale per 16 values (the output head).
 extern "C" __global__ void __launch_bounds__(128 * DENSE_KH, FEWB / DENSE_KH) q4s_few16(Segs S, int T, int K, float* part, int ntot, int mode,
                                                                float cap, int* cnt) {
-    FEW_SMEM;
+    FEW_SMEM(XS_F);
     q4s_few_t<16, false, 1>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
 // q4s_few with bf16 inputs in fragment order (segment x pointers are bf16).
 extern "C" __global__ void __launch_bounds__(128 * DENSE_KH, FEWB / DENSE_KH) q4s_fewh(Segs S, int T, int K, float* part, int ntot, int mode,
                                                               float cap, int* cnt) {
-    FEW_SMEM;
+    FEW_SMEM(XS_H);
     q4s_few_t<32, true, 1>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
 extern "C" __global__ void __launch_bounds__(128 * DENSE_KH, FEWB / DENSE_KH) q4s_fewh2(Segs S, int T, int K, float* part, int ntot, int mode,
                                                                  float cap, int* cnt) {
-    FEW_SMEM;
+    FEW_SMEM(XS_H2);
     q4s_few_t<32, true, 2>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
 // The output head (group 16) with bf16 inputs from to_perm4, 16 or 32 tokens per block.
 extern "C" __global__ void __launch_bounds__(128 * DENSE_KH, FEWB / DENSE_KH) q4s_few16h(Segs S, int T, int K, float* part, int ntot, int mode,
                                                                   float cap, int* cnt) {
-    FEW_SMEM;
+    FEW_SMEM(XS_H);
     q4s_few_t<16, true, 1>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
 extern "C" __global__ void __launch_bounds__(128 * DENSE_KH, FEWB / DENSE_KH) q4s_few16h2(Segs S, int T, int K, float* part, int ntot, int mode,
                                                                    float cap, int* cnt) {
-    FEW_SMEM;
+    FEW_SMEM(XS_H2);
     q4s_few_t<16, true, 2>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
 
