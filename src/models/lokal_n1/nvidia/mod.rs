@@ -14,8 +14,10 @@ const MMA_MIN: usize = 16;
 /// K parts of q4seg_split.
 /// Most K splits of the few-token dense matrices (the model's partial-sum scratch holds this many).
 pub const MAX_SPLITS: usize = 8;
-/// Blocks the splits aim for (0: no split unless LOKAL_SPLITS).
-const SPLIT_TARGET: usize = 0;
+/// A matrix with fewer tiles than SPLIT_BELOW is split SPLIT_FEW times over K (measured on G4: 2 is best,
+/// more is slower).
+const SPLIT_FEW: usize = 2;
+const SPLIT_BELOW: usize = 100;
 
 const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
@@ -40,7 +42,7 @@ const COUNTERS: usize = 1 << 16;
 
 impl Nvidia {
     pub fn new(gpu: Arc<Cuda>) -> crate::Result<Self> {
-        let src = format!("#define DENSE_KH {}\n#define MOE_KH {}\n{SRC}", dense_kh(), moe_kh());
+        let src = format!("#define DENSE_KH {}\n#define MOE_KH {}\n#define DENSE_NTT {}\n{SRC}", dense_kh(), moe_kh(), dense_ntt());
         let ks = gpu.kernels("lokal_n1", &src, KERNELS, BIG_SMEM)?;
         use crate::backend::Device;
         let cnt = gpu.alloc(COUNTERS * 4)?;
@@ -105,6 +107,10 @@ fn attn_prep_bytes(a: &AttnPrep) -> Vec<u8> {
 /// Warp groups (of 4) per block of the few-token dense matrices and experts (LOKAL_DENSE_KH, LOKAL_MOE_KH).
 fn dense_kh() -> u32 { env_kh("LOKAL_DENSE_KH", 1) }
 fn moe_kh() -> u32 { env_kh("LOKAL_MOE_KH", 1) }
+/// 8-row tiles per warp of the dense few-token matrices (LOKAL_DENSE_NTT: 1 = 8 warps per block, 2 = 4).
+fn dense_ntt() -> u32 { env_kh("LOKAL_DENSE_NTT", 1) }
+/// Threads of a dense few-token block.
+fn dense_threads() -> u32 { 128 * dense_kh() * (2 / dense_ntt()) }
 fn env_kh(var: &str, default: u32) -> u32 {
     std::env::var(var).ok().and_then(|v| v.parse().ok()).filter(|v| *v == 1 || *v == 2).unwrap_or(default)
 }
@@ -113,10 +119,11 @@ fn env_kh(var: &str, default: u32) -> u32 {
 /// into whole 128-value stages (LOKAL_SPLITS: a fixed count instead).
 fn splits(k: usize, blocks: usize) -> usize {
     let want = match std::env::var("LOKAL_SPLITS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        // only a matrix with few tiles (the attention output, 36-72 blocks) gains from splitting
+        None if blocks >= SPLIT_BELOW => 1,
+        None => SPLIT_FEW,
+        Some(_) if std::env::var_os("LOKAL_SPLITS_ALL").is_none() && blocks >= SPLIT_BELOW => 1,
         Some(v) => v.clamp(1, MAX_SPLITS),
-        // measured: splitting is slower than one pass for these sizes (G4, 8-32 conversations)
-        None if SPLIT_TARGET == 0 => 1,
-        None => (SPLIT_TARGET + blocks - 1) / blocks.max(1),
     };
     (1..=want.min(MAX_SPLITS)).rev().find(|s| (k / 128) % s == 0).unwrap_or(1)
 }
@@ -393,7 +400,7 @@ impl Ops for Nvidia {
         let splits = splits(k, blocks);
         assert!(blocks <= COUNTERS && splits <= MAX_SPLITS);
         let ntot: usize = segs.iter().map(|s| s.n).sum();
-        self.go(kernel, (tiles, div(t, per), splits as u32), 128 * dense_kh(), self.smem_of(kernel),
+        self.go(kernel, (tiles, div(t, per), splits as u32), dense_threads(), self.smem_of(kernel),
                 Args::default().raw(b).i(t as i64).i(k as i64).p(part).i(ntot as i64).i(0).f(0.0).p(self.cnt))
     }
 
@@ -410,7 +417,7 @@ impl Ops for Nvidia {
             (few_dense(), 16)
         };
         let (b, tiles) = segs_bytes(&[seg], 64);
-        self.go(kernel, (tiles, div(t, per), 1), 128 * dense_kh(), self.smem_of(kernel),
+        self.go(kernel, (tiles, div(t, per), 1), dense_threads(), self.smem_of(kernel),
                 Args::default().raw(b).i(t as i64).i(k as i64).p(0).i(seg.n as i64).i(mode as i64).f(cap).p(self.cnt))
     }
 

@@ -1019,36 +1019,52 @@ extern "C" __global__ void __launch_bounds__(256) attend_g(const float* q, const
 #pragma unroll
         for (int i = 0; i < DPL; i++) acc[g][i] = 0.f;
     }
-    for (int p = lo + w; p <= pos; p += NW) {
-        long base = ((long)(p % ring) * NKV + kvh) * HD + lane * DPL;
-        uint2 k2 = *(const uint2*)(kc + base);
-        uint2 v2 = *(const uint2*)(vc + base);
-        float kv[4] = {__uint_as_float(k2.x << 16), __uint_as_float(k2.x & 0xffff0000u),
-                       __uint_as_float(k2.y << 16), __uint_as_float(k2.y & 0xffff0000u)};
-        float vv[4] = {__uint_as_float(v2.x << 16), __uint_as_float(v2.x & 0xffff0000u),
-                       __uint_as_float(v2.y << 16), __uint_as_float(v2.y & 0xffff0000u)};
-        float d[G];
+    // each warp takes 4 keys at a time (their loads in flight together), warps interleaved by 4-key chunks
+    const int U = 4;
+    for (int p0 = lo + w * U; p0 <= pos; p0 += NW * U) {
+        float kv[U][4], vv[U][4];
 #pragma unroll
-        for (int g = 0; g < G; g++) {
-            d[g] = 0.f;
-#pragma unroll
-            for (int i = 0; i < DPL; i++) d[g] += qv[g][i] * kv[i];
+        for (int u = 0; u < U; u++) {
+            int p = min(p0 + u, pos);
+            long base = ((long)(p % ring) * NKV + kvh) * HD + lane * DPL;
+            uint2 k2 = *(const uint2*)(kc + base);
+            uint2 v2 = *(const uint2*)(vc + base);
+            kv[u][0] = __uint_as_float(k2.x << 16); kv[u][1] = __uint_as_float(k2.x & 0xffff0000u);
+            kv[u][2] = __uint_as_float(k2.y << 16); kv[u][3] = __uint_as_float(k2.y & 0xffff0000u);
+            vv[u][0] = __uint_as_float(v2.x << 16); vv[u][1] = __uint_as_float(v2.x & 0xffff0000u);
+            vv[u][2] = __uint_as_float(v2.y << 16); vv[u][3] = __uint_as_float(v2.y & 0xffff0000u);
         }
+        float d[U][G];
+#pragma unroll
+        for (int u = 0; u < U; u++)
+#pragma unroll
+            for (int g = 0; g < G; g++) {
+                d[u][g] = 0.f;
+#pragma unroll
+                for (int i = 0; i < DPL; i++) d[u][g] += qv[g][i] * kv[u][i];
+            }
 #pragma unroll
         for (int s = WARP / 2; s > 0; s >>= 1)
 #pragma unroll
-            for (int g = 0; g < G; g++) d[g] += SHFL_XOR(d[g], s);
-        int dist = pos - p;
+            for (int u = 0; u < U; u++)
 #pragma unroll
-        for (int g = 0; g < G; g++) {
-            float x = d[g] * scale;
-            if (dist < REL) x += bias[g][dist];
-            float nm = fmaxf(m[g], x);
-            float c = __expf(m[g] - nm), e = __expf(x - nm);
-            den[g] = den[g] * c + e;
+                for (int g = 0; g < G; g++) d[u][g] += SHFL_XOR(d[u][g], s);
 #pragma unroll
-            for (int i = 0; i < DPL; i++) acc[g][i] = acc[g][i] * c + e * vv[i];
-            m[g] = nm;
+        for (int u = 0; u < U; u++) {
+            int p = p0 + u;
+            int dist = pos - p;
+#pragma unroll
+            for (int g = 0; g < G; g++) {
+                if (p > pos) break;
+                float x = d[u][g] * scale;
+                if (dist < REL) x += bias[g][dist];
+                float nm = fmaxf(m[g], x);
+                float c = __expf(m[g] - nm), e = __expf(x - nm);
+                den[g] = den[g] * c + e;
+#pragma unroll
+                for (int i = 0; i < DPL; i++) acc[g][i] = acc[g][i] * c + e * vv[u][i];
+                m[g] = nm;
+            }
         }
     }
 #pragma unroll
@@ -2232,6 +2248,9 @@ extern "C" __global__ void seg_reduce(Segs S, int T, const float* part, int ntot
 #ifndef KSTEP
 #define KSTEP 128 // values of K per row and stage
 #endif
+#ifndef DENSE_NTT
+#define DENSE_NTT 1  // 8-row tiles per warp of the few-token dense matrices (1: 8 warps per block)
+#endif
 #ifndef DENSE_KH
 #define DENSE_KH 1  // warp groups per block of the few-token dense matrices (q4s_few*)
 #endif
@@ -2342,18 +2361,21 @@ __device__ __forceinline__ unsigned xpair(const float* xr, int ks, int q) {
 // KH: warp groups splitting each stage's K (block of 128 * KH threads; few_store adds their sums).
 // PRE: the kernel has not called pdl_start; the first stages' weights are requested before it (they do not
 // depend on the kernel before), the inputs after.
-template <int BITS, int GROUP, bool XH, int MT = 1, int KH = 1, bool PRE = false, typename SM, typename XR, typename WR,
-          typename SR>
+template <int BITS, int GROUP, bool XH, int MT = 1, int KH = 1, bool PRE = false, int NTT = 2, typename SM,
+          typename XR, typename WR, typename SR>
 __device__ __forceinline__ void few_gemm(int K, const void* xany, XR xrow, WR wrow, SR srow, SM& sm,
                                          float acc[MT][2][4]) {
     static_assert(XH || MT == 1, "two token tiles need bf16 inputs");
     static_assert(KSTEP == 128, "stages of 128 values");
     const int RB = BITS * KSTEP / 8;  // bytes of a row per stage
-    const int NTH = 128 * KH;
+    // NTT: 8-row tiles per warp (2: 4 warps cover the 64 rows; 1: 8 warps, each half the work)
+    static_assert(NTT == 2 || KH == 1, "8 warps only without K groups");
+    const int NTH = 128 * KH * (2 / NTT);
     const int WN = 64 * RB / 16;                    // 16-byte weight pieces per stage
     const int XN = XH ? 16 * MT * KSTEP / 8 : 16 * KSTEP / 4;  // 16-byte input pieces per stage
     const int WJ = (WN + NTH - 1) / NTH, XJ = (XN + NTH - 1) / NTH;
-    int tid = threadIdx.x, lane = tid & 31, w = (tid >> 5) & 3, kh = tid >> 7, l4 = lane & 3, ln = lane >> 2;
+    int tid = threadIdx.x, lane = tid & 31, l4 = lane & 3, ln = lane >> 2;
+    int w = NTT == 1 ? tid >> 5 : (tid >> 5) & 3, kh = NTT == 1 ? 0 : tid >> 7;
     int steps = K / KSTEP;
     // this thread's copies, fixed for the whole loop
     const u8* wp[WJ];
@@ -2416,7 +2438,7 @@ __device__ __forceinline__ void few_gemm(int K, const void* xany, XR xrow, WR wr
 #pragma unroll
         for (int st = 0; st < FS - 1; st++) issue(st, st * KSTEP);
     }
-    int n0 = w * 16 + ln;  // this lane's weight rows: n0 (nt 0) and n0 + 8 (nt 1)
+    int n0 = w * 8 * NTT + ln;  // this lane's weight rows: n0 (nt 0) and n0 + 8 (nt 1)
     for (int s = 0; s < steps; s++) {
         cp_wait();
         __syncthreads();
@@ -2424,9 +2446,9 @@ __device__ __forceinline__ void few_gemm(int K, const void* xany, XR xrow, WR wr
         int st = s % FS;
 #pragma unroll
         for (int h = 0; h < KSTEP / 64; h++) {
-            unsigned rw[2][BITS * 2 + 1];
+            unsigned rw[NTT][BITS * 2 + 1];
 #pragma unroll
-            for (int nt = 0; nt < 2; nt++) {
+            for (int nt = 0; nt < NTT; nt++) {
                 const unsigned* src = (const unsigned*)sm.in.w[st][n0 + nt * 8] + h * BITS * 2;
 #pragma unroll
                 for (int i = 0; i < BITS * 2 + 1; i++) rw[nt][i] = src[i];
@@ -2439,7 +2461,7 @@ __device__ __forceinline__ void few_gemm(int K, const void* xany, XR xrow, WR wr
 #pragma unroll
                 for (int m = 0; m < MT; m++)
 #pragma unroll
-                    for (int nt = 0; nt < 2; nt++)
+                    for (int nt = 0; nt < NTT; nt++)
 #pragma unroll
                         for (int c = 0; c < 4; c++) part[m][nt][c] = 0.f;
                 const int GS = (GROUP < 64 ? GROUP : 64) / 16;
@@ -2461,7 +2483,7 @@ __device__ __forceinline__ void few_gemm(int K, const void* xany, XR xrow, WR wr
                         }
                     }
 #pragma unroll
-                    for (int nt = 0; nt < 2; nt++) {
+                    for (int nt = 0; nt < NTT; nt++) {
                         unsigned b0 = wpair<BITS>(rw[nt], ks, l4), b1 = wpair<BITS>(rw[nt], ks, l4 + 4);
 #pragma unroll
                         for (int m = 0; m < MT; m++) mma16816(part[m][nt], A[m][0], A[m][1], A[m][2], A[m][3], b0, b1);
@@ -2470,8 +2492,8 @@ __device__ __forceinline__ void few_gemm(int K, const void* xany, XR xrow, WR wr
                 // the scale of this group: index within the stage's scales of the row
                 int si = GROUP == 16 ? h * 4 + g : GROUP == 32 ? h * 2 + g : h * 64 / GROUP;
 #pragma unroll
-                for (int nt = 0; nt < 2; nt++) {
-                    int n = w * 16 + nt * 8 + l4 * 2;
+                for (int nt = 0; nt < NTT; nt++) {
+                    int n = w * 8 * NTT + nt * 8 + l4 * 2;
                     float fa = bf(sm.in.s[st][n][si]), fb = bf(sm.in.s[st][n + 1][si]);
 #pragma unroll
                     for (int m = 0; m < MT; m++) {
@@ -2489,17 +2511,18 @@ __device__ __forceinline__ void few_gemm(int K, const void* xany, XR xrow, WR wr
 }
 
 // The block's sums of few_gemm<..., MT, KH> into Cs [16 * MT][TN + 4] (call after few_gemm; syncs).
-template <int MT, int KH>
+template <int MT, int KH, int NTT = 2>
 __device__ __forceinline__ void few_store(float acc[MT][2][4], float (*Cs)[TN + 4]) {
-    int lane = threadIdx.x & 31, w = (threadIdx.x >> 5) & 3, kh = threadIdx.x >> 7;
+    int lane = threadIdx.x & 31;
+    int w = NTT == 1 ? threadIdx.x >> 5 : (threadIdx.x >> 5) & 3, kh = NTT == 1 ? 0 : threadIdx.x >> 7;
 #pragma unroll
     for (int g = KH - 1; g >= 0; g--) {
         if (kh == g) {
 #pragma unroll
             for (int mt = 0; mt < MT; mt++)
 #pragma unroll
-                for (int nt = 0; nt < 2; nt++) {
-                    int m = mt * 16 + lane / 4, n = w * 16 + nt * 8 + (lane % 4) * 2;
+                for (int nt = 0; nt < NTT; nt++) {
+                    int m = mt * 16 + lane / 4, n = w * 8 * NTT + nt * 8 + (lane % 4) * 2;
                     if (g == KH - 1) {
                         Cs[m][n] = acc[mt][nt][0]; Cs[m][n + 1] = acc[mt][nt][1];
                         Cs[m + 8][n] = acc[mt][nt][2]; Cs[m + 8][n + 1] = acc[mt][nt][3];
@@ -2603,7 +2626,7 @@ __device__ __forceinline__ void q4s_few_t(Segs& S, int T, int K, float* part, in
     int n0 = b * TN, t0 = blockIdx.y * 16 * MT;
     int ks = K / gridDim.z, k0 = blockIdx.z * ks;
     float acc[MT][2][4] = {};
-    few_gemm<4, GROUP, XH, MT, DENSE_KH, true>(
+    few_gemm<4, GROUP, XH, MT, DENSE_KH, true, DENSE_NTT>(
         ks, g.x,
         [&](int r) -> const void* {
             if (t0 + r >= T) return (const void*)0;
@@ -2612,7 +2635,7 @@ __device__ __forceinline__ void q4s_few_t(Segs& S, int T, int K, float* part, in
         [&](int r) -> const u8* { return n0 + r < g.n ? g.codes + (long)(n0 + r) * (K / 2) + k0 / 2 : (const u8*)0; },
         [&](int r) -> const bf16* { return n0 + r < g.n ? g.scale + (long)(n0 + r) * (K / GROUP) + k0 / GROUP : (const bf16*)0; },
         sm, acc);
-    few_store<MT, DENSE_KH>(acc, sm.Cs);
+    few_store<MT, DENSE_KH, DENSE_NTT>(acc, sm.Cs);
     __syncthreads();
     if (gridDim.z == 1) {
         for (int e = threadIdx.x; e < 16 * MT * TN; e += blockDim.x) {
@@ -2648,35 +2671,35 @@ __device__ __forceinline__ void q4s_few_t(Segs& S, int T, int K, float* part, in
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128 * DENSE_KH, FEWB / DENSE_KH) q4s_few(Segs S, int T, int K, float* part, int ntot, int mode,
+extern "C" __global__ void __launch_bounds__(128 * DENSE_KH * (2 / DENSE_NTT), FEWB / DENSE_KH) q4s_few(Segs S, int T, int K, float* part, int ntot, int mode,
                                                              float cap, int* cnt) {
     FEW_SMEM(XS_F);
     q4s_few_t<32, false, 1>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
 // The same with one scale per 16 values (the output head).
-extern "C" __global__ void __launch_bounds__(128 * DENSE_KH, FEWB / DENSE_KH) q4s_few16(Segs S, int T, int K, float* part, int ntot, int mode,
+extern "C" __global__ void __launch_bounds__(128 * DENSE_KH * (2 / DENSE_NTT), FEWB / DENSE_KH) q4s_few16(Segs S, int T, int K, float* part, int ntot, int mode,
                                                                float cap, int* cnt) {
     FEW_SMEM(XS_F);
     q4s_few_t<16, false, 1>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
 // q4s_few with bf16 inputs in fragment order (segment x pointers are bf16).
-extern "C" __global__ void __launch_bounds__(128 * DENSE_KH, FEWB / DENSE_KH) q4s_fewh(Segs S, int T, int K, float* part, int ntot, int mode,
+extern "C" __global__ void __launch_bounds__(128 * DENSE_KH * (2 / DENSE_NTT), FEWB / DENSE_KH) q4s_fewh(Segs S, int T, int K, float* part, int ntot, int mode,
                                                               float cap, int* cnt) {
     FEW_SMEM(XS_H);
     q4s_few_t<32, true, 1>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
-extern "C" __global__ void __launch_bounds__(128 * DENSE_KH, FEWB / DENSE_KH) q4s_fewh2(Segs S, int T, int K, float* part, int ntot, int mode,
+extern "C" __global__ void __launch_bounds__(128 * DENSE_KH * (2 / DENSE_NTT), FEWB / DENSE_KH) q4s_fewh2(Segs S, int T, int K, float* part, int ntot, int mode,
                                                                  float cap, int* cnt) {
     FEW_SMEM(XS_H2);
     q4s_few_t<32, true, 2>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
 // The output head (group 16) with bf16 inputs from to_perm4, 16 or 32 tokens per block.
-extern "C" __global__ void __launch_bounds__(128 * DENSE_KH, FEWB / DENSE_KH) q4s_few16h(Segs S, int T, int K, float* part, int ntot, int mode,
+extern "C" __global__ void __launch_bounds__(128 * DENSE_KH * (2 / DENSE_NTT), FEWB / DENSE_KH) q4s_few16h(Segs S, int T, int K, float* part, int ntot, int mode,
                                                                   float cap, int* cnt) {
     FEW_SMEM(XS_H);
     q4s_few_t<16, true, 1>(S, T, K, part, ntot, mode, cap, cnt, sm);
 }
-extern "C" __global__ void __launch_bounds__(128 * DENSE_KH, FEWB / DENSE_KH) q4s_few16h2(Segs S, int T, int K, float* part, int ntot, int mode,
+extern "C" __global__ void __launch_bounds__(128 * DENSE_KH * (2 / DENSE_NTT), FEWB / DENSE_KH) q4s_few16h2(Segs S, int T, int K, float* part, int ntot, int mode,
                                                                    float cap, int* cnt) {
     FEW_SMEM(XS_H2);
     q4s_few_t<16, true, 2>(S, T, K, part, ntot, mode, cap, cnt, sm);
