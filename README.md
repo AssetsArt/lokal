@@ -2,8 +2,9 @@
 
 **Run [lokal-n1](https://huggingface.co/assetsart/lokal-n1-18B-A3B) on your own GPU, fast.**
 
-One Rust binary: it downloads the model, runs it on an NVIDIA GPU with its own CUDA kernels,
+One Rust binary: it downloads the model you name, runs it on an NVIDIA GPU with its own CUDA kernels,
 and serves it with an OpenAI-compatible API (tool calls, reasoning, streaming) or chats in the terminal.
+Supported models: lokal-n1 (more to come).
 
 lokal-n1 is an 18B mixture-of-experts model (about 2.6B active per token) for tool calls, code and
 agents, stored in 2 to 4 bits: 6.5 GB of weights, so it fits a 12 GB GPU with room for context.
@@ -12,14 +13,14 @@ agents, stored in 2 to 4 bits: 6.5 GB of weights, so it fits a 12 GB GPU with ro
 
 ```sh
 cargo build --release
-./target/release/lokal chat                 # terminal chat (downloads the model once)
-./target/release/lokal chat --bash          # with a bash tool; every command asks y/N first
-./target/release/lokal serve --port 8000    # OpenAI-compatible server
+./target/release/lokal chat  -m assetsart/lokal-n1-18B-A3B          # terminal chat (downloads the model once)
+./target/release/lokal chat  -m assetsart/lokal-n1-18B-A3B --bash   # with a bash tool; every command asks y/N first
+./target/release/lokal serve -m assetsart/lokal-n1-18B-A3B --port 8000   # OpenAI-compatible server
 ```
 
 ```sh
 curl http://127.0.0.1:8000/v1/chat/completions -H 'content-type: application/json' -d '{
-  "model": "lokal-n1",
+  "model": "assetsart/lokal-n1-18B-A3B",
   "messages": [{"role": "user", "content": "What is 17 times 23?"}],
   "reasoning_effort": "low",
   "stream": true
@@ -39,8 +40,8 @@ a prompt about 3,700 tokens/s. GPU memory is about 9 GB with the default 32K con
   if it is somewhere unusual.
 - Rust 1.80+ to build.
 
-The model comes from the Hugging Face cache (`~/.cache/huggingface/hub`, shared with other tools);
-`-m` takes another repo or a local folder.
+`-m` (required) takes a Hugging Face repo or a local folder. Repos are downloaded into the Hugging Face cache
+(`~/.cache/huggingface/hub`, shared with other tools).
 
 ## Server
 
@@ -55,16 +56,17 @@ The model comes from the Hugging Face cache (`~/.cache/huggingface/hub`, shared 
 Replies carry `reasoning_content` (the model's thinking) and `tool_calls`. Requests run one at a time;
 a conversation that extends the previous request reuses its cache (`usage.prompt_tokens_details.cached_tokens`).
 
-Options: `--host` (default 127.0.0.1), `--port`, `--ctx` (context length, default 32768),
+Options: `--host` (default 127.0.0.1), `--port`, `--ctx` (context length, default 32768), `--name` (the model
+name the server reports, default the `-m` value),
 `--api-key KEY` or `LOKAL_API_KEY` (require `Authorization: Bearer KEY`), `--cors ORIGIN` (allow browser pages).
 
 ## Commands
 
 ```
-lokal chat  [options]          chat in the terminal (/reset, /effort X, /quit)
-lokal serve [options]          OpenAI-compatible server
-lokal run   [options] -p TEXT  one reply
-lokal bench [options]          prompt-reading and writing speed
+lokal chat  -m MODEL [options]          chat in the terminal (/reset, /effort X, /quit)
+lokal serve -m MODEL [options]          OpenAI-compatible server
+lokal run   -m MODEL [options] -p TEXT  one reply
+lokal bench -m MODEL [options]          prompt-reading and writing speed
 ```
 
 ## How it works

@@ -5,8 +5,6 @@
 use hf_hub::HFClientSync;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_MODEL: &str = "assetsart/lokal-n1-18B-A3B";
-
 const FILES: &[&str] = &[
     "config.json",
     "model.safetensors",

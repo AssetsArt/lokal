@@ -20,16 +20,18 @@ use std::time::Instant;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const USAGE: &str = "lokal: run lokal-n1 on your own GPU
+const USAGE: &str = "lokal: run a model on your own GPU (supported: lokal-n1)
 
 Usage:
-  lokal chat  [options]          chat in the terminal
-  lokal serve [options]          OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/models)
-  lokal run   [options] -p TEXT  one reply to TEXT
-  lokal bench [options]          prompt-reading and writing speed
+  lokal chat  -m MODEL [options]          chat in the terminal
+  lokal serve -m MODEL [options]          OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/models)
+  lokal run   -m MODEL [options] -p TEXT  one reply to TEXT
+  lokal bench -m MODEL [options]          prompt-reading and writing speed
+
+  e.g. lokal serve -m assetsart/lokal-n1-18B-A3B
 
 Options:
-  -m, --model REPO|DIR   Hugging Face repo or local folder [assetsart/lokal-n1-18B-A3B]
+  -m, --model REPO|DIR   Hugging Face repo or local folder (required)
       --ctx N            context length in tokens [32768]
       --effort X         thinking effort: 0-0.99 or none|low|medium|high|max [0.7]
   -t, --temp X           temperature [1.0]  (0 = greedy)
@@ -37,7 +39,7 @@ Options:
   -n, --max-tokens N     [8192]
       --host H           server address [127.0.0.1]
       --port N           server port [8000]
-      --name NAME        model name the server reports [lokal-n1]
+      --name NAME        model name the server reports [the -m value]
       --api-key KEY      server: require the header Authorization: Bearer KEY (default: LOKAL_API_KEY, else none)
       --cors ORIGIN      server: allow browser pages from ORIGIN (e.g. http://localhost:3000, or *)
       --bash             chat: give the model a bash tool (every command asks y/N first)
@@ -66,14 +68,14 @@ struct Args {
 fn args() -> Result<Args> {
     let mut a = Args {
         cmd: String::new(),
-        model: hub::DEFAULT_MODEL.into(),
+        model: String::new(),
         ctx: 32768,
         chunk: 1024,
         effort: "0.7".into(),
         params: Params::default(),
         host: "127.0.0.1".into(),
         port: 8000,
-        name: "lokal-n1".into(),
+        name: String::new(),
         api_key: std::env::var("LOKAL_API_KEY").ok().filter(|k| !k.is_empty()),
         cors: None,
         bash: false,
@@ -81,6 +83,10 @@ fn args() -> Result<Args> {
         prompt: None,
         check: None,
     };
+    if std::env::args().len() == 1 {
+        print!("{USAGE}");
+        std::process::exit(0);
+    }
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut v = || it.next().ok_or_else(|| format!("{x} needs a value"));
@@ -113,6 +119,12 @@ fn args() -> Result<Args> {
     if a.cmd.is_empty() {
         a.cmd = "chat".into();
     }
+    if a.model.is_empty() {
+        return Err(format!("no model given: use -m REPO|DIR, e.g. lokal {} -m assetsart/lokal-n1-18B-A3B", a.cmd).into());
+    }
+    if a.name.is_empty() {
+        a.name = a.model.clone();
+    }
     Ok(a)
 }
 
@@ -123,7 +135,8 @@ fn load(a: &Args) -> Result<(Engine, chat::Template)> {
     let tpl = chat::Template::load(&dir)?;
     let (free, total) = e.model.gpu.free_memory();
     eprintln!(
-        "\x1b[2mlokal-n1 on {} | loaded in {:.1}s | GPU memory used {:.1} of {:.1} GB | context {}\x1b[0m",
+        "\x1b[2m{} on {} | loaded in {:.1}s | GPU memory used {:.1} of {:.1} GB | context {}\x1b[0m",
+        a.model,
         e.model.gpu.describe(),
         t.elapsed().as_secs_f64(),
         (total - free) as f64 / 1e9,
