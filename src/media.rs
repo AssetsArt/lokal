@@ -48,11 +48,22 @@ fn internal(ip: std::net::IpAddr) -> bool {
                 || a.is_multicast() || o[0] == 0 || (o[0] == 100 && (64..128).contains(&o[1]))
         }
         IpAddr::V6(a) => {
-            if let Some(v4) = a.to_ipv4_mapped() {
-                return internal(IpAddr::V4(v4));
-            }
             let s = a.segments();
-            a.is_loopback() || a.is_unspecified() || a.is_multicast() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
+            let o = a.octets();
+            let v4 = |b: &[u8]| internal(IpAddr::V4(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3])));
+            // an IPv4 address carried inside: mapped, compatible (::a.b.c.d), NAT64 64:ff9b::/96, 6to4 2002::/16
+            if let Some(m) = a.to_ipv4_mapped() {
+                return internal(IpAddr::V4(m));
+            }
+            if s[..6] == [0; 6] || (s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4]) {
+                return v4(&o[12..16]);
+            }
+            if s[0] == 0x2002 {
+                return v4(&o[2..6]);
+            }
+            // only global unicast (2000::/3) is allowed, minus Teredo 2001::/32, NAT64 local-use 64:ff9b:1::/48
+            // (outside 2000::/3 anyway) and documentation 2001:db8::/32
+            (s[0] & 0xe000) != 0x2000 || (s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8))
         }
     }
 }
@@ -89,6 +100,7 @@ pub async fn fetch(url: &str) -> crate::Result<Vec<u8>> {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .resolve_to_addrs(&host, &addrs)
             .user_agent("lokal")
             .build()?;
@@ -147,7 +159,7 @@ mod tests {
 
     #[test]
     fn internal_addresses() {
-        for a in ["127.0.0.1", "10.1.2.3", "192.168.0.1", "172.16.5.5", "169.254.169.254", "0.0.0.0", "100.64.0.1", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1"] {
+        for a in ["127.0.0.1", "10.1.2.3", "192.168.0.1", "172.16.5.5", "169.254.169.254", "0.0.0.0", "100.64.0.1", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "64:ff9b::a9fe:a9fe", "2002:7f00:1::1", "::7f00:1", "2001::1", "fec0::1", "64:ff9b:1::1"] {
             assert!(internal(a.parse().unwrap()), "{a}");
         }
         for a in ["8.8.8.8", "151.101.1.69", "2606:4700::1111"] {
