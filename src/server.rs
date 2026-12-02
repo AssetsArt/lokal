@@ -109,12 +109,18 @@ fn image_url(part: &Json) -> Option<Result<String, String>> {
     })
 }
 
+/// Most images in one request.
+const MAX_IMAGES: usize = 16;
+
 /// The messages' images, fetched and decoded, in the order the chat template writes them.
 async fn images(messages: &[Json]) -> Result<Vec<crate::media::Picture>, String> {
     let mut out = Vec::new();
     for m in messages {
         let Some(parts) = m.get("content").and_then(|c| c.as_array()) else { continue };
         for url in parts.iter().filter_map(image_url) {
+            if out.len() >= MAX_IMAGES {
+                return Err(format!("at most {MAX_IMAGES} images per request"));
+            }
             let bytes = crate::media::fetch(&url?).await.map_err(|e| e.to_string())?;
             let pic = tokio::task::spawn_blocking(move || crate::media::decode(&bytes).map_err(|e| e.to_string()))
                 .await

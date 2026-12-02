@@ -44,6 +44,7 @@ Options:
       --parallel N       server: replies written at once, each with its own cache [as many as fit, up to 32]
       --api-key KEY      server: require the header Authorization: Bearer KEY (default: LOKAL_API_KEY, else none)
       --cors ORIGIN      server: allow browser pages from ORIGIN (e.g. http://localhost:3000, or *)
+      --allow-image-urls server: fetch http(s) image URLs (off: images come as base64 data: URLs)
       --bash             chat: give the model a bash tool (every command asks y/N first)
       --raw              run: TEXT is the whole prompt (no chat template)
       --image FILE       run: an image (PNG, JPEG, GIF, WebP, BMP) before TEXT; may be repeated
@@ -64,6 +65,7 @@ struct Args {
     api_key: Option<String>,
     cors: Option<String>,
     bash: bool,
+    allow_image_urls: bool,
     raw: bool,
     prompt: Option<String>,
     check: Option<String>,
@@ -85,6 +87,7 @@ fn args() -> Result<Args> {
         api_key: std::env::var("LOKAL_API_KEY").ok().filter(|k| !k.is_empty()),
         cors: None,
         bash: false,
+        allow_image_urls: false,
         raw: false,
         prompt: None,
         check: None,
@@ -117,6 +120,7 @@ fn args() -> Result<Args> {
             "--api-key" => a.api_key = Some(v()?),
             "--cors" => a.cors = Some(v()?),
             "--bash" => a.bash = true,
+            "--allow-image-urls" => a.allow_image_urls = true,
             "--raw" => a.raw = true,
             "-p" | "--prompt" => a.prompt = Some(v()?),
             "--check" => a.check = Some(v()?),
@@ -552,6 +556,7 @@ fn main() {
         })(),
         "serve" => {
             let (e, tpl) = load(&a)?;
+            crate::media::allow_remote(a.allow_image_urls);
             server::serve(e, tpl, a.name.clone(), &a.host, a.port, a.api_key.clone(), a.cors.clone())
         }
         other => Err(format!("unknown command {other}\n\n{USAGE}").into()),

@@ -62,9 +62,10 @@ default 32K context; each conversation held at once (`--parallel`) adds its own 
 | `GET /v1/models`, `GET /health` | |
 
 Images go in user (or tool) messages as OpenAI content parts, `{"type": "image_url", "image_url": {"url": ...}}`,
-with a base64 `data:` URL or an http(s) URL (PNG, JPEG, GIF, WebP, BMP). As in the vLLM fork, an image is not
-resized: each 40x40-pixel cell is one prompt token (a 448x336 image is 12 x 9 = 108 tokens), so a large photo
-takes many tokens of the context.
+as a base64 `data:` URL (PNG, JPEG, GIF, WebP, BMP; at most 4096 pixels a side, 16 images a request). http(s)
+image URLs are fetched only with `--allow-image-urls`, and never from loopback, private or link-local addresses.
+As in the vLLM fork, an image is not resized: each 40x40-pixel cell is one prompt token (a 448x336 image is
+12 x 9 = 108 tokens), so a large photo takes many tokens of the context.
 
 Replies carry `reasoning_content` (the model's thinking) and `tool_calls`. Requests are written together:
 each one token per step, each conversation with its own cache. A short prompt that arrives while others
@@ -74,7 +75,7 @@ request reuses its cache (`usage.prompt_tokens_details.cached_tokens`).
 Options: `--host` (default 127.0.0.1), `--port`, `--ctx` (context length, default 32768), `--parallel N`
 (conversations held at once, default as many as fit in GPU memory, up to 32), `--name` (the model
 name the server reports, default the `-m` value),
-`--api-key KEY` or `LOKAL_API_KEY` (require `Authorization: Bearer KEY`), `--cors ORIGIN` (allow browser pages).
+`--api-key KEY` or `LOKAL_API_KEY` (require `Authorization: Bearer KEY`), `--cors ORIGIN` (allow browser pages), `--allow-image-urls` (fetch http(s) image URLs).
 
 ## Commands
 

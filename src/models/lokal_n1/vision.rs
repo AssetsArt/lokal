@@ -232,18 +232,21 @@ impl Vision {
             }
         }
         let cap = t.next_multiple_of(256);
-        let f = |n: usize| dev.alloc(n * 4);
-        self.s = Some(Scratch {
-            cap,
-            patches: f(cap * FEAT)?,
-            hidden: f(cap * W)?,
-            normed: f(cap * W)?,
-            qkv: f(cap * 3 * W)?,
-            att: f(cap * W)?,
-            o: f(cap * W)?,
-            mlp: f(cap * MLP)?,
-            cs: f(cap * HEAD)?,
-        });
+        // all or nothing: when one allocation fails, the ones made before it are given back
+        let mut got = Vec::with_capacity(8);
+        for n in [cap * FEAT, cap * W, cap * W, cap * 3 * W, cap * W, cap * W, cap * MLP, cap * HEAD] {
+            match dev.alloc(n * 4) {
+                Ok(p) => got.push(p),
+                Err(e) => {
+                    for p in got {
+                        let _ = dev.free(p);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let [patches, hidden, normed, qkv, att, o, mlp, cs] = got.try_into().map_err(|_| "vision scratch")?;
+        self.s = Some(Scratch { cap, patches, hidden, normed, qkv, att, o, mlp, cs });
         Ok(())
     }
 
