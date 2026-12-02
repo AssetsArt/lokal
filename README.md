@@ -28,8 +28,8 @@ curl http://127.0.0.1:8000/v1/chat/completions -H 'content-type: application/jso
 
 ## Speed
 
-On an RTX PRO 6000 (Blackwell), one request: writing about 174 tokens/s, reading a prompt about
-3,700 tokens/s. GPU memory is about 9 GB with the default 32K context.
+On an RTX PRO 6000 (Blackwell), one request through `lokal serve`: writing about 180 tokens/s, reading
+a prompt about 3,700 tokens/s. GPU memory is about 9 GB with the default 32K context.
 
 ## Requirements
 
