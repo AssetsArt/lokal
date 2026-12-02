@@ -331,13 +331,32 @@ impl Model {
                     want.push((format!("lb.{x}.g"), vec![n_lb, 2, k]));
                     want.push((format!("lb.{x}.l"), vec![n_lb, 2, r]));
                 }
+                want.push(("p.router".into(), vec![n_p, H]));
+                want.push(("lb.router".into(), vec![n_lb, H]));
                 for (name, shape) in want {
-                    if w.shape(&format!("{lp}{name}"))? != shape {
-                        return Err(format!("layer {l}: {lp}{name} does not have the shape {shape:?}").into());
+                    // bytes per value: codes, scales and signs u8; factors and routers f32; low-rank scales bf16
+                    let size = if name.ends_with("factor") || name.ends_with("router") {
+                        4
+                    } else if name.starts_with("lb.") && !name.ends_with(".u") && !name.ends_with(".v") {
+                        2
+                    } else {
+                        1
+                    };
+                    let full = format!("{lp}{name}");
+                    if w.shape(&full)? != shape || w.bytes(&full)?.len() != shape.iter().product::<usize>() * size {
+                        return Err(format!("layer {l}: {full} is not {shape:?} of {size}-byte values").into());
                     }
                 }
-                if n_p + n_lb != 128 || w.shape(&format!("{lp}lb.router"))? != vec![n_lb, H] {
-                    return Err(format!("layer {l}: p4lb layers keep all 128 experts").into());
+                let mut ids: Vec<i64> = Vec::new();
+                for part in ["p", "lb"] {
+                    if w.shape(&format!("{lp}{part}_ids"))?.len() != 1 {
+                        return Err(format!("layer {l}: {lp}{part}_ids is not a list").into());
+                    }
+                    ids.extend(w.i16(&format!("{lp}{part}_ids"))?.iter().map(|&x| x as i64));
+                }
+                ids.sort_unstable();
+                if ids != (0..128).collect::<Vec<i64>>() {
+                    return Err(format!("layer {l}: p_ids and lb_ids must cover the 128 experts once each").into());
                 }
                 Some((p4, lb))
             } else {

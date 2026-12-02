@@ -1975,6 +1975,121 @@ extern "C" __global__ void lb_u13_g(const float* t, int ldt, const int* offs, co
     }
 }
 
+// One or two tokens (writing one reply): each of the 8 chosen experts of token t straight from idx, x and the
+// pair's rows from global memory (L1), a warp per output row. grid (rows / (block/WARP), 8, T), block 256.
+
+// One NVFP4 row times x (K values, f32, global): the warp's sum.
+__device__ __forceinline__ float p4_row(const u8* row, const u8* srow, float f, const float* x, int K) {
+    int lane = threadIdx.x % WARP;
+    float acc = 0.f;
+    for (int u = lane; u < K / 8; u += WARP) {
+        unsigned w = *(const unsigned*)(row + u * 4);
+        float s = e4m3(srow[u / 2]) * f;
+        float4 x0 = *(const float4*)(x + u * 8), x1 = *(const float4*)(x + u * 8 + 4);
+        acc += s * (FP4[w & 15u] * x0.x + FP4[(w >> 4) & 15u] * x0.y + FP4[(w >> 8) & 15u] * x0.z + FP4[(w >> 12) & 15u] * x0.w +
+                    FP4[(w >> 16) & 15u] * x1.x + FP4[(w >> 20) & 15u] * x1.y + FP4[(w >> 24) & 15u] * x1.z + FP4[w >> 28] * x1.w);
+    }
+    return warp_sum(acc);
+}
+
+extern "C" __global__ void p4_up8(const float* x, const int* idx, int np, P4 P, int I, float gcap, float ucap, float* a) { pdl_start();
+    int k = blockIdx.y, t = blockIdx.z;
+    int row = blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP;
+    int e = idx[t * 8 + k];
+    if (e >= np || row >= I) return;
+    long rb = H / 2, sb = H / 16;
+    const u8* base = P.w13 + (long)e * 2 * I * rb;
+    const u8* sbase = P.s13 + (long)e * 2 * I * sb;
+    const float* xr = x + (long)t * H;
+    float f = P.f13[e];
+    float g = rbf(p4_row(base + (long)(2 * row) * rb, sbase + (long)(2 * row) * sb, f, xr, H));
+    float u = rbf(p4_row(base + (long)(2 * row + 1) * rb, sbase + (long)(2 * row + 1) * sb, f, xr, H));
+    if (threadIdx.x % WARP == 0) a[((long)t * 8 + k) * I + row] = rbf((tanhf(g / gcap) * gcap) * sigm(g) * (tanhf(u / ucap) * ucap));
+}
+
+extern "C" __global__ void p4_down8(const float* a, const int* idx, int np, P4 P, int I, float* y8) { pdl_start();
+    int k = blockIdx.y, t = blockIdx.z;
+    int row = blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP;
+    int e = idx[t * 8 + k];
+    if (e >= np || row >= H) return;
+    long rb = I / 2, sb = I / 16;
+    float y = p4_row(P.w2 + ((long)e * H + row) * rb, P.s2 + ((long)e * H + row) * sb, P.f2[e], a + ((long)t * 8 + k) * I, I);
+    if (threadIdx.x % WARP == 0) y8[((long)t * 8 + k) * H + row] = rbf(y);
+}
+
+// LB first product for one (token, slot): t[pair, j], as lb_v_g. grid (2 rmax / (block/WARP), 8, T).
+extern "C" __global__ void lb_v8(const float* in, const int* idx, int np, Lb B, int which, int I, float* t, int ldt) { pdl_start();
+    int k = blockIdx.y, tk = blockIdx.z;
+    int j = blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP;
+    int e = idx[tk * 8 + k];
+    int r = (int)(which ? B.r2 : B.r13);
+    if (e < np || j >= 2 * r) return;
+    int le = e - np, K = which ? I : H, p = j < r ? 0 : 1, lane = threadIdx.x % WARP;
+    const u8* row = (which ? B.v2 : B.v13) + ((long)le * 2 * r + j) * (K / 8);
+    const bf16* cs = (which ? B.g2 : B.g13) + ((long)le * 2 + p) * K;
+    const float* x = in + (long)(which ? tk * 8 + k : tk) * K;
+    float acc = 0.f;
+    for (int u = lane; u < K / 8; u += WARP) {
+        unsigned b = row[u];
+        float4 x0 = *(const float4*)(x + u * 8), x1 = *(const float4*)(x + u * 8 + 4);
+        uint4 c4 = *(const uint4*)(cs + u * 8);
+        float xs[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+        unsigned cw[4] = {c4.x, c4.y, c4.z, c4.w};
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            float c = bf((bf16)((cw[i / 2] >> (16 * (i % 2))) & 0xffffu)) * xs[i];
+            acc += (b >> i) & 1u ? c : -c;
+        }
+    }
+    acc = warp_sum(acc) * bf((which ? B.l2 : B.l13)[((long)le * 2 + p) * r + j - p * r]);
+    if (lane == 0) t[((long)tk * 8 + k) * ldt + j] = rbf(acc);
+}
+
+// Two paths' sums of one bit row of 2r signs times t (f32, global).
+__device__ __forceinline__ void sign_row2(const u8* row, const float* t, int r, float* s0, float* s1) {
+    int lane = threadIdx.x % WARP;
+    float a0 = 0.f, a1 = 0.f;
+    for (int u = lane; u < 2 * r / 8; u += WARP) {
+        unsigned b = row[u];
+        float4 t0 = *(const float4*)(t + u * 8), t1 = *(const float4*)(t + u * 8 + 4);
+        float ts[8] = {t0.x, t0.y, t0.z, t0.w, t1.x, t1.y, t1.z, t1.w}, a = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++) a += (b >> i) & 1u ? ts[i] : -ts[i];
+        if (u * 8 < r) a0 += a; else a1 += a;
+    }
+    *s0 = warp_sum(a0);
+    *s1 = warp_sum(a1);
+}
+
+extern "C" __global__ void lb_u13_8(const float* t, int ldt, const int* idx, int np, Lb B, int I, float gcap, float ucap,
+                                    float* a) { pdl_start();
+    int k = blockIdx.y, tk = blockIdx.z;
+    int row = blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP;
+    int e = idx[tk * 8 + k];
+    if (e < np || row >= I) return;
+    int le = e - np, r = (int)B.r13, n = 2 * I;
+    const u8* U = B.u13 + (long)le * n * (2 * r / 8);
+    const bf16* hh = B.h13 + (long)le * 2 * n;
+    const float* tr = t + ((long)tk * 8 + k) * ldt;
+    float g0, g1, u0, u1;
+    sign_row2(U + (long)row * (2 * r / 8), tr, r, &g0, &g1);
+    sign_row2(U + (long)(row + I) * (2 * r / 8), tr, r, &u0, &u1);
+    float g = rbf(bf(hh[row]) * g0 + bf(hh[n + row]) * g1), u = rbf(bf(hh[row + I]) * u0 + bf(hh[n + row + I]) * u1);
+    if (threadIdx.x % WARP == 0) a[((long)tk * 8 + k) * I + row] = rbf((tanhf(g / gcap) * gcap) * sigm(g) * (tanhf(u / ucap) * ucap));
+}
+
+extern "C" __global__ void lb_u2_8(const float* t, int ldt, const int* idx, int np, Lb B, float* y8) { pdl_start();
+    int k = blockIdx.y, tk = blockIdx.z;
+    int row = blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP;
+    int e = idx[tk * 8 + k];
+    if (e < np || row >= H) return;
+    int le = e - np, r = (int)B.r2;
+    const bf16* hh = B.h2 + (long)le * 2 * H;
+    float s0, s1;
+    sign_row2(B.u2 + ((long)le * H + row) * (2 * r / 8), t + ((long)tk * 8 + k) * ldt, r, &s0, &s1);
+    if (threadIdx.x % WARP == 0) y8[((long)tk * 8 + k) * H + row] = rbf(bf(hh[row]) * s0 + bf(hh[H + row]) * s1);
+}
+
 // LB experts, second product of w2, unweighted: ypair[pair, row] = sum_p h_p * (U_p . t_p). grid (H / (block/WARP),
 // n), block 256.
 extern "C" __global__ void lb_u2_g(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,

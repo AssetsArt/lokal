@@ -26,7 +26,7 @@ const KERNELS: &[&str] = &[
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
     "attn_prep_b", "attend_b", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
-    "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g",
+    "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
 const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "moe_up_few", "moe_down_few", "q4s_few",
@@ -408,6 +408,23 @@ impl Ops for Nvidia {
         let c = &C;
         let rows = 256 / WARP as usize;
         let ldt = 2 * lb.r13.max(lb.r2) as usize;
+        if t <= 2 && std::env::var_os("LOKAL_P4LB_GROUPED").is_none() {
+            // one reply: each token's 8 experts straight from idx
+            let (tt, ni) = (t as u32, c.inter as i64);
+            self.go("p4_up8", (div(c.inter, rows), 8, tt), 256, 0,
+                    Args::default().p(x).p(idx).i(np as i64).raw(p4_bytes(p)).i(ni).f(c.gate_cap).f(c.up_cap).p(a))?;
+            self.go("lb_v8", (div(2 * lb.r13 as usize, rows), 8, tt), 256, 0,
+                    Args::default().p(x).p(idx).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbt).i(ldt as i64))?;
+            self.go("lb_u13_8", (div(c.inter, rows), 8, tt), 256, 0,
+                    Args::default().p(lbt).i(ldt as i64).p(idx).i(np as i64).raw(lb_bytes(lb)).i(ni).f(c.gate_cap)
+                        .f(c.up_cap).p(a))?;
+            self.go("p4_down8", (div(c.hidden, rows), 8, tt), 256, 0,
+                    Args::default().p(a).p(idx).i(np as i64).raw(p4_bytes(p)).i(ni).p(ypair))?;
+            self.go("lb_v8", (div(2 * lb.r2 as usize, rows), 8, tt), 256, 0,
+                    Args::default().p(a).p(idx).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbt).i(ldt as i64))?;
+            return self.go("lb_u2_8", (div(c.hidden, rows), 8, tt), 256, 0,
+                           Args::default().p(lbt).i(ldt as i64).p(idx).i(np as i64).raw(lb_bytes(lb)).p(ypair));
+        }
         self.go("moe_sort", (1, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(offs).p(pairs))?;
         self.go("p4_up_g", (div(c.inter, rows), n as u32, 1), 256, 0,
                 Args::default().p(x).p(offs).p(pairs).i(np as i64).raw(p4_bytes(p)).i(c.inter as i64).f(c.gate_cap)
