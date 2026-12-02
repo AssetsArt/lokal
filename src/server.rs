@@ -1,8 +1,8 @@
 //! OpenAI-compatible HTTP server: /v1/chat/completions (tools, reasoning, streaming),
-//! /v1/completions, /v1/models, /health. One GPU worker thread; requests queue for it.
+//! /v1/completions, /v1/models, /health. One GPU worker thread writes all active replies together.
 
 use crate::chat::{Format, Kind, Template};
-use crate::engine::{Engine, Params, Stats};
+use crate::engine::{Engine, Params, Seq, Stats};
 use bytes::Bytes;
 use futures_util::stream::StreamExt;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
@@ -360,32 +360,76 @@ async fn handle(sh: &'static Shared, req: Request<Incoming>) -> Result<Response<
     Ok(r)
 }
 
-pub fn serve(mut engine: Engine, template: Template, name: String, host: &str, port: u16, api_key: Option<String>,
-             cors: Option<String>) -> crate::Result<()> {
-    let _ = CORS.set(cors);
-    let (jtx, jrx) = mpsc::channel::<Job>();
-    let tok = engine.tok.clone();
-    let max_ctx = engine.model.max_ctx();
-    std::thread::spawn(move || {
-        for job in jrx {
-            let tx = job.tx.clone();
-            let r = engine.generate(&job.prompt, &job.params, |text| tx.send(Ev::Text(text.to_string())).is_ok());
-            let _ = match r {
-                Ok((_, st)) => {
+/// The GPU thread: admits requests while slots are free (reading each prompt), then writes one token for
+/// every active reply per step (continuous batching).
+/// Prompts of at most this many new tokens join running replies (read one token per step).
+const JOIN_MAX: usize = 32;
+
+fn worker(mut engine: Engine, jobs: mpsc::Receiver<Job>) {
+    let mut active: Vec<(Seq, Job)> = Vec::new();
+    loop {
+        while engine.free_slots() > 0 {
+            let job = if active.is_empty() {
+                match jobs.recv() {
+                    Ok(j) => j,
+                    Err(_) => return,
+                }
+            } else {
+                match jobs.try_recv() {
+                    Ok(j) => j,
+                    Err(_) => break,
+                }
+            };
+            // while other replies are written, a short prompt is read along with them
+            let join = if active.is_empty() { 0 } else { JOIN_MAX };
+            match engine.start(&job.prompt, job.params.clone(), join) {
+                Ok(q) => active.push((q, job)),
+                Err(e) => {
+                    let _ = job.tx.send(Ev::Err(e.to_string()));
+                }
+            }
+        }
+        let mut i = 0;
+        while i < active.len() {
+            let (q, job) = &mut active[i];
+            let (grew, mut finish) = engine.take(q);
+            if grew && job.tx.send(Ev::Text(q.text.clone())).is_err() {
+                finish = Some("stop");
+            }
+            match finish {
+                Some(f) => {
+                    let (q, job) = active.swap_remove(i);
+                    let st = engine.finish(q, f);
                     eprintln!(
                         "request: prompt {} (cached {}) in {:.2}s | {} tokens in {:.2}s ({:.1} tok/s) | {}",
                         st.prompt_tokens, st.cached_tokens, st.prefill_s, st.completion_tokens, st.decode_s,
                         st.completion_tokens as f64 / st.decode_s.max(1e-9), st.finish
                     );
-                    job.tx.send(Ev::Done(st))
+                    let _ = job.tx.send(Ev::Done(st));
                 }
-                Err(e) => {
-                    let _ = engine.reset();
-                    job.tx.send(Ev::Err(e.to_string()))
-                }
-            };
+                None => i += 1,
+            }
         }
-    });
+        if active.is_empty() {
+            continue;
+        }
+        let mut qs: Vec<&mut Seq> = active.iter_mut().map(|(q, _)| q).collect();
+        if let Err(e) = engine.step(&mut qs) {
+            for (q, job) in active.drain(..) {
+                engine.abort(q);
+                let _ = job.tx.send(Ev::Err(e.to_string()));
+            }
+        }
+    }
+}
+
+pub fn serve(engine: Engine, template: Template, name: String, host: &str, port: u16, api_key: Option<String>,
+             cors: Option<String>) -> crate::Result<()> {
+    let _ = CORS.set(cors);
+    let (jtx, jrx) = mpsc::channel::<Job>();
+    let tok = engine.tok.clone();
+    let max_ctx = engine.model.max_ctx();
+    std::thread::spawn(move || worker(engine, jrx));
     let sh: &'static Shared = Box::leak(Box::new(Shared { jobs: jtx, api_key, template, tok, name, max_ctx }));
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let addr: std::net::SocketAddr = format!("{host}:{port}").parse()?;

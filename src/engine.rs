@@ -1,4 +1,8 @@
-//! A loaded model with its conversation cache, and the generation loop.
+//! A loaded model with its conversation slots, and generation: one reply at a time (`generate`), or
+//! several written together (`start`, then `take` / `step` for all of them, then `finish`).
+//!
+//! A short prompt that arrives while other replies are being written can be read one token per step, in
+//! the same steps as their tokens (`start` with `join`), instead of stopping them for its own pass.
 
 use crate::chat::Format;
 use crate::models::{Model, Options};
@@ -32,23 +36,93 @@ pub struct Stats {
     pub finish: &'static str,
 }
 
+/// A conversation slot of the model.
+#[derive(Default)]
+struct Slot {
+    /// tokens whose effects are in the slot's caches, in order
+    ids: Vec<u32>,
+    busy: bool,
+    used: u64,
+}
+
+/// A reply being written.
+pub struct Seq {
+    slot: usize,
+    params: Params,
+    rng: rand::rngs::StdRng,
+    /// the token sampled last, not yet taken
+    next: u32,
+    pub out: Vec<u32>,
+    /// the reply decoded so far (whole characters)
+    pub text: String,
+    /// incremental decoding: out[p0..p1] was decoded last, as the context of the next piece
+    p0: usize,
+    p1: usize,
+    /// prompt tokens still to read, one per step (joined to running replies)
+    pending: Vec<u32>,
+    fed: usize,
+    stats: Stats,
+    t0: Instant,
+    started: Instant,
+}
+
+impl Seq {
+    /// Whether the prompt is read and the reply is being written (`take` applies).
+    pub fn ready(&self) -> bool { self.fed >= self.pending.len() }
+}
+
 pub struct Engine {
     pub model: Box<dyn Model>,
     /// how the model writes its replies
     pub format: Format,
     pub tok: Tokenizer,
-    /// tokens whose effects are in the caches, in order
-    ids: Vec<u32>,
+    slots: Vec<Slot>,
+    clock: u64,
     rng: rand::rngs::StdRng,
 }
 
+/// A token from logits z with temperature / top-k / top-p.
+fn sample(z: &[f32], p: &Params, rng: &mut impl Rng) -> u32 {
+    let mut idx: Vec<u32> = (0..z.len() as u32).collect();
+    let k = if p.top_k > 0 { p.top_k.min(z.len()) } else { 1000.min(z.len()) };
+    idx.select_nth_unstable_by(k - 1, |&a, &b| z[b as usize].total_cmp(&z[a as usize]));
+    idx.truncate(k);
+    idx.sort_by(|&a, &b| z[b as usize].total_cmp(&z[a as usize]));
+    let m = z[idx[0] as usize];
+    let mut probs: Vec<f32> = idx.iter().map(|&i| ((z[i as usize] - m) / p.temperature).exp()).collect();
+    let total: f32 = probs.iter().sum();
+    let mut keep = probs.len();
+    if p.top_p < 1.0 {
+        let mut c = 0.0;
+        for (j, q) in probs.iter().enumerate() {
+            c += q / total;
+            if c >= p.top_p {
+                keep = j + 1;
+                break;
+            }
+        }
+    }
+    probs.truncate(keep);
+    let total: f32 = probs.iter().sum();
+    let mut r = rng.random::<f32>() * total;
+    for (j, q) in probs.iter().enumerate() {
+        r -= q;
+        if r <= 0.0 {
+            return idx[j];
+        }
+    }
+    idx[keep - 1]
+}
+
 impl Engine {
-    pub fn load(dir: &std::path::Path, max_ctx: usize, chunk: usize) -> crate::Result<Self> {
+    /// `slots`: conversations held at once (0 = as many as fit in GPU memory).
+    pub fn load(dir: &std::path::Path, max_ctx: usize, chunk: usize, slots: usize) -> crate::Result<Self> {
         let arch = crate::models::arch(dir)?;
         let gpu = crate::backend::open()?;
-        let model = (arch.load)(dir, &gpu, &Options { ctx: max_ctx, chunk })?;
+        let model = (arch.load)(dir, &gpu, &Options { ctx: max_ctx, chunk, slots })?;
         let tok = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
-        Ok(Self { model, format: arch.format, tok, ids: Vec::new(), rng: rand::rngs::StdRng::from_os_rng() })
+        let slots = (0..model.slots()).map(|_| Slot::default()).collect();
+        Ok(Self { model, format: arch.format, tok, slots, clock: 0, rng: rand::rngs::StdRng::from_os_rng() })
     }
 
     pub fn encode(&self, text: &str) -> crate::Result<Vec<u32>> {
@@ -57,104 +131,225 @@ impl Engine {
 
     pub fn decode(&self, ids: &[u32]) -> String { self.tok.decode(ids, false).unwrap_or_default() }
 
-    pub fn reset(&mut self) -> crate::Result<()> {
-        self.ids.clear();
-        self.model.reset()
+    /// Forgets every slot's conversation (the next prompts are read from the start).
+    pub fn reset(&mut self) {
+        for s in &mut self.slots {
+            s.ids.clear();
+        }
     }
 
-    /// Reads the prompt (reusing the cache when the prompt extends what it holds); returns the cached count.
+    pub fn free_slots(&self) -> usize { self.slots.iter().filter(|s| !s.busy).count() }
+
+    /// A free slot for `prompt`: the one whose conversation `prompt` extends the most (its cache is reused),
+    /// else the one used longest ago (cleared). Returns (slot, cached tokens).
+    fn acquire(&mut self, prompt: &[u32]) -> crate::Result<(usize, usize)> {
+        let reuse = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.busy && !s.ids.is_empty() && prompt.len() > s.ids.len() && prompt[..s.ids.len()] == s.ids[..])
+            .max_by_key(|(_, s)| s.ids.len())
+            .map(|(i, _)| i);
+        let (i, cached) = match reuse {
+            Some(i) => (i, self.slots[i].ids.len()),
+            None => {
+                let i = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.busy)
+                    .min_by_key(|(_, s)| s.used)
+                    .map(|(i, _)| i)
+                    .ok_or("all conversation slots are busy")?;
+                self.slots[i].ids.clear();
+                self.model.reset(i)?;
+                (i, 0)
+            }
+        };
+        self.clock += 1;
+        let s = &mut self.slots[i];
+        s.busy = true;
+        s.used = self.clock;
+        Ok((i, cached))
+    }
+
+    /// Reads `prompt` into a slot (reusing what it holds); its last logits are row 0. Returns (slot, cached).
+    fn read_into(&mut self, prompt: &[u32]) -> crate::Result<(usize, usize)> {
+        let (slot, cached) = self.acquire(prompt)?;
+        if let Err(e) = self.model.prefill(slot, &prompt[cached..], cached) {
+            self.release(slot, false);
+            return Err(e);
+        }
+        self.slots[slot].ids = prompt.to_vec();
+        Ok((slot, cached))
+    }
+
+    fn release(&mut self, slot: usize, keep: bool) {
+        let s = &mut self.slots[slot];
+        s.busy = false;
+        if !keep {
+            s.ids.clear();
+        }
+    }
+
+    /// Reads a prompt only (speed measurement); returns the cached count.
     pub fn read(&mut self, prompt: &[u32]) -> crate::Result<usize> {
-        let reuse = !self.ids.is_empty() && prompt.len() > self.ids.len() && prompt[..self.ids.len()] == self.ids[..];
-        if !reuse {
-            self.reset()?;
-        }
-        let start = self.ids.len();
-        self.model.prefill(&prompt[start..], start)?;
-        self.ids = prompt.to_vec();
-        Ok(start)
+        let (slot, cached) = self.read_into(prompt)?;
+        self.release(slot, true);
+        Ok(cached)
     }
 
-    fn sample(&mut self, p: &Params) -> crate::Result<u32> {
-        if p.temperature <= 0.0 {
-            return self.model.argmax();
+    /// Starts a reply: reads the prompt and samples the first token. `join` > 0: when the prompt has at most
+    /// that many tokens not cached, it is read one token per step with the other replies instead.
+    pub fn start(&mut self, prompt: &[u32], params: Params, join: usize) -> crate::Result<Seq> {
+        let t0 = Instant::now();
+        let rng = match params.seed {
+            Some(seed) => rand::rngs::StdRng::seed_from_u64(seed),
+            None => rand::rngs::StdRng::from_rng(&mut self.rng),
+        };
+        if join > 0 {
+            let (slot, cached) = self.acquire(prompt)?;
+            if prompt.len() - cached <= join {
+                self.slots[slot].ids = prompt[..cached].to_vec();
+                let stats = Stats { prompt_tokens: prompt.len(), cached_tokens: cached, ..Default::default() };
+                return Ok(Seq { slot, params, rng, next: 0, out: Vec::new(), text: String::new(), p0: 0, p1: 0,
+                                pending: prompt[cached..].to_vec(), fed: 0, stats, t0, started: t0 });
+            }
+            // a longer prompt: read it now
+            if let Err(e) = self.model.prefill(slot, &prompt[cached..], cached) {
+                self.release(slot, false);
+                return Err(e);
+            }
+            self.slots[slot].ids = prompt.to_vec();
+            return self.begin(slot, cached, prompt.len(), params, rng, t0);
         }
-        let z = self.model.logits()?;
-        let mut idx: Vec<u32> = (0..z.len() as u32).collect();
-        let k = if p.top_k > 0 { p.top_k.min(z.len()) } else { 1000.min(z.len()) };
-        idx.select_nth_unstable_by(k - 1, |&a, &b| z[b as usize].total_cmp(&z[a as usize]));
-        idx.truncate(k);
-        idx.sort_by(|&a, &b| z[b as usize].total_cmp(&z[a as usize]));
-        let m = z[idx[0] as usize];
-        let mut probs: Vec<f32> = idx.iter().map(|&i| ((z[i as usize] - m) / p.temperature).exp()).collect();
-        let total: f32 = probs.iter().sum();
-        let mut keep = probs.len();
-        if p.top_p < 1.0 {
-            let mut c = 0.0;
-            for (j, q) in probs.iter().enumerate() {
-                c += q / total;
-                if c >= p.top_p {
-                    keep = j + 1;
-                    break;
+        let (slot, cached) = self.read_into(prompt)?;
+        self.begin(slot, cached, prompt.len(), params, rng, t0)
+    }
+
+    /// The reply after its prompt is read (logits in row 0): samples the first token.
+    fn begin(&mut self, slot: usize, cached: usize, prompt_tokens: usize, params: Params, mut rng: rand::rngs::StdRng,
+             t0: Instant) -> crate::Result<Seq> {
+        let next = if params.temperature <= 0.0 {
+            self.model.argmax(1).map(|v| v[0])
+        } else {
+            self.model.logits(0).map(|z| sample(&z, &params, &mut rng))
+        };
+        let next = match next {
+            Ok(n) => n,
+            Err(e) => {
+                self.release(slot, false);
+                return Err(e);
+            }
+        };
+        let stats = Stats { prompt_tokens, cached_tokens: cached, prefill_s: t0.elapsed().as_secs_f64(), ..Default::default() };
+        Ok(Seq { slot, params, rng, next, out: Vec::new(), text: String::new(), p0: 0, p1: 0, pending: Vec::new(), fed: 0,
+                 stats, t0, started: Instant::now() })
+    }
+
+    /// Takes the sampled token into the reply. Returns whether the text grew, and the finish reason when the
+    /// reply is complete (then call `finish`, not `step`).
+    pub fn take(&mut self, q: &mut Seq) -> (bool, Option<&'static str>) {
+        if !q.ready() {
+            return (false, None);
+        }
+        if q.next == self.model.eos() {
+            return (false, Some("stop"));
+        }
+        q.out.push(q.next);
+        // decode only the new tokens, after the last piece as context; an unfinished character waits
+        let prev = self.decode(&q.out[q.p0..q.p1]);
+        let cur = self.decode(&q.out[q.p0..]);
+        let grew = match cur.strip_prefix(prev.as_str()) {
+            Some(new) if !new.is_empty() && !new.ends_with('\u{FFFD}') => {
+                q.text.push_str(new);
+                q.p0 = q.p1;
+                q.p1 = q.out.len();
+                true
+            }
+            Some(_) => false,
+            None => {
+                // the context changed how earlier tokens decode: decode the reply again
+                let all = self.decode(&q.out);
+                let grew = all.len() > q.text.len() && !all.ends_with('\u{FFFD}');
+                if grew {
+                    q.text = all;
+                    q.p0 = q.out.len().saturating_sub(1);
+                    q.p1 = q.out.len();
+                }
+                grew
+            }
+        };
+        let stop = q.params.stop.iter().any(|s| !s.is_empty() && q.text.ends_with(s.as_str()));
+        let pos = self.slots[q.slot].ids.len();
+        let finish = if stop {
+            Some("stop")
+        } else if q.out.len() >= q.params.max_tokens || pos + 1 >= self.model.max_ctx() {
+            Some("length")
+        } else {
+            None
+        };
+        (grew, finish)
+    }
+
+    /// Writes one token for each reply (their taken tokens) and samples the next ones.
+    pub fn step(&mut self, qs: &mut [&mut Seq]) -> crate::Result<()> {
+        // a reply still reading its prompt gives its next prompt token
+        let tok = |q: &Seq| if q.ready() { q.next } else { q.pending[q.fed] };
+        let rows: Vec<(usize, u32, usize)> = qs.iter().map(|q| (q.slot, tok(q), self.slots[q.slot].ids.len())).collect();
+        self.model.step(&rows)?;
+        for q in qs.iter_mut() {
+            let t = tok(q);
+            self.slots[q.slot].ids.push(t);
+            if !q.ready() {
+                q.fed += 1;
+                if q.ready() {
+                    q.stats.prefill_s = q.t0.elapsed().as_secs_f64();
+                    q.started = Instant::now();
                 }
             }
         }
-        probs.truncate(keep);
-        let total: f32 = probs.iter().sum();
-        let mut r = self.rng.random::<f32>() * total;
-        for (j, q) in probs.iter().enumerate() {
-            r -= q;
-            if r <= 0.0 {
-                return Ok(idx[j]);
+        let greedy = if qs.iter().any(|q| q.ready() && q.params.temperature <= 0.0) { self.model.argmax(qs.len())? } else { Vec::new() };
+        for (row, q) in qs.iter_mut().enumerate() {
+            if !q.ready() {
+                continue;
             }
+            q.next = if q.params.temperature <= 0.0 {
+                greedy[row]
+            } else {
+                let z = self.model.logits(row)?;
+                sample(&z, &q.params, &mut q.rng)
+            };
         }
-        Ok(idx[keep - 1])
+        Ok(())
     }
 
-    /// Generates after `prompt`. `on_text(delta_tokens_text_so_far)` is called with the full decoded
-    /// reply after each token; returning false stops. Returns the reply tokens and stats.
+    /// Ends a reply; its slot keeps the conversation for a request that continues it.
+    pub fn finish(&mut self, q: Seq, finish: &'static str) -> Stats {
+        self.release(q.slot, true);
+        Stats { completion_tokens: q.out.len(), decode_s: q.started.elapsed().as_secs_f64(), finish, ..q.stats }
+    }
+
+    /// Ends a reply after an error; its slot is cleared.
+    pub fn abort(&mut self, q: Seq) { self.release(q.slot, false); }
+
+    /// One reply on its own. `on_text(text so far)` is called as the reply grows; returning false stops.
     pub fn generate(&mut self, prompt: &[u32], p: &Params, mut on_text: impl FnMut(&str) -> bool)
                     -> crate::Result<(Vec<u32>, Stats)> {
-        if let Some(seed) = p.seed {
-            self.rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut q = self.start(prompt, p.clone(), 0)?;
+        loop {
+            let (grew, mut finish) = self.take(&mut q);
+            if grew && !on_text(&q.text) {
+                finish = Some("stop");
+            }
+            if let Some(f) = finish {
+                let out = q.out.clone();
+                return Ok((out, self.finish(q, f)));
+            }
+            if let Err(e) = self.step(&mut [&mut q]) {
+                self.abort(q);
+                return Err(e);
+            }
         }
-        let t0 = Instant::now();
-        let cached = self.read(prompt)?;
-        let t1 = Instant::now();
-        let mut out = Vec::new();
-        let mut finish = "length";
-        for _ in 0..p.max_tokens {
-            let t = self.sample(p)?;
-            if t == self.model.eos() {
-                finish = "stop";
-                break;
-            }
-            out.push(t);
-            let text = self.decode(&out);
-            // an unfinished UTF-8 character decodes as U+FFFD; wait for the next token
-            if !text.ends_with('\u{FFFD}') && !on_text(&text) {
-                finish = "stop";
-                break;
-            }
-            if p.stop.iter().any(|s| !s.is_empty() && text.ends_with(s.as_str())) {
-                finish = "stop";
-                break;
-            }
-            let pos = self.ids.len();
-            if pos + 1 >= self.model.max_ctx() {
-                finish = "length";
-                break;
-            }
-            self.model.step(t, pos)?;
-            self.ids.push(t);
-        }
-        let stats = Stats {
-            prompt_tokens: prompt.len(),
-            cached_tokens: cached,
-            completion_tokens: out.len(),
-            prefill_s: (t1 - t0).as_secs_f64(),
-            decode_s: t1.elapsed().as_secs_f64(),
-            finish,
-        };
-        Ok((out, stats))
     }
 }

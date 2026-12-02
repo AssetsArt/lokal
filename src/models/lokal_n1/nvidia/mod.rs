@@ -11,23 +11,46 @@ const SRC: &str = include_str!("kernels.cu");
 const WARP: u32 = 32;
 /// From this many tokens on, matrices run on tensor cores (sm_80+).
 const MMA_MIN: usize = 16;
+/// K parts of q4seg_split.
+/// Most K splits of the few-token dense matrices (the model's partial-sum scratch holds this many).
+pub const MAX_SPLITS: usize = 8;
+/// Blocks the splits aim for (0: no split unless LOKAL_SPLITS).
+const SPLIT_TARGET: usize = 0;
 
 const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
+    "attn_prep_b", "attend_b", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
-const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile"];
+const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "moe_up_few", "moe_down_few", "q4s_few",
+                             "q4s_few16", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2"];
 
 pub struct Nvidia {
     gpu: Arc<Cuda>,
     ks: Kernels,
+    /// dynamic shared memory of the few-token kernels (few_smem_size)
+    few_smem: u32,
+    /// tile counters of the split few-token matrices (each resets its own after use)
+    cnt: Ptr,
 }
+
+/// Tile counters held for the split few-token matrices.
+const COUNTERS: usize = 1 << 16;
 
 impl Nvidia {
     pub fn new(gpu: Arc<Cuda>) -> crate::Result<Self> {
-        let ks = gpu.kernels("lokal_n1", SRC, KERNELS, BIG_SMEM)?;
-        Ok(Self { gpu, ks })
+        let src = format!("#define DENSE_KH {}\n#define MOE_KH {}\n{SRC}", dense_kh(), moe_kh());
+        let ks = gpu.kernels("lokal_n1", &src, KERNELS, BIG_SMEM)?;
+        use crate::backend::Device;
+        let cnt = gpu.alloc(COUNTERS * 4)?;
+        gpu.zero(cnt, COUNTERS * 4)?;
+        gpu.launch(&ks, "few_smem_size", (1, 1, 1), 1, 0, Args::default().p(cnt))?;
+        let mut b = [0u8; 4];
+        gpu.read(cnt, &mut b)?;
+        gpu.zero(cnt, 4)?;
+        let few_smem = u32::from_ne_bytes(b);
+        Ok(Self { gpu, ks, few_smem, cnt })
     }
 
     fn go(&self, k: &'static str, grid: (u32, u32, u32), block: u32, smem: u32, args: Args) -> crate::Result<()> {
@@ -53,6 +76,64 @@ fn div(a: usize, b: usize) -> u32 { a.div_ceil(b) as u32 }
 /// Rows per warp for one token: as many as keep at least ~200 blocks of 8 warps (one wave on big GPUs).
 fn rows_per_warp(n: usize) -> usize {
     [4, 2].into_iter().find(|&r| n / (8 * r) >= 200).unwrap_or(1)
+}
+
+/// The kernels' AttnPrep struct.
+fn attn_prep_bytes(a: &AttnPrep) -> Vec<u8> {
+    let mut b = Vec::new();
+    for v in [a.qraw, a.rraw, a.q_scale, a.r_scale, a.kraw, a.vraw, a.kw, a.vw, a.kdyn, a.vdyn, a.ck, a.cv, a.kc,
+              a.vc, a.q, a.r, a.pos] {
+        b.extend_from_slice(&v.to_ne_bytes());
+    }
+    b.extend_from_slice(&(a.ring as i32).to_ne_bytes());
+    b.extend_from_slice(&(a.full as i32).to_ne_bytes());
+    for f in [C.qk_clip, C.rel_clip, C.log_alpha, C.log_floor] {
+        b.extend_from_slice(&f.to_ne_bytes());
+    }
+    b
+}
+
+/// Warp groups (of 4) per block of the few-token dense matrices and experts (LOKAL_DENSE_KH, LOKAL_MOE_KH).
+fn dense_kh() -> u32 { env_kh("LOKAL_DENSE_KH", 1) }
+fn moe_kh() -> u32 { env_kh("LOKAL_MOE_KH", 1) }
+fn env_kh(var: &str, default: u32) -> u32 {
+    std::env::var(var).ok().and_then(|v| v.parse().ok()).filter(|v| *v == 1 || *v == 2).unwrap_or(default)
+}
+
+/// K splits of a few-token dense matrix with `blocks` tiles: enough for about two blocks per SM, dividing K
+/// into 64-value steps (LOKAL_SPLITS: a fixed count instead).
+fn splits(k: usize, blocks: usize) -> usize {
+    let want = match std::env::var("LOKAL_SPLITS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(v) => v.clamp(1, MAX_SPLITS),
+        // measured: splitting is slower than one pass for these sizes (G4, 8-32 conversations)
+        None if SPLIT_TARGET == 0 => 1,
+        None => (SPLIT_TARGET + blocks - 1) / blocks.max(1),
+    };
+    (1..=want.min(MAX_SPLITS)).rev().find(|s| (k / 64) % s == 0).unwrap_or(1)
+}
+
+/// The dense few-token kernel (LOKAL_FEW_OLD=1: the earlier one).
+fn few_dense() -> &'static str {
+    if std::env::var_os("LOKAL_FEW_OLD").is_some() { "q4s_mma16" } else { "q4s_few" }
+}
+
+/// The kernels' Segs struct with blocks counted in `tile`-row tiles.
+fn segs_bytes(segs: &[Seg], tile: usize) -> (Vec<u8>, u32) {
+    let mut b = Vec::new();
+    let mut total = 0u32;
+    for i in 0..8 {
+        let sg = segs.get(i).copied().unwrap_or(Seg { codes: 0, scale: 0, x: 0, y: 0, n: 0 });
+        let blocks = div(sg.n, tile);
+        total += blocks;
+        for v in [sg.codes, sg.scale, sg.x, sg.y] {
+            b.extend_from_slice(&v.to_ne_bytes());
+        }
+        b.extend_from_slice(&(sg.n as i32).to_ne_bytes());
+        b.extend_from_slice(&(blocks as i32).to_ne_bytes());
+    }
+    b.extend_from_slice(&(segs.len() as i32).to_ne_bytes());
+    b.extend_from_slice(&0i32.to_ne_bytes()); // struct padding to 8 bytes
+    (b, total)
 }
 
 impl Ops for Nvidia {
@@ -85,8 +166,11 @@ impl Ops for Nvidia {
         let rows = 256 / WARP as usize;
         let n = g.len() as u32;
         self.go("gate_z", (div(64, rows), n, t as u32), 256, 0, Args::default().raw(b.clone()).i(t as i64))?;
+        let h = C.hidden;
+        if t >= 4 && std::env::var_os("LOKAL_GATE_OLD").is_none() {
+            return self.go("gate_out32", (div(h, 32), n, div(t, 8)), 256, 0, Args::default().raw(b).i(t as i64));
+        }
         if t >= MMA_MIN {
-            let h = C.hidden;
             return self.go("gate_out8", (div(h, rows), n, div(t, 8)), 256, 0, Args::default().raw(b).i(t as i64));
         }
         self.go("gate_out", (div(C.hidden, rows), n, t as u32), 256, 0, Args::default().raw(b).i(t as i64))
@@ -147,17 +231,7 @@ impl Ops for Nvidia {
     }
 
     fn attn_prep(&self, a: &AttnPrep, t: usize) -> crate::Result<()> {
-        let c = &C;
-        let mut b = Vec::new();
-        for v in [a.qraw, a.rraw, a.q_scale, a.r_scale, a.kraw, a.vraw, a.kw, a.vw, a.kdyn, a.vdyn, a.ck, a.cv, a.kc,
-                  a.vc, a.q, a.r, a.pos] {
-            b.extend_from_slice(&v.to_ne_bytes());
-        }
-        b.extend_from_slice(&(a.ring as i32).to_ne_bytes());
-        b.extend_from_slice(&(a.full as i32).to_ne_bytes());
-        for f in [c.qk_clip, c.rel_clip, c.log_alpha, c.log_floor] {
-            b.extend_from_slice(&f.to_ne_bytes());
-        }
+        let b = attn_prep_bytes(a);
         if t >= MMA_MIN {
             self.go("attn_prep_par", (24 + 16, t as u32, 1), 128, 0, Args::default().raw(b).i(t as i64))?;
             self.go("conv_state", (div(1024, 128), 1, 1), 128, 0, Args::default().p(a.kraw).p(a.ck).i(t as i64).i(1024))?;
@@ -264,11 +338,21 @@ impl Ops for Nvidia {
     }
 
     fn moe_grouped(&self, x: Ptr, idx: Ptr, wt: Ptr, n: usize, np: usize, p: Part, e: Part, offs: Ptr, pairs: Ptr,
-                   a: Ptr, ypair: Ptr, out: Ptr, t: usize) -> crate::Result<()> {
+                   a: Ptr, ypair: Ptr, out: Ptr, t: usize, few: bool) -> crate::Result<()> {
         let c = &C;
         let rows = 256 / WARP as usize;
         self.go("moe_sort", (1, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(offs).p(pairs))?;
-        if t >= MMA_MIN {
+        if few && std::env::var_os("LOKAL_FEW_D").is_some() {
+            self.go("moe_up_d", (div(c.inter, 2 * rows), n as u32, 1), 256, 0,
+                    Args::default().p(x).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(a))?;
+            self.go("moe_down_d", (div(c.hidden, 8 * rows), n as u32, 1), 256, 0,
+                    Args::default().p(a).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))?;
+        } else if few {
+            self.go("moe_up_mma16", (div(c.inter, 32), n as u32, 1), 128, 0,
+                    Args::default().p(x).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(a))?;
+            self.go("moe_down_mma16", (div(c.hidden, 64), n as u32, 1), 128, 0,
+                    Args::default().p(a).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))?;
+        } else if t >= MMA_MIN {
             self.go("moe_up_mma", (div(c.inter, 32), n as u32, 1), 128, 0,
                     Args::default().p(x).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(a))?;
             self.go("moe_down_mma", (div(c.hidden, 64), n as u32, 1), 128, 0,
@@ -279,10 +363,92 @@ impl Ops for Nvidia {
             self.go("moe_down_g", (div(c.hidden, rows), n as u32, 1), 256, 0,
                     Args::default().p(a).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))?;
         }
+        if out == 0 {
+            return Ok(());
+        }
         self.go("moe_sum", (div(c.hidden, 256), t as u32, 1), 256, 0, Args::default().p(ypair).p(wt).p(out))
     }
 
-    fn argmax(&self, z: Ptr, n: usize, out: Ptr) -> crate::Result<()> {
-        self.go("argmax", (1, 1, 1), 1024, 0, Args::default().p(z).i(n as i64).p(out))
+    fn argmax(&self, z: Ptr, n: usize, out: Ptr, rows: usize) -> crate::Result<()> {
+        self.go("argmax", (rows as u32, 1, 1), 1024, 0, Args::default().p(z).i(n as i64).p(out))
+    }
+
+    fn q4seg_split(&self, segs: &[Seg], k: usize, part: Ptr, t: usize, xh: bool) -> crate::Result<()> {
+        assert!(!segs.is_empty() && segs.len() <= 8);
+        let (b, tiles) = segs_bytes(segs, 64);
+        // bf16 inputs: 32 tokens per block when there are more than 16
+        let (kernel, per) = if !xh { (few_dense(), 16) } else if t > 16 { ("q4s_fewh2", 32) } else { ("q4s_fewh", 16) };
+        let blocks = tiles as usize * div(t, per) as usize;
+        let splits = splits(k, blocks);
+        assert!(blocks <= COUNTERS && splits <= MAX_SPLITS);
+        let ntot: usize = segs.iter().map(|s| s.n).sum();
+        self.go(kernel, (tiles, div(t, per), splits as u32), 128 * dense_kh(), self.few_smem,
+                Args::default().raw(b).i(t as i64).i(k as i64).p(part).i(ntot as i64).i(0).f(0.0).p(self.cnt))
+    }
+
+    fn q4_few(&self, seg: Seg, k: usize, group: usize, mode: i32, cap: f32, t: usize, xh: Ptr) -> crate::Result<()> {
+        let mut seg = seg;
+        let (kernel, per) = if group == 16 && xh != 0 && k == C.hidden {
+            // the head: its input in bf16 fragment order, 32 tokens per block when there are more than 16
+            self.go("to_perm4", (div(k, 256), t as u32, 1), 256, 0, Args::default().p(seg.x).p(xh))?;
+            seg.x = xh;
+            if t > 16 { ("q4s_few16h2", 32) } else { ("q4s_few16h", 16) }
+        } else if group == 16 {
+            ("q4s_few16", 16)
+        } else {
+            (few_dense(), 16)
+        };
+        let (b, tiles) = segs_bytes(&[seg], 64);
+        self.go(kernel, (tiles, div(t, per), 1), 128 * dense_kh(), self.few_smem,
+                Args::default().raw(b).i(t as i64).i(k as i64).p(0).i(seg.n as i64).i(mode as i64).f(cap).p(self.cnt))
+    }
+
+    fn rms3h(&self, n: &[(Ptr, Ptr, Ptr, Ptr)], t: usize) -> crate::Result<()> {
+        assert!(!n.is_empty() && n.len() <= 3);
+        let mut b = Vec::new();
+        for f in 0..4 {
+            for i in 0..3 {
+                let v = n.get(i).map(|x| [x.0, x.1, x.2, x.3][f]).unwrap_or(0);
+                b.extend_from_slice(&v.to_ne_bytes());
+            }
+        }
+        self.go("rms3p", (t as u32, n.len() as u32, 1), 768, 0, Args::default().raw(b))
+    }
+
+    fn moe_batch(&self, x: Ptr, xh: Ptr, idx: Ptr, n: usize, np: usize, p: Part, e: Part, offs: Ptr, pairs: Ptr,
+                 ah: Ptr, ypair: Ptr, t: usize) -> crate::Result<()> {
+        let c = &C;
+        let x16 = xh + (t * c.hidden * 2) as u64;
+        self.go("moe_sort", (1, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(offs).p(pairs))?;
+        self.go("to_perm", (div(c.hidden, 256), t as u32, 1), 256, 0, Args::default().p(x).p(xh).p(x16))?;
+        self.go("moe_up_few", (div(c.inter, 32), n as u32, 1), 128 * moe_kh(), self.few_smem,
+                Args::default().p(xh).p(x16).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(ah))?;
+        self.go("moe_down_few", (div(c.hidden, 64), n as u32, 1), 128 * moe_kh(), self.few_smem,
+                Args::default().p(ah).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))
+    }
+
+    fn attn_prep_b(&self, a: &AttnPrep, slots: Ptr, posb: Ptr, kvs: usize, sts: usize, rows: usize) -> crate::Result<()> {
+        self.go("attn_prep_b", (24 + 16, rows as u32, 1), 128, 0,
+                Args::default().raw(attn_prep_bytes(a)).p(slots).p(posb).i(kvs as i64).i(sts as i64))
+    }
+
+    fn attend_b(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, slots: Ptr,
+                posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, rows: usize) -> crate::Result<()> {
+        // several conversations: one block per key/value head and row (LOKAL_ATTN_OLD=1: per query head)
+        if rows >= 16 && std::env::var_os("LOKAL_ATTN_OLD").is_none() {
+            return self.go("attend_g", (8, rows as u32, 1), 256, 0,
+                           Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(slots).p(posb)
+                               .i(kvs as i64).i(ring as i64).i(sliding as i64).p(out).p(outh));
+        }
+        let threads = if rows <= 4 { 1024 } else { 256 };
+        self.go("attend_b", (24, rows as u32, 1), threads, 0,
+                Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(slots).p(posb).i(kvs as i64)
+                    .i(ring as i64).i(sliding as i64).p(out).p(outh))
+    }
+
+    fn sconv_b(&self, x: Ptr, w: Ptr, state: Ptr, slots: Ptr, sts: usize, out: Ptr, rows: usize, c: usize, round: bool,
+               add: Ptr, wt: Ptr) -> crate::Result<()> {
+        self.go("sconv_b", (div(c, 128), rows as u32, 1), 128, 0,
+                Args::default().p(x).p(w).p(state).p(slots).i(sts as i64).p(out).i(c as i64).i(round as i64).p(add).p(wt))
     }
 }

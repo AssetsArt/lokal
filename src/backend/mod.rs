@@ -31,6 +31,9 @@ pub trait Device: Send + Sync {
     fn begin_record(&self) -> crate::Result<()>;
     fn end_record(&self) -> crate::Result<usize>;
     fn replay(&self, id: usize) -> crate::Result<()>;
+
+    /// LOKAL_PROFILE: forget the kernel times so far (the report covers what follows).
+    fn profile_reset(&self) {}
 }
 
 /// The GPU found, by platform: a model picks its kernels for it (`models::<name>::ops`).

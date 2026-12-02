@@ -40,6 +40,7 @@ Options:
       --host H           server address [127.0.0.1]
       --port N           server port [8000]
       --name NAME        model name the server reports [the -m value]
+      --parallel N       server: replies written at once, each with its own cache [as many as fit, up to 32]
       --api-key KEY      server: require the header Authorization: Bearer KEY (default: LOKAL_API_KEY, else none)
       --cors ORIGIN      server: allow browser pages from ORIGIN (e.g. http://localhost:3000, or *)
       --bash             chat: give the model a bash tool (every command asks y/N first)
@@ -52,6 +53,7 @@ struct Args {
     model: String,
     ctx: usize,
     chunk: usize,
+    parallel: usize,
     effort: String,
     params: Params,
     host: String,
@@ -71,6 +73,7 @@ fn args() -> Result<Args> {
         model: String::new(),
         ctx: 32768,
         chunk: 1024,
+        parallel: 0,
         effort: "0.7".into(),
         params: Params::default(),
         host: "127.0.0.1".into(),
@@ -98,6 +101,7 @@ fn args() -> Result<Args> {
             "-m" | "--model" => a.model = v()?,
             "--ctx" => a.ctx = v()?.parse()?,
             "--chunk" => a.chunk = v()?.parse()?,
+            "--parallel" => a.parallel = v()?.parse()?,
             "--effort" => a.effort = v()?,
             "-t" | "--temp" => a.params.temperature = v()?.parse()?,
             "--top-p" => a.params.top_p = v()?.parse()?,
@@ -131,17 +135,24 @@ fn args() -> Result<Args> {
 fn load(a: &Args) -> Result<(Engine, chat::Template)> {
     let t = Instant::now();
     let dir = hub::resolve(&a.model)?;
-    let e = Engine::load(&dir, a.ctx, a.chunk)?;
+    // the server writes several replies at once; the other commands one
+    let slots = match a.cmd.as_str() {
+        "serve" => a.parallel,
+        "check" => a.parallel.max(4),
+        _ => a.parallel.max(1),
+    };
+    let e = Engine::load(&dir, a.ctx, a.chunk, slots)?;
     let tpl = chat::Template::load(&dir, e.format)?;
     let (free, total) = e.model.device().free_memory();
     eprintln!(
-        "\x1b[2m{} on {} | loaded in {:.1}s | GPU memory used {:.1} of {:.1} GB | context {}\x1b[0m",
+        "\x1b[2m{} on {} | loaded in {:.1}s | GPU memory used {:.1} of {:.1} GB | context {} | {} at once\x1b[0m",
         a.model,
         e.model.device().describe(),
         t.elapsed().as_secs_f64(),
         (total - free) as f64 / 1e9,
         total as f64 / 1e9,
-        a.ctx
+        a.ctx,
+        e.model.slots()
     );
     Ok((e, tpl))
 }
@@ -229,7 +240,7 @@ fn chat_loop(a: Args) -> Result<()> {
             "/quit" | "/exit" => return Ok(()),
             "/reset" => {
                 msgs = base.clone();
-                e.reset()?;
+                e.reset();
                 println!("{DIM}new conversation{RST}");
                 continue;
             }
@@ -323,14 +334,16 @@ fn bench(a: Args) -> Result<()> {
     p.temperature = 0.0;
     p.max_tokens = if a.params.max_tokens == 8192 { 256 } else { a.params.max_tokens };
     let filler = "The quick brown fox jumps over the lazy dog. ".repeat(400);
-    for &n in &[128usize, 1024, 4096] {
+    // LOKAL_BENCH_BATCH=1 with --parallel N: only the replies written together (for profiles)
+    let sizes: &[usize] = if std::env::var_os("LOKAL_BENCH_BATCH").is_some() { &[] } else { &[128, 1024, 4096] };
+    for &n in sizes {
         let ids: Vec<u32> = e.encode(&filler)?.into_iter().take(n).collect();
-        e.reset()?;
+        e.reset();
         let t = Instant::now();
         e.read(&ids)?;
         e.model.device().sync()?;
         let pf = t.elapsed().as_secs_f64();
-        e.reset()?;
+        e.reset();
         let (out, st) = e.generate(&ids[..n.min(128)], &p, |_| true)?;
         println!(
             "prompt {n:5} tokens: read {:7.0} tok/s | write {} tokens at {:6.1} tok/s",
@@ -338,6 +351,33 @@ fn bench(a: Args) -> Result<()> {
             out.len(),
             st.completion_tokens as f64 / st.decode_s.max(1e-9)
         );
+    }
+    // several replies written together (--parallel N)
+    let n = e.model.slots();
+    if n > 1 {
+        let ids: Vec<u32> = e.encode(&filler)?.into_iter().take(128).collect();
+        e.reset();
+        let mut qs = Vec::new();
+        for i in 0..n {
+            let mut pi = ids.clone();
+            pi.push(i as u32 + 1000);
+            qs.push(e.start(&pi, p.clone(), 0)?);
+        }
+        e.model.device().sync()?;
+        e.model.device().profile_reset();
+        let t = Instant::now();
+        let mut steps = 0;
+        for _ in 0..p.max_tokens {
+            for q in qs.iter_mut() {
+                e.take(q);
+            }
+            let mut live: Vec<&mut engine::Seq> = qs.iter_mut().collect();
+            e.step(&mut live)?;
+            steps += 1;
+        }
+        e.model.device().sync()?;
+        let s = t.elapsed().as_secs_f64();
+        println!("{n} replies together: {steps} steps in {s:.2}s | {:.1} tok/s in all ({:.1} ms per step)", (n * steps) as f64 / s, s * 1e3 / steps as f64);
     }
     Ok(())
 }
@@ -351,11 +391,12 @@ fn check(a: Args) -> Result<()> {
         let ids: Vec<u32> = c["prompt_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
         let name = c["name"].as_str().unwrap_or("?");
         if let Some(lp) = c.get("prompt_logprobs").and_then(|v| v.as_array()) {
-            e.reset()?;
+            e.reset();
+            e.model.reset(0)?;
             let (mut diffs, mut top1, mut nll_me, mut nll_ref) = (Vec::new(), 0, 0.0, 0.0);
             for i in 1..ids.len() {
-                e.model.prefill(&ids[i - 1..i], i - 1)?;
-                let z = e.model.logits()?;
+                e.model.prefill(0, &ids[i - 1..i], i - 1)?;
+                let z = e.model.logits(0)?;
                 let m = z.iter().cloned().fold(f32::MIN, f32::max);
                 let lse = m + z.iter().map(|x| (x - m).exp()).sum::<f32>().ln();
                 let mine = z[ids[i] as usize] - lse;
@@ -376,7 +417,7 @@ fn check(a: Args) -> Result<()> {
                 diffs.iter().cloned().fold(0.0, f32::max), diffs.len(), nll_me / n, nll_ref / n
             );
         } else if let Some(want) = c.get("greedy_text").and_then(|v| v.as_str()) {
-            e.reset()?;
+            e.reset();
             let mut p = a.params.clone();
             p.temperature = 0.0;
             p.max_tokens = c["greedy_tokens"].as_array().map(|v| v.len()).unwrap_or(64);
@@ -388,6 +429,56 @@ fn check(a: Args) -> Result<()> {
             println!("   lokal: {:?}", got.chars().take(200).collect::<String>());
             println!("   ref  : {:?}", want.chars().take(200).collect::<String>());
         }
+    }
+    // the greedy cases again, written together (each twice), as the server does with several requests
+    e.reset();
+    let cases: Vec<(String, Vec<u32>, String, usize)> = r["cases"].as_array().unwrap().iter()
+        .filter_map(|c| {
+            let want = c.get("greedy_text")?.as_str()?.to_string();
+            let ids = c["prompt_ids"].as_array()?.iter().map(|v| v.as_u64().unwrap() as u32).collect();
+            let n = c["greedy_tokens"].as_array().map(|v| v.len()).unwrap_or(64);
+            Some((c["name"].as_str().unwrap_or("?").to_string(), ids, want, n))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .cycle()
+        .take(e.model.slots())
+        .collect();
+    let mut qs = Vec::new();
+    for (i, (_, ids, _, n)) in cases.iter().enumerate() {
+        let mut p = a.params.clone();
+        p.temperature = 0.0;
+        p.max_tokens = *n;
+        // every other pair of cases reads its prompt one token per step, along with the others
+        let join = if (i / 2) % 2 == 1 { usize::MAX } else { 0 };
+        qs.push(Some(e.start(ids, p, join)?));
+    }
+    let mut outs = vec![String::new(); cases.len()];
+    while qs.iter().any(|q| q.is_some()) {
+        for (i, slot) in qs.iter_mut().enumerate() {
+            if let Some(q) = slot {
+                if let (_, Some(f)) = e.take(q) {
+                    outs[i] = q.text.clone();
+                    e.finish(slot.take().unwrap(), f);
+                }
+            }
+        }
+        let mut live: Vec<&mut engine::Seq> = qs.iter_mut().filter_map(|q| q.as_mut()).collect();
+        if !live.is_empty() {
+            e.step(&mut live)?;
+        }
+    }
+    // per case: the shortest matching prefix among its copies
+    let mut seen: Vec<(String, usize, usize)> = Vec::new();
+    for ((name, _, want, _), got) in cases.iter().zip(&outs) {
+        let same = got.chars().zip(want.chars()).take_while(|(x, y)| x == y).count();
+        match seen.iter_mut().find(|s| &s.0 == name) {
+            Some(s) => s.1 = s.1.min(same),
+            None => seen.push((name.clone(), same, want.chars().count())),
+        }
+    }
+    for (name, same, len) in seen {
+        println!("{name} (written {} at once): same prefix chars {same} of {len}", cases.len());
     }
     Ok(())
 }

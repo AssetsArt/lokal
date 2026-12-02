@@ -14,5 +14,5 @@ use std::path::Path;
 pub const ARCH: Arch = Arch { model_type: "lokal_n1", format: Format::Inkling, load };
 
 fn load(dir: &Path, gpu: &Gpu, o: &Options) -> crate::Result<Box<dyn Model>> {
-    Ok(Box::new(model::Model::load(dir, gpu, o.ctx, o.chunk)?))
+    Ok(Box::new(model::Model::load(dir, gpu, o.ctx, o.chunk, o.slots)?))
 }

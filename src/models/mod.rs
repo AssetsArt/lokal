@@ -9,21 +9,26 @@ use crate::backend::{Device, Gpu};
 use crate::chat::Format;
 use std::path::Path;
 
-/// What the engine needs of a loaded model.
+/// What the engine needs of a loaded model. A model holds several conversations at once, each in a
+/// numbered slot with its own caches.
 pub trait Model: Send {
     fn device(&self) -> &dyn Device;
-    /// Context length in tokens.
+    /// Context length in tokens (per conversation).
     fn max_ctx(&self) -> usize;
+    /// Conversations held at once.
+    fn slots(&self) -> usize;
     /// The token that ends a reply.
     fn eos(&self) -> u32;
-    /// Clears the conversation state.
-    fn reset(&mut self) -> crate::Result<()>;
-    /// Reads `ids` at positions pos..; the last token's logits stay on the device.
-    fn prefill(&mut self, ids: &[u32], pos: usize) -> crate::Result<()>;
-    /// One token at position pos.
-    fn step(&mut self, id: u32, pos: usize) -> crate::Result<()>;
-    fn logits(&self) -> crate::Result<Vec<f32>>;
-    fn argmax(&self) -> crate::Result<u32>;
+    /// Clears a slot's conversation state.
+    fn reset(&mut self, slot: usize) -> crate::Result<()>;
+    /// Reads `ids` into a slot at positions pos..; the last token's logits stay on the device as row 0.
+    fn prefill(&mut self, slot: usize, ids: &[u32], pos: usize) -> crate::Result<()>;
+    /// One token for each of several conversations, `(slot, token, position)`; their logits become rows 0...
+    fn step(&mut self, rows: &[(usize, u32, usize)]) -> crate::Result<()>;
+    /// One row of logits.
+    fn logits(&self, row: usize) -> crate::Result<Vec<f32>>;
+    /// The largest logit's index of rows 0..rows.
+    fn argmax(&self, rows: usize) -> crate::Result<Vec<u32>>;
 }
 
 pub struct Options {
@@ -31,6 +36,8 @@ pub struct Options {
     pub ctx: usize,
     /// prompt tokens read per forward pass
     pub chunk: usize,
+    /// conversations held at once (0 = as many as fit)
+    pub slots: usize,
 }
 
 /// A supported architecture.

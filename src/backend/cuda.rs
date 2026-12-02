@@ -25,6 +25,16 @@ unsafe impl Sync for Cuda {}
 /// `src` compiled for compute capability `cc`; `tag` names the cache file (one per model).
 fn cubin(tag: &str, src: &str, cc: (i32, i32)) -> crate::Result<Vec<u8>> {
     use std::hash::{Hash, Hasher};
+    // LOKAL_KDEFS="A=1 B=2": defines put before the source (tuning experiments)
+    let with_defs;
+    let src = match std::env::var("LOKAL_KDEFS") {
+        Ok(d) if !d.trim().is_empty() => {
+            let defs: String = d.split_whitespace().map(|kv| format!("#define {}\n", kv.replacen('=', " ", 1))).collect();
+            with_defs = defs + src;
+            with_defs.as_str()
+        }
+        _ => src,
+    };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     src.hash(&mut h);
     // cached per user under ~/.cache/lokal/kernels (mode 0700); without a home folder, compile every time
@@ -257,6 +267,14 @@ impl Device for Cuda {
         let mut gs = self.graphs.lock().unwrap();
         gs.push(g);
         Ok(gs.len() - 1)
+    }
+
+    fn profile_reset(&self) {
+        if let Some(p) = &self.prof {
+            let mut m = p.lock().unwrap();
+            Self::drain(&mut m);
+            m.totals.clear();
+        }
     }
 
     fn replay(&self, id: usize) -> crate::Result<()> {

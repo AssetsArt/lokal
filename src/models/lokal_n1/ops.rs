@@ -72,9 +72,39 @@ pub trait Ops: Send + Sync {
     /// Each chosen expert's down rows, unweighted: y8 [t, 8, hidden].
     fn moe_down8(&self, a: Ptr, idx: Ptr, np: usize, p: Part, e: Part, y8: Ptr, t: usize) -> crate::Result<()>;
     /// Experts for many tokens, grouped by expert (offs: n+1 ints, pairs: 8t ints, a: 8t*I, ypair: 8t*H scratch).
+    /// `few`: few tokens per expert (writing several replies), else a prompt's tokens. `out` == 0: the weighted
+    /// sum is left to the caller (ypair holds each pair's rows, as moe_down8's y8).
     fn moe_grouped(&self, x: Ptr, idx: Ptr, wt: Ptr, n: usize, np: usize, p: Part, e: Part, offs: Ptr, pairs: Ptr,
-                   a: Ptr, ypair: Ptr, out: Ptr, t: usize) -> crate::Result<()>;
-    fn argmax(&self, z: Ptr, n: usize, out: Ptr) -> crate::Result<()>;
+                   a: Ptr, ypair: Ptr, out: Ptr, t: usize, few: bool) -> crate::Result<()>;
+    /// The index of the largest value of each of `rows` rows of z [rows, n] into out [rows].
+    fn argmax(&self, z: Ptr, n: usize, out: Ptr, rows: usize) -> crate::Result<()>;
+
+    /// Dense 4-bit matrices (group 32, inputs x[t * k]) for a few tokens, split over K; `part`: scratch of
+    /// 4 * t * (sum of n) floats. Outputs bf16 like q4seg.
+    /// `xh`: the segments' inputs are bf16 in fragment order (rms3h, attend_b's outh), else f32.
+    fn q4seg_split(&self, segs: &[Seg], k: usize, part: Ptr, t: usize, xh: bool) -> crate::Result<()>;
+    /// rms3 that also writes bf16 copies in fragment order: (x, w, out, outh).
+    fn rms3h(&self, n: &[(Ptr, Ptr, Ptr, Ptr)], t: usize) -> crate::Result<()>;
+
+    /// One dense 4-bit matrix (group 16 or 32, inputs x[t * k], outputs y[t * n]) for a few tokens, with tensor
+    /// cores; mode 0: bf16, 2: f32 softcapped by `cap`.
+    /// `xh` != 0: scratch of t * k bf16 for the input in fragment order (faster).
+    fn q4_few(&self, seg: Seg, k: usize, group: usize, mode: i32, cap: f32, t: usize, xh: Ptr) -> crate::Result<()>;
+
+    /// The experts when writing several replies: each pair's unweighted down rows into ypair (8t * H); xh: scratch
+    /// of 2 * t * H bf16, ah: 8t * I bf16.
+    fn moe_batch(&self, x: Ptr, xh: Ptr, idx: Ptr, n: usize, np: usize, p: Part, e: Part, offs: Ptr, pairs: Ptr,
+                 ah: Ptr, ypair: Ptr, t: usize) -> crate::Result<()>;
+
+    // Writing for several conversations at once: row t is one token of the conversation whose caches are
+    // slot slots[t] (device ints) of the caches given, at position posb[t]. kvs / sts: one slot's size of the
+    // k/v caches (bf16 values) and of the convolution states (floats).
+    fn attn_prep_b(&self, a: &AttnPrep, slots: Ptr, posb: Ptr, kvs: usize, sts: usize, rows: usize) -> crate::Result<()>;
+    fn attend_b(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, slots: Ptr,
+                posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, rows: usize) -> crate::Result<()>;
+    /// sconv with static taps, one step per row.
+    fn sconv_b(&self, x: Ptr, w: Ptr, state: Ptr, slots: Ptr, sts: usize, out: Ptr, rows: usize, c: usize, round: bool,
+               add: Ptr, wt: Ptr) -> crate::Result<()>;
 }
 
 /// lokal-n1's operations for the GPU found.

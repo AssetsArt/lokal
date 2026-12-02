@@ -98,6 +98,8 @@ struct Layer {
     e: Part,
 }
 
+/// One attention layer pass's caches for every conversation slot, slot after slot: k/v caches (`ring`
+/// positions each, bf16) and the convolution states (k, v: 3 * NKVD floats; attention / experts: 3 * H floats).
 struct Cache {
     kc: Ptr,
     vc: Ptr,
@@ -108,9 +110,58 @@ struct Cache {
     cm: Ptr,
 }
 
+/// One slot's caches.
+#[derive(Clone, Copy)]
+struct SlotCache {
+    kc: Ptr,
+    vc: Ptr,
+    ck: Ptr,
+    cv: Ptr,
+    ca: Ptr,
+    cm: Ptr,
+}
+
+impl Cache {
+    fn kvs(&self) -> usize { self.ring * NKVD }
+
+    fn slot(&self, i: usize) -> SlotCache {
+        let i = i as u64;
+        SlotCache {
+            kc: self.kc + i * (self.kvs() * 2) as u64,
+            vc: self.vc + i * (self.kvs() * 2) as u64,
+            ck: self.ck + i * (KV_STATE * 4) as u64,
+            cv: self.cv + i * (KV_STATE * 4) as u64,
+            ca: self.ca + i * (H_STATE * 4) as u64,
+            cm: self.cm + i * (H_STATE * 4) as u64,
+        }
+    }
+}
+
+const KV_STATE: usize = 3 * NKVD;
+/// From this many conversations written together on, dense matrices split their K (q4seg_split).
+const FEW_MIN: usize = 4;
+const H_STATE: usize = 3 * H;
+
+/// Whose tokens a forward pass runs: t tokens of the conversation in one slot (prompt reading, at s.pos), or
+/// one token for each of t conversations (writing; slots in s.slotb, positions in s.posb).
+#[derive(Clone, Copy)]
+enum Rows {
+    Seq(usize),
+    Batch,
+}
+
 struct Scratch {
     ids: Ptr,
     pos: Ptr,
+    /// q4seg_split partial sums
+    part: Ptr,
+    /// writing several replies: the experts' inputs and activations in bf16 (moe_batch)
+    xh: Ptr,
+    ah: Ptr,
+    /// bf16 copies of the attention inputs (3 * H per row) and output (NH * HD per row)
+    hh: Ptr,
+    slotb: Ptr,
+    posb: Ptr,
     h: [Ptr; 2],
     pre_h: Ptr,
     pass_h: [Ptr; 2],
@@ -172,13 +223,16 @@ pub struct Model {
     s: Scratch,
     chunk: usize,
     max_ctx: usize,
-    graph: Option<usize>,
+    slots: usize,
+    /// recorded writing steps, by number of conversations
+    graphs: std::collections::HashMap<usize, usize>,
 }
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).collect() }
 
 impl Model {
-    pub fn load(dir: &std::path::Path, gpu: &Gpu, max_ctx: usize, chunk: usize) -> crate::Result<Self> {
+    /// `slots`: conversations held at once (0 = as many as fit, up to 32).
+    pub fn load(dir: &std::path::Path, gpu: &Gpu, max_ctx: usize, chunk: usize, slots: usize) -> crate::Result<Self> {
         let cfg = Config::load(dir)?;
         let ops = super::ops::open(gpu)?;
         let dev = gpu.device();
@@ -305,26 +359,45 @@ impl Model {
 
         let chunk = chunk.max(1);
         let ring = WIN + chunk;
-        let mut caches = Vec::new();
         let n_caches = NL + (PASSES - 1) * (LOOP1 - LOOP0);
-        for c in 0..n_caches {
-            let l = if c < NL { c } else { LOOP0 + (c - NL) % (LOOP1 - LOOP0) };
-            let r = if layers[l].sliding { ring } else { max_ctx + chunk };
+        let rings: Vec<usize> = (0..n_caches)
+            .map(|c| {
+                let l = if c < NL { c } else { LOOP0 + (c - NL) % (LOOP1 - LOOP0) };
+                if layers[l].sliding { ring } else { max_ctx + chunk }
+            })
+            .collect();
+        let per_slot: usize = rings.iter().map(|r| 2 * r * NKVD * 2 + 2 * KV_STATE * 4 + 2 * H_STATE * 4).sum();
+        let slots = if slots > 0 {
+            slots
+        } else {
+            // the scratch below is about 0.6 GB at chunk 1024; keep 10% of the memory free
+            let (free, _) = gpu.free_memory();
+            let spare = (free as f64 * 0.9) as usize;
+            (spare.saturating_sub(chunk * 600_000 + vocab * 4 * 32) / per_slot).clamp(1, 32)
+        };
+        let mut caches = Vec::new();
+        for &r in &rings {
             caches.push(Cache {
-                kc: gpu.alloc(r * NKVD * 2)?,
-                vc: gpu.alloc(r * NKVD * 2)?,
+                kc: gpu.alloc(slots * r * NKVD * 2)?,
+                vc: gpu.alloc(slots * r * NKVD * 2)?,
                 ring: r,
-                ck: gpu.alloc(3 * NKVD * 4)?,
-                cv: gpu.alloc(3 * NKVD * 4)?,
-                ca: gpu.alloc(3 * H * 4)?,
-                cm: gpu.alloc(3 * H * 4)?,
+                ck: gpu.alloc(slots * KV_STATE * 4)?,
+                cv: gpu.alloc(slots * KV_STATE * 4)?,
+                ca: gpu.alloc(slots * H_STATE * 4)?,
+                cm: gpu.alloc(slots * H_STATE * 4)?,
             });
         }
-        let t = chunk;
+        let t = chunk.max(slots);
         let f = |n: usize| gpu.alloc(n * 4);
         let s = Scratch {
             ids: f(t)?,
             pos: f(1)?,
+            part: f(super::nvidia::MAX_SPLITS * slots * 9216)?,
+            xh: f(slots * H)?,
+            ah: f(slots * 4 * C.inter)?,
+            hh: f(slots * 3 * H)?,
+            slotb: f(slots)?,
+            posb: f(slots)?,
             h: [f(t * H)?, f(t * H)?],
             pre_h: f(t * H)?,
             pass_h: [f(t * H)?, f(t * H)?],
@@ -366,8 +439,8 @@ impl Model {
             ypair: f(t * 8 * H)?,
             yc: f(t * H)?,
             fin: f(t * H)?,
-            logits: f(vocab)?,
-            tok: f(1)?,
+            logits: f(slots * vocab)?,
+            tok: f(slots)?,
         };
         Ok(Self {
             embed_codes: up("model.llm.embed.weight.codes4")?,
@@ -383,19 +456,22 @@ impl Model {
             s,
             chunk,
             max_ctx,
-            graph: None,
+            slots,
+            graphs: Default::default(),
             ops,
             dev,
         })
     }
 
     /// Clears the conversation state (convolution states; caches are overwritten by position).
-    fn reset_caches(&self) -> crate::Result<()> {
+    /// Clears one slot's conversation state (convolution states; caches are overwritten by position).
+    fn reset_slot(&self, slot: usize) -> crate::Result<()> {
         for c in &self.caches {
-            self.dev.zero(c.ck, 3 * NKVD * 4)?;
-            self.dev.zero(c.cv, 3 * NKVD * 4)?;
-            self.dev.zero(c.ca, 3 * H * 4)?;
-            self.dev.zero(c.cm, 3 * H * 4)?;
+            let sc = c.slot(slot);
+            self.dev.zero(sc.ck, KV_STATE * 4)?;
+            self.dev.zero(sc.cv, KV_STATE * 4)?;
+            self.dev.zero(sc.ca, H_STATE * 4)?;
+            self.dev.zero(sc.cm, H_STATE * 4)?;
         }
         Ok(())
     }
@@ -405,7 +481,8 @@ impl Model {
     }
 
     /// One layer on t tokens. `blocks`: the block states so far; `msgs`: pass messages (q, k, v, mlp).
-    fn layer(&self, l: usize, cache: usize, h: Ptr, blocks: &[Ptr], msgs: Option<Ptr>, out: Ptr, t: usize)
+    #[allow(clippy::too_many_arguments)]
+    fn layer(&self, l: usize, cache: usize, h: Ptr, blocks: &[Ptr], msgs: Option<Ptr>, out: Ptr, t: usize, rows: Rows)
              -> crate::Result<()> {
         let g = &*self.ops;
         let s = &self.s;
@@ -436,19 +513,32 @@ impl Model {
             xk = s.g[1];
             xv = s.g[2];
         }
-        let (hk, hv) = if xk == xq && xv == xq && ly.sliding {
-            g.rms3(&[(xq, ly.norm_q, s.hq)], t)?;
-            (s.hq, s.hq)
+        let few = matches!(rows, Rows::Batch) && t >= FEW_MIN;
+        // few: bf16 copies in fragment order for the tensor-core matrices (hqh, hkh, hvh, atth)
+        let hb = |i: usize| s.hh + (i * t * H * 2) as u64;
+        let (hk, hv, hkh, hvh) = if xk == xq && xv == xq && ly.sliding {
+            if few {
+                g.rms3h(&[(xq, ly.norm_q, s.hq, hb(0))], t)?;
+            } else {
+                g.rms3(&[(xq, ly.norm_q, s.hq)], t)?;
+            }
+            (s.hq, s.hq, hb(0), hb(0))
         } else {
-            g.rms3(&[(xq, ly.norm_q, s.hq), (xk, ly.norm_k, s.hk), (xv, ly.norm_v, s.hv)], t)?;
-            (s.hk, s.hv)
+            if few {
+                g.rms3h(&[(xq, ly.norm_q, s.hq, hb(0)), (xk, ly.norm_k, s.hk, hb(1)), (xv, ly.norm_v, s.hv, hb(2))], t)?;
+            } else {
+                g.rms3(&[(xq, ly.norm_q, s.hq), (xk, ly.norm_k, s.hk), (xv, ly.norm_v, s.hv)], t)?;
+            }
+            (s.hk, s.hv, hb(1), hb(2))
         };
+        let (hq, hk, hv) = if few { (hb(0), hkh, hvh) } else { (s.hq, hk, hv) };
+        let atth = hb(3);
         // attention: all projections in one launch
         let seg = |w: &Q4, x: Ptr, y: Ptr| Seg { codes: w.codes, scale: w.scale, x, y, n: w.n };
         let mut segs = vec![
-            seg(&ly.wq, s.hq, s.qraw),
-            seg(&ly.wr, s.hq, s.rraw),
-            seg(&ly.wg, s.hq, s.gatev),
+            seg(&ly.wq, hq, s.qraw),
+            seg(&ly.wr, hq, s.rraw),
+            seg(&ly.wg, hq, s.gatev),
             seg(&ly.wk, hk, s.kraw),
             seg(&ly.wv, hv, s.vraw),
         ];
@@ -460,24 +550,51 @@ impl Model {
             }
             _ => (0, 0),
         };
-        g.q4seg(&segs, t)?;
-        g.attn_prep(
-            &AttnPrep {
-                qraw: s.qraw, rraw: s.rraw, q_scale: ly.q_scale, r_scale: ly.r_scale,
-                kraw: s.kraw, vraw: s.vraw, kw: ly.kconv, vw: ly.vconv, kdyn: kd, vdyn: vd,
-                ck: c.ck, cv: c.cv, kc: c.kc, vc: c.vc, q: s.q, r: s.r, pos: s.pos,
-                ring: c.ring, full: !ly.sliding,
-            },
-            t,
-        )?;
-        g.attend(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, c.kc, c.vc, s.pos, c.ring, ly.sliding, s.att, t)?;
-        self.mm(s.att, &ly.wo, s.o, t)?;
+        if few {
+            g.q4seg_split(&segs, H, s.part, t, true)?;
+        } else {
+            g.q4seg(&segs, t)?;
+        }
+        // the slot's caches (Seq), or every slot's from their bases (Batch)
+        let sc = match rows {
+            Rows::Seq(slot) => c.slot(slot),
+            Rows::Batch => c.slot(0),
+        };
+        let ap = AttnPrep {
+            qraw: s.qraw, rraw: s.rraw, q_scale: ly.q_scale, r_scale: ly.r_scale,
+            kraw: s.kraw, vraw: s.vraw, kw: ly.kconv, vw: ly.vconv, kdyn: kd, vdyn: vd,
+            ck: sc.ck, cv: sc.cv, kc: sc.kc, vc: sc.vc, q: s.q, r: s.r, pos: s.pos,
+            ring: c.ring, full: !ly.sliding,
+        };
+        match rows {
+            Rows::Seq(_) => {
+                g.attn_prep(&ap, t)?;
+                g.attend(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, sc.kc, sc.vc, s.pos, c.ring, ly.sliding, s.att, t)?;
+            }
+            Rows::Batch => {
+                g.attn_prep_b(&ap, s.slotb, s.posb, c.kvs(), KV_STATE, t)?;
+                g.attend_b(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, sc.kc, sc.vc, s.slotb, s.posb, c.kvs(), c.ring,
+                           ly.sliding, s.att, if few { atth } else { 0 }, t)?;
+            }
+        }
+        // short convolution with this slot's (or each row's) state
+        let conv = |x: Ptr, w: Ptr, state: Ptr, out: Ptr, round: bool, add: Ptr, wt: Ptr| -> crate::Result<()> {
+            match rows {
+                Rows::Seq(_) => g.sconv(x, w, 0, state, out, t, H, round, add, wt),
+                Rows::Batch => g.sconv_b(x, w, state, s.slotb, H_STATE, out, t, H, round, add, wt),
+            }
+        };
+        if few && ly.wo.group == 32 {
+            g.q4seg_split(&[seg(&ly.wo, atth, s.o)], ly.wo.k, s.part, t, true)?;
+        } else {
+            self.mm(s.att, &ly.wo, s.o, t)?;
+        }
         // residual and experts
         let mut stack: Vec<Ptr> = blocks.to_vec();
         if ly.boundary {
             stack.push(h);
         }
-        g.sconv(s.o, ly.aconv, 0, c.ca, s.resid, t, H, ly.boundary, if ly.boundary { 0 } else { h }, 0)?;
+        conv(s.o, ly.aconv, sc.ca, s.resid, ly.boundary, if ly.boundary { 0 } else { h }, 0)?;
         let resid = s.resid;
         stack.push(resid);
         if let (Some(gs), Some(m3)) = (&ly.gates, msg(3)) {
@@ -493,16 +610,27 @@ impl Model {
         if t <= 2 {
             g.moe_up(s.xn, s.idx, ly.n_p, ly.p, ly.e, s.a, t)?;
             g.moe_down8(s.a, s.idx, ly.n_p, ly.p, ly.e, s.ypair, t)?;
-            g.sconv(s.ypair, ly.mconv, 0, c.cm, out, t, H, true, resid, s.wt)?;
+            conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt)?;
         } else {
-            g.moe_grouped(s.xn, s.idx, s.wt, ne, ly.n_p, ly.p, ly.e, s.offs, s.pairs, s.a, s.ypair, s.y, t)?;
-            g.sconv(s.y, ly.mconv, 0, c.cm, out, t, H, true, resid, 0)?;
+            let batch = matches!(rows, Rows::Batch);
+            // writing: the experts' weighted sum happens in the convolution (as for one token)
+            if batch {
+                g.moe_batch(s.xn, s.xh, s.idx, ne, ly.n_p, ly.p, ly.e, s.offs, s.pairs, s.ah, s.ypair, t)?;
+            } else {
+                g.moe_grouped(s.xn, s.idx, s.wt, ne, ly.n_p, ly.p, ly.e, s.offs, s.pairs, s.a, s.ypair, s.y, t, false)?;
+            }
+            if batch {
+                conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt)?;
+            } else {
+                conv(s.y, ly.mconv, sc.cm, out, true, resid, 0)?;
+            }
         }
         Ok(())
     }
 
     /// Runs t tokens (already in s.ids, position in s.pos) and leaves the last token's softcapped logits in s.logits.
-    fn forward_t(&self, t: usize) -> crate::Result<()> {
+    /// Leaves softcapped logits in s.logits: of the last token (Seq) or of every row (Batch).
+    fn forward_t(&self, t: usize, rows: Rows) -> crate::Result<()> {
         let (g, d) = (&*self.ops, &*self.dev);
         let s = &self.s;
         let n = t * H;
@@ -513,7 +641,7 @@ impl Model {
         let run = |l: usize, cache: usize, blocks: &mut Vec<Ptr>, msgs: Option<Ptr>, slot: Option<Ptr>, cur: &mut usize|
          -> crate::Result<()> {
             let (hin, hout) = (s.h[*cur], s.h[1 - *cur]);
-            self.layer(l, cache, hin, blocks, msgs, hout, t)?;
+            self.layer(l, cache, hin, blocks, msgs, hout, t, rows)?;
             if let Some(b) = slot {
                 d.copy(b, hin, bytes)?;
                 blocks.push(b);
@@ -554,20 +682,27 @@ impl Model {
             run(l, l, &mut blocks, None, (l == 18).then_some(s.b18), &mut cur)?;
         }
         // final residual mix, norm, head on the last token
-        let last = |p: Ptr| p + ((t - 1) * H * 4) as u64;
-        let mut stack: Vec<Ptr> = blocks.iter().map(|&b| last(b)).collect();
-        stack.push(last(s.h[cur]));
-        g.mix(&stack, self.q_final, 1, s.xn, 1, self.norm)?;
+        let (skip, n_out) = match rows {
+            Rows::Seq(_) => (t - 1, 1),
+            Rows::Batch => (0, t),
+        };
+        let first = |p: Ptr| p + (skip * H * 4) as u64;
+        let mut stack: Vec<Ptr> = blocks.iter().map(|&b| first(b)).collect();
+        stack.push(first(s.h[cur]));
+        g.mix(&stack, self.q_final, 1, s.xn, n_out, self.norm)?;
         let hd = &self.head;
-        g.q4mv(s.xn, H, hd.codes, hd.scale, hd.n, hd.k, hd.group, s.logits, hd.n, 2, C.logit_cap, 1)?;
+        if n_out >= FEW_MIN && (hd.group == 16 || hd.group == 32) {
+            let seg = Seg { codes: hd.codes, scale: hd.scale, x: s.xn, y: s.logits, n: hd.n };
+            g.q4_few(seg, hd.k, hd.group, 2, C.logit_cap, n_out, s.hh)?;
+        } else {
+            g.q4mv(s.xn, H, hd.codes, hd.scale, hd.n, hd.k, hd.group, s.logits, hd.n, 2, C.logit_cap, n_out)?;
+        }
         Ok(())
     }
 
-    fn set_inputs(&self, ids: &[u32], pos: usize) -> crate::Result<()> {
-        let b: Vec<u8> = ids.iter().flat_map(|&i| (i as i32).to_ne_bytes()).collect();
-        self.dev.write(self.s.ids, &b)?;
-        self.dev.write(self.s.pos, &(pos as i32).to_ne_bytes())?;
-        Ok(())
+    fn write_ints(&self, dst: Ptr, v: &[usize]) -> crate::Result<()> {
+        let b: Vec<u8> = v.iter().flat_map(|&i| (i as i32).to_ne_bytes()).collect();
+        self.dev.write(dst, &b)
     }
 }
 
@@ -576,54 +711,62 @@ impl crate::models::Model for Model {
 
     fn max_ctx(&self) -> usize { self.max_ctx }
 
+    fn slots(&self) -> usize { self.slots }
+
     fn eos(&self) -> u32 { EOS }
 
-    fn reset(&mut self) -> crate::Result<()> { self.reset_caches() }
+    fn reset(&mut self, slot: usize) -> crate::Result<()> { self.reset_slot(slot) }
 
-    /// Reads `ids` at positions pos.. in chunks; the last token's logits stay on the device.
-    fn prefill(&mut self, ids: &[u32], pos: usize) -> crate::Result<()> {
+    /// Reads `ids` at positions pos.. in chunks; the last token's logits stay on the device (row 0).
+    fn prefill(&mut self, slot: usize, ids: &[u32], pos: usize) -> crate::Result<()> {
         if pos + ids.len() > self.max_ctx {
             return Err(format!("context full: {} tokens of {}", pos + ids.len(), self.max_ctx).into());
         }
         for (i, ch) in ids.chunks(self.chunk).enumerate() {
-            self.set_inputs(ch, pos + i * self.chunk)?;
-            self.forward_t(ch.len())?;
+            self.write_ints(self.s.ids, &ch.iter().map(|&x| x as usize).collect::<Vec<_>>())?;
+            self.write_ints(self.s.pos, &[pos + i * self.chunk])?;
+            self.forward_t(ch.len(), Rows::Seq(slot))?;
         }
         Ok(())
     }
 
-    /// One token at position pos (recorded once as a graph, then replayed).
-    fn step(&mut self, id: u32, pos: usize) -> crate::Result<()> {
-        if pos + 1 > self.max_ctx {
-            return Err(format!("context full: {} tokens", self.max_ctx).into());
+    /// One token for each of several conversations: (slot, token, position); logits in rows 0.. in that order.
+    /// Each number of conversations is recorded once as a graph, then replayed.
+    fn step(&mut self, rows: &[(usize, u32, usize)]) -> crate::Result<()> {
+        let n = rows.len();
+        assert!(n >= 1 && n <= self.slots);
+        if let Some(r) = rows.iter().find(|r| r.2 + 1 > self.max_ctx) {
+            return Err(format!("context full: {} tokens", r.2).into());
         }
-        self.set_inputs(&[id], pos)?;
+        self.write_ints(self.s.ids, &rows.iter().map(|r| r.1 as usize).collect::<Vec<_>>())?;
+        self.write_ints(self.s.slotb, &rows.iter().map(|r| r.0).collect::<Vec<_>>())?;
+        self.write_ints(self.s.posb, &rows.iter().map(|r| r.2).collect::<Vec<_>>())?;
         if std::env::var_os("LOKAL_NO_GRAPH").is_some() || std::env::var_os("LOKAL_PROFILE").is_some() {
-            return self.forward_t(1);
+            return self.forward_t(n, Rows::Batch);
         }
-        match self.graph {
-            Some(gid) => self.dev.replay(gid),
+        match self.graphs.get(&n) {
+            Some(&gid) => self.dev.replay(gid),
             None => {
                 self.dev.begin_record()?;
-                let r = self.forward_t(1);
+                let r = self.forward_t(n, Rows::Batch);
                 let gid = self.dev.end_record()?;
                 r?;
-                self.graph = Some(gid);
+                self.graphs.insert(n, gid);
                 self.dev.replay(gid)
             }
         }
     }
 
-    fn logits(&self) -> crate::Result<Vec<f32>> {
+    fn logits(&self, row: usize) -> crate::Result<Vec<f32>> {
         let mut b = vec![0u8; self.vocab * 4];
-        self.dev.read(self.s.logits, &mut b)?;
+        self.dev.read(self.s.logits + (row * self.vocab * 4) as u64, &mut b)?;
         Ok(b.chunks_exact(4).map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
 
-    fn argmax(&self) -> crate::Result<u32> {
-        self.ops.argmax(self.s.logits, self.vocab, self.s.tok)?;
-        let mut b = [0u8; 4];
+    fn argmax(&self, rows: usize) -> crate::Result<Vec<u32>> {
+        self.ops.argmax(self.s.logits, self.vocab, self.s.tok, rows)?;
+        let mut b = vec![0u8; rows * 4];
         self.dev.read(self.s.tok, &mut b)?;
-        Ok(i32::from_ne_bytes(b) as u32)
+        Ok(b.chunks_exact(4).map(|c| i32::from_ne_bytes([c[0], c[1], c[2], c[3]]) as u32).collect())
     }
 }
