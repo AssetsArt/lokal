@@ -1,4 +1,4 @@
-//! The parts of config.json the engine checks (the rest of the architecture is fixed in n1.rs).
+//! The parts of config.json lokal-n1 checks (the rest of the architecture is fixed in model.rs).
 
 use serde::Deserialize;
 

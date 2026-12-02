@@ -1,6 +1,7 @@
 //! A loaded model with its conversation cache, and the generation loop.
 
-use crate::n1::{Model, EOS};
+use crate::chat::Format;
+use crate::models::{Model, Options};
 use rand::{Rng, SeedableRng};
 use std::time::Instant;
 use tokenizers::Tokenizer;
@@ -32,7 +33,9 @@ pub struct Stats {
 }
 
 pub struct Engine {
-    pub model: Model,
+    pub model: Box<dyn Model>,
+    /// how the model writes its replies
+    pub format: Format,
     pub tok: Tokenizer,
     /// tokens whose effects are in the caches, in order
     ids: Vec<u32>,
@@ -41,10 +44,11 @@ pub struct Engine {
 
 impl Engine {
     pub fn load(dir: &std::path::Path, max_ctx: usize, chunk: usize) -> crate::Result<Self> {
+        let arch = crate::models::arch(dir)?;
         let gpu = crate::backend::open()?;
-        let model = Model::load(dir, gpu, max_ctx, chunk)?;
+        let model = (arch.load)(dir, &gpu, &Options { ctx: max_ctx, chunk })?;
         let tok = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
-        Ok(Self { model, tok, ids: Vec::new(), rng: rand::rngs::StdRng::from_os_rng() })
+        Ok(Self { model, format: arch.format, tok, ids: Vec::new(), rng: rand::rngs::StdRng::from_os_rng() })
     }
 
     pub fn encode(&self, text: &str) -> crate::Result<Vec<u32>> {
@@ -120,7 +124,7 @@ impl Engine {
         let mut finish = "length";
         for _ in 0..p.max_tokens {
             let t = self.sample(p)?;
-            if t == EOS {
+            if t == self.model.eos() {
                 finish = "stop";
                 break;
             }
@@ -136,7 +140,7 @@ impl Engine {
                 break;
             }
             let pos = self.ids.len();
-            if pos + 1 >= self.model.max_ctx {
+            if pos + 1 >= self.model.max_ctx() {
                 finish = "length";
                 break;
             }

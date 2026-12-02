@@ -1,5 +1,5 @@
 //! NVRTC, loaded by hand so any installed version is found (CUDA 12 or 13 toolkits, the
-//! `nvidia-cuda-nvrtc` pip packages, or a path in LOKAL_NVRTC). It compiles kernels/n1.cu
+//! `nvidia-cuda-nvrtc` pip packages, or a path in LOKAL_NVRTC). It compiles a model's kernel source
 //! straight to a cubin for the GPU found.
 
 use libloading::{Library, Symbol};
@@ -61,7 +61,7 @@ fn load() -> crate::Result<Library> {
     Err("NVRTC not found: install the CUDA toolkit or `pip install nvidia-cuda-nvrtc-cu12`, or set LOKAL_NVRTC=/path/to/libnvrtc.so".into())
 }
 
-pub fn compile_cubin(src: &str, arch: &str, opts: &[&str]) -> crate::Result<Vec<u8>> {
+pub fn compile_cubin(src: &str, file: &str, arch: &str, opts: &[&str]) -> crate::Result<Vec<u8>> {
     let lib = load()?;
     unsafe {
         let create: Symbol<unsafe extern "C" fn(*mut Prog, *const c_char, *const c_char, c_int, *const *const c_char, *const *const c_char) -> c_int> =
@@ -73,7 +73,7 @@ pub fn compile_cubin(src: &str, arch: &str, opts: &[&str]) -> crate::Result<Vec<
         let get_cubin: Symbol<unsafe extern "C" fn(Prog, *mut c_char) -> c_int> = lib.get(b"nvrtcGetCUBIN")?;
         let destroy: Symbol<unsafe extern "C" fn(*mut Prog) -> c_int> = lib.get(b"nvrtcDestroyProgram")?;
         let csrc = CString::new(src)?;
-        let name = CString::new("n1.cu")?;
+        let name = CString::new(file)?;
         let mut prog: Prog = std::ptr::null_mut();
         if create(&mut prog, csrc.as_ptr(), name.as_ptr(), 0, std::ptr::null(), std::ptr::null()) != 0 {
             return Err("nvrtcCreateProgram failed".into());

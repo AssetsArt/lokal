@@ -1,17 +1,17 @@
-//! lokal: run lokal-n1 on your own GPU.
+//! lokal: run a model on your own GPU.
 //!
-//! Module map: hub (download) -> config / weights (the file) -> backend (GPU operations; cuda now,
-//! hip and metal planned) -> n1 (the forward pass) -> engine (cache reuse, sampling, generation)
-//! -> chat (prompt template, reply parsing) -> server (OpenAI API) / the terminal chat below.
+//! Module map: hub (download) -> models (one folder per architecture, picked by config.json's
+//! `model_type`: config, forward pass, GPU operations and kernels per platform) on backend (the GPU
+//! device: memory, graphs, running a model's kernels; cuda now, hip and metal planned) -> engine (cache
+//! reuse, sampling, generation) -> chat (prompt template, reply formats) -> server (OpenAI API) / the
+//! terminal chat below.
 
 mod backend;
 mod chat;
-mod config;
 mod engine;
 mod hub;
-mod n1;
+mod models;
 mod server;
-mod weights;
 
 use engine::{Engine, Params};
 use serde_json::{json, Value as Json};
@@ -132,12 +132,12 @@ fn load(a: &Args) -> Result<(Engine, chat::Template)> {
     let t = Instant::now();
     let dir = hub::resolve(&a.model)?;
     let e = Engine::load(&dir, a.ctx, a.chunk)?;
-    let tpl = chat::Template::load(&dir)?;
-    let (free, total) = e.model.gpu.free_memory();
+    let tpl = chat::Template::load(&dir, e.format)?;
+    let (free, total) = e.model.device().free_memory();
     eprintln!(
         "\x1b[2m{} on {} | loaded in {:.1}s | GPU memory used {:.1} of {:.1} GB | context {}\x1b[0m",
         a.model,
-        e.model.gpu.describe(),
+        e.model.device().describe(),
         t.elapsed().as_secs_f64(),
         (total - free) as f64 / 1e9,
         total as f64 / 1e9,
@@ -152,9 +152,9 @@ const CYA: &str = "\x1b[36m";
 const RST: &str = "\x1b[0m";
 
 /// Terminal view of the reply: thinking dimmed, tool calls yellow.
-fn pretty(raw: &str) -> String {
+fn pretty(fmt: chat::Format, raw: &str) -> String {
     let mut s = String::new();
-    for seg in chat::segments(raw) {
+    for seg in fmt.segments(raw) {
         match seg.kind {
             chat::Kind::Thinking => s += &format!("{DIM}{}{RST}{}", visible(&seg.body), if seg.closed { "\n" } else { "" }),
             chat::Kind::Text => s += &format!("{}{}", visible(&seg.body), if seg.closed { "\n" } else { "" }),
@@ -252,7 +252,7 @@ fn chat_loop(a: Args) -> Result<()> {
             let mut raw = String::new();
             let (_, st) = e.generate(&ids, &a.params, |t| {
                 raw = t.to_string();
-                let p = pretty(t);
+                let p = pretty(tpl.format, t);
                 if p.len() > shown && p.is_char_boundary(shown) {
                     print!("{}", &p[shown..]);
                     let _ = std::io::stdout().flush();
@@ -268,7 +268,7 @@ fn chat_loop(a: Args) -> Result<()> {
                 st.completion_tokens as f64 / st.decode_s.max(1e-9),
                 st.prompt_tokens + st.completion_tokens
             );
-            let (msg, calls) = chat::assistant_message(&raw);
+            let (msg, calls) = tpl.format.assistant_message(&raw);
             msgs.push(msg);
             if calls.is_empty() {
                 break;
@@ -297,7 +297,7 @@ fn run_once(a: Args) -> Result<()> {
     let mut shown = 0usize;
     let raw_mode = a.raw;
     let (_, st) = e.generate(&ids, &a.params, |t| {
-        let p = if raw_mode { t.to_string() } else { pretty(t) };
+        let p = if raw_mode { t.to_string() } else { pretty(tpl.format, t) };
         if p.len() > shown && p.is_char_boundary(shown) {
             print!("{}", &p[shown..]);
             let _ = std::io::stdout().flush();
@@ -328,7 +328,7 @@ fn bench(a: Args) -> Result<()> {
         e.reset()?;
         let t = Instant::now();
         e.read(&ids)?;
-        e.model.gpu.sync()?;
+        e.model.device().sync()?;
         let pf = t.elapsed().as_secs_f64();
         e.reset()?;
         let (out, st) = e.generate(&ids[..n.min(128)], &p, |_| true)?;
@@ -401,7 +401,7 @@ fn main() {
         // development: the prompt token ids of {"messages", "tools", "effort"} on stdin (no GPU)
         "tokens" => (|| -> Result<()> {
             let dir = hub::resolve(&a.model)?;
-            let tpl = chat::Template::load(&dir)?;
+            let tpl = chat::Template::load(&dir, models::arch(&dir)?.format)?;
             let tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
             let j: Json = serde_json::from_reader(std::io::stdin())?;
             let text = tpl.render(j["messages"].as_array().unwrap(), j.get("tools"), j.get("effort"))?;

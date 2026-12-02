@@ -71,14 +71,32 @@ lokal bench -m MODEL [options]          prompt-reading and writing speed
 
 ## How it works
 
-- `src/n1.rs` is the model: 24 layers, the middle 12 run three times per token with messages between the
-  passes, block attention residuals, sliding-window and full attention with learned relative position bias
-  and per-token sinks, short convolutions, and top-8 experts (a few per layer in 3 bits, the rest in 2 bits).
-- `kernels/n1.cu` holds the GPU kernels. They read the file's 2/3/4-bit weights as they are. NVRTC compiles
-  them for the GPU found, so there is no PTX left for the driver to JIT.
+```
+src/
+  main.rs, server.rs     terminal chat and OpenAI-compatible server
+  engine.rs              cache reuse, sampling, generation (any model)
+  chat/                  chat template (the model's chat_template.jinja) and reply formats (inkling.rs)
+  backend/               the GPU device: memory, CUDA graphs, compiling and running a model's kernels
+  models/
+    mod.rs               the Model trait and the registry (config.json model_type -> architecture)
+    weights.rs           model.safetensors, memory-mapped
+    lokal_n1/            one folder per model
+      config.rs          what config.json must say
+      model.rs           the forward pass
+      ops.rs             the GPU operations the forward pass uses
+      nvidia/            those operations on NVIDIA: kernels.cu and how each one launches
+```
+
+- lokal-n1 (`src/models/lokal_n1/model.rs`): 24 layers, the middle 12 run three times per token with
+  messages between the passes, block attention residuals, sliding-window and full attention with learned
+  relative position bias and per-token sinks, short convolutions, and top-8 experts (a few per layer in
+  3 bits, the rest in 2 bits).
+- The kernels read the file's 2/3/4-bit weights as they are. NVRTC compiles them for the GPU found, so
+  there is no PTX left for the driver to JIT.
 - One token is recorded once as a CUDA graph and replayed, so writing costs no per-kernel launch overhead.
-- `src/backend` is the GPU interface the model is written against. AMD (HIP, the same kernel source) and
-  Apple silicon (Metal) are planned as further backends.
+- A new model is a new folder under `src/models/` and one line in `REGISTRY`. AMD (HIP, the same kernel
+  source) and Apple silicon (Metal) are planned as further platforms: a device in `src/backend/` and an
+  `amd/` or `metal/` folder next to a model's `nvidia/`.
 
 ## License
 

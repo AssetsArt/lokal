@@ -1,14 +1,15 @@
-//! Prompts and replies in lokal-n1's message format.
-//!
-//! The prompt is the model's own chat_template.jinja (rendered with minijinja); a reply is a
-//! sequence of segments `<|message_model|>NAME<|content_KIND|>BODY<|end_message|>` where KIND is
-//! `thinking`, `text` or `invoke_tool_json` (a tool call `{"name":..,"args":{..}}`).
+//! A model's chat format: the prompt is the model's own chat_template.jinja (rendered with minijinja);
+//! a reply is read by the reply format the model's registry entry names ([`Format`], one module each:
+//! `inkling` for lokal-n1).
+
+mod inkling;
 
 use minijinja::{Environment, Error, ErrorKind, Value};
 use serde_json::{json, Value as Json};
 
 pub struct Template {
     env: Environment<'static>,
+    pub format: Format,
 }
 
 /// JSON as Python's json.dumps writes it (ensure_ascii=False): separators (", ", ": ") unless
@@ -74,7 +75,7 @@ fn tojson(v: Value, kwargs: minijinja::value::Kwargs) -> Result<Value, Error> {
 }
 
 impl Template {
-    pub fn load(dir: &std::path::Path) -> crate::Result<Self> {
+    pub fn load(dir: &std::path::Path, format: Format) -> crate::Result<Self> {
         let src = std::fs::read_to_string(dir.join("chat_template.jinja"))?;
         // `generation` blocks mark the assistant's tokens for training; they render their body.
         let src = src.replace("{%- generation -%}", "").replace("{%- endgeneration -%}", "");
@@ -86,7 +87,7 @@ impl Template {
             Err(Error::new(ErrorKind::InvalidOperation, msg))
         });
         env.add_template_owned("chat", src)?;
-        Ok(Self { env })
+        Ok(Self { env, format })
     }
 
     /// messages / tools in OpenAI form; tool-call arguments may be JSON strings (they are parsed).
@@ -130,6 +131,13 @@ pub fn effort_value(s: &str) -> Json {
 // ---------------------------------------------------------------------------
 // Replies
 
+/// How a model writes its reply (thinking, text, tool calls).
+#[derive(Clone, Copy, Debug)]
+pub enum Format {
+    /// `<|message_model|>NAME<|content_KIND|>BODY<|end_message|>` segments (Inkling 2, lokal-n1).
+    Inkling,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
     Thinking,
@@ -146,51 +154,6 @@ pub struct Segment {
     pub closed: bool,
 }
 
-const MSG: &str = "<|message_model|>";
-const END: &str = "<|end_message|>";
-
-/// Splits raw reply text into segments; the last one may still be open.
-pub fn segments(raw: &str) -> Vec<Segment> {
-    let mut out = Vec::new();
-    let mut rest = raw;
-    while let Some(i) = rest.find(MSG) {
-        rest = &rest[i + MSG.len()..];
-        let Some(c) = rest.find("<|content_") else {
-            break;
-        };
-        let name = rest[..c].to_string();
-        let after = &rest[c + "<|content_".len()..];
-        let Some(e) = after.find("|>") else {
-            break;
-        };
-        let kind = match &after[..e] {
-            "thinking" => Kind::Thinking,
-            "text" => Kind::Text,
-            "invoke_tool_json" => Kind::Tool,
-            _ => Kind::Other,
-        };
-        let body_all = &after[e + 2..];
-        match body_all.find(END) {
-            Some(b) => {
-                out.push(Segment { name, kind, body: body_all[..b].to_string(), closed: true });
-                rest = &body_all[b + END.len()..];
-            }
-            None => {
-                // an unfinished segment: drop a trailing partial special token
-                let mut body = body_all.to_string();
-                if let Some(p) = body.rfind("<|") {
-                    if !body[p..].contains("|>") {
-                        body.truncate(p);
-                    }
-                }
-                out.push(Segment { name, kind, body, closed: false });
-                break;
-            }
-        }
-    }
-    out
-}
-
 #[derive(Debug, Clone)]
 pub struct ToolCall {
     pub id: String,
@@ -198,42 +161,50 @@ pub struct ToolCall {
     pub arguments: Json,
 }
 
-pub fn tool_call(seg: &Segment, n: usize) -> Option<ToolCall> {
-    let j: Json = serde_json::from_str(seg.body.trim()).ok()?;
-    let name = j.get("name").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| seg.name.clone());
-    let arguments = j.get("args").cloned().or_else(|| j.get("arguments").cloned()).unwrap_or_else(|| json!({}));
-    let id = format!("call_{}_{}", n, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros());
-    Some(ToolCall { id, name, arguments })
-}
-
-/// The assistant message of a finished reply (OpenAI form, arguments as JSON strings).
-pub fn assistant_message(raw: &str) -> (Json, Vec<ToolCall>) {
-    let mut think = Vec::new();
-    let mut text = String::new();
-    let mut calls = Vec::new();
-    for s in segments(raw) {
-        match s.kind {
-            Kind::Thinking => think.push(s.body.trim().to_string()),
-            Kind::Text => text.push_str(&s.body),
-            Kind::Tool => {
-                if let Some(c) = tool_call(&s, calls.len()) {
-                    calls.push(c);
-                }
-            }
-            Kind::Other => {}
+impl Format {
+    /// Splits raw reply text into segments; the last one may still be open.
+    pub fn segments(self, raw: &str) -> Vec<Segment> {
+        match self {
+            Format::Inkling => inkling::segments(raw),
         }
     }
-    let mut m = json!({"role": "assistant", "content": text});
-    if !think.is_empty() {
-        m["reasoning_content"] = json!(think.join("\n\n"));
+
+    /// The tool call in a tool segment; `n` numbers the calls of a reply.
+    pub fn tool_call(self, seg: &Segment, n: usize) -> Option<ToolCall> {
+        match self {
+            Format::Inkling => inkling::tool_call(seg, n),
+        }
     }
-    if !calls.is_empty() {
-        m["tool_calls"] = Json::Array(
-            calls
-                .iter()
-                .map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments.to_string()}}))
-                .collect(),
-        );
+
+    /// The assistant message of a finished reply (OpenAI form, arguments as JSON strings).
+    pub fn assistant_message(self, raw: &str) -> (Json, Vec<ToolCall>) {
+        let mut think = Vec::new();
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        for s in self.segments(raw) {
+            match s.kind {
+                Kind::Thinking => think.push(s.body.trim().to_string()),
+                Kind::Text => text.push_str(&s.body),
+                Kind::Tool => {
+                    if let Some(c) = self.tool_call(&s, calls.len()) {
+                        calls.push(c);
+                    }
+                }
+                Kind::Other => {}
+            }
+        }
+        let mut m = json!({"role": "assistant", "content": text});
+        if !think.is_empty() {
+            m["reasoning_content"] = json!(think.join("\n\n"));
+        }
+        if !calls.is_empty() {
+            m["tool_calls"] = Json::Array(
+                calls
+                    .iter()
+                    .map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments.to_string()}}))
+                    .collect(),
+            );
+        }
+        (m, calls)
     }
-    (m, calls)
 }

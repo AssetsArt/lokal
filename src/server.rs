@@ -1,7 +1,7 @@
 //! OpenAI-compatible HTTP server: /v1/chat/completions (tools, reasoning, streaming),
 //! /v1/completions, /v1/models, /health. One GPU worker thread; requests queue for it.
 
-use crate::chat::{self, Kind, Template};
+use crate::chat::{Format, Kind, Template};
 use crate::engine::{Engine, Params, Stats};
 use bytes::Bytes;
 use futures_util::stream::StreamExt;
@@ -94,15 +94,15 @@ fn usage(s: &Stats) -> Json {
 fn sse(j: &Json) -> Bytes { Bytes::from(format!("data: {j}\n\n")) }
 
 /// Turns the reply's growing text into OpenAI chat deltas.
-#[derive(Default)]
 struct Deltas {
+    format: Format,
     sent: Vec<usize>,
     tools: usize,
 }
 
 impl Deltas {
     fn next(&mut self, raw: &str, done: bool) -> Vec<Json> {
-        let segs = chat::segments(raw);
+        let segs = self.format.segments(raw);
         let mut out = Vec::new();
         for (i, s) in segs.iter().enumerate() {
             if self.sent.len() <= i {
@@ -123,7 +123,7 @@ impl Deltas {
                 }
                 Kind::Tool => {
                     if (s.closed || done) && self.sent[i] == 0 {
-                        if let Some(c) = chat::tool_call(s, self.tools) {
+                        if let Some(c) = self.format.tool_call(s, self.tools) {
                             out.push(json!({"tool_calls": [{
                                 "index": self.tools, "id": c.id, "type": "function",
                                 "function": {"name": c.name, "arguments": c.arguments.to_string()}
@@ -177,7 +177,7 @@ async fn chat_completions(sh: &'static Shared, req: Json) -> Response<Body> {
                 Ev::Text(t) => raw = t,
                 Ev::Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e),
                 Ev::Done(st) => {
-                    let (msg, calls) = chat::assistant_message(&raw);
+                    let (msg, calls) = sh.template.format.assistant_message(&raw);
                     let finish = if !calls.is_empty() { "tool_calls" } else { st.finish };
                     return full(StatusCode::OK, json!({
                         "id": id, "object": "chat.completion", "created": now(), "model": model,
@@ -197,7 +197,7 @@ async fn chat_completions(sh: &'static Shared, req: Json) -> Response<Body> {
                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish, "logprobs": null}]})
         };
         let _ = btx.send(sse(&chunk(json!({"role": "assistant", "content": ""}), Json::Null)));
-        let mut d = Deltas::default();
+        let mut d = Deltas { format: sh.template.format, sent: Vec::new(), tools: 0 };
         let mut raw = String::new();
         while let Some(ev) = rx.recv().await {
             match ev {
@@ -365,7 +365,7 @@ pub fn serve(mut engine: Engine, template: Template, name: String, host: &str, p
     let _ = CORS.set(cors);
     let (jtx, jrx) = mpsc::channel::<Job>();
     let tok = engine.tok.clone();
-    let max_ctx = engine.model.max_ctx;
+    let max_ctx = engine.model.max_ctx();
     std::thread::spawn(move || {
         for job in jrx {
             let tx = job.tx.clone();

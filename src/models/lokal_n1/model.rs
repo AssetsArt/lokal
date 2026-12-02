@@ -1,4 +1,4 @@
-//! lokal-n1: the forward pass, written against [`Backend`].
+//! lokal-n1: the forward pass, written against [`Ops`] (the model's GPU operations) and [`Device`].
 //!
 //! 24 layers; layers 6..18 (the core) run three times per token, each pass with
 //! its own caches, passes 2 and 3 taking messages from the pass before. Block
@@ -7,8 +7,11 @@
 //! bias, per-token sinks, short convolutions, top-8 experts (a few per layer in
 //! 3 bits, the rest in 2 bits), 4-bit attention and token tables.
 
-use crate::backend::{AttnPrep, Backend, Part, Ptr, Seg};
-use crate::weights::Weights;
+use super::config::Config;
+use super::ops::{AttnPrep, Ops, Part, Seg};
+use crate::backend::{Device, Gpu, Ptr};
+use crate::models::weights::Weights;
+use std::sync::Arc;
 
 pub struct Consts {
     pub hidden: usize,
@@ -43,7 +46,7 @@ const LOOP1: usize = 18;
 const PASSES: usize = 3;
 const NKVD: usize = 8 * 128;
 const WIN: usize = 1024;
-pub const EOS: u32 = 200006;
+const EOS: u32 = 200006;
 
 #[derive(Clone, Copy)]
 struct Q4 {
@@ -154,7 +157,8 @@ struct Scratch {
 }
 
 pub struct Model {
-    pub gpu: Box<dyn Backend>,
+    dev: Arc<dyn Device>,
+    ops: Box<dyn Ops>,
     embed_codes: Ptr,
     embed_scale: Ptr,
     embed_norm: Ptr,
@@ -163,20 +167,23 @@ pub struct Model {
     q_final: Ptr,
     norm: Ptr,
     head: Q4,
-    pub vocab: usize,
+    vocab: usize,
     caches: Vec<Cache>,
     s: Scratch,
-    pub chunk: usize,
-    pub max_ctx: usize,
+    chunk: usize,
+    max_ctx: usize,
     graph: Option<usize>,
 }
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).collect() }
 
 impl Model {
-    pub fn load(dir: &std::path::Path, gpu: Box<dyn Backend>, max_ctx: usize, chunk: usize) -> crate::Result<Self> {
+    pub fn load(dir: &std::path::Path, gpu: &Gpu, max_ctx: usize, chunk: usize) -> crate::Result<Self> {
+        let cfg = Config::load(dir)?;
+        let ops = super::ops::open(gpu)?;
+        let dev = gpu.device();
         let w = Weights::open(dir)?;
-        let cfg = crate::config::Config::load(dir)?;
+        let gpu = &*dev;
         let up = |name: &str| -> crate::Result<Ptr> { gpu.upload(w.bytes(name)?) };
         let q4 = |name: &str| -> crate::Result<Q4> {
             let (cs, ss) = (w.shape(&format!("{name}.codes4"))?, w.shape(&format!("{name}.scale"))?);
@@ -377,29 +384,30 @@ impl Model {
             chunk,
             max_ctx,
             graph: None,
-            gpu,
+            ops,
+            dev,
         })
     }
 
     /// Clears the conversation state (convolution states; caches are overwritten by position).
-    pub fn reset(&self) -> crate::Result<()> {
+    fn reset_caches(&self) -> crate::Result<()> {
         for c in &self.caches {
-            self.gpu.zero(c.ck, 3 * NKVD * 4)?;
-            self.gpu.zero(c.cv, 3 * NKVD * 4)?;
-            self.gpu.zero(c.ca, 3 * H * 4)?;
-            self.gpu.zero(c.cm, 3 * H * 4)?;
+            self.dev.zero(c.ck, 3 * NKVD * 4)?;
+            self.dev.zero(c.cv, 3 * NKVD * 4)?;
+            self.dev.zero(c.ca, 3 * H * 4)?;
+            self.dev.zero(c.cm, 3 * H * 4)?;
         }
         Ok(())
     }
 
     fn mm(&self, x: Ptr, w: &Q4, y: Ptr, t: usize) -> crate::Result<()> {
-        self.gpu.q4mv(x, w.k, w.codes, w.scale, w.n, w.k, w.group, y, w.n, 0, 0.0, t)
+        self.ops.q4mv(x, w.k, w.codes, w.scale, w.n, w.k, w.group, y, w.n, 0, 0.0, t)
     }
 
     /// One layer on t tokens. `blocks`: the block states so far; `msgs`: pass messages (q, k, v, mlp).
     fn layer(&self, l: usize, cache: usize, h: Ptr, blocks: &[Ptr], msgs: Option<Ptr>, out: Ptr, t: usize)
              -> crate::Result<()> {
-        let g = &*self.gpu;
+        let g = &*self.ops;
         let s = &self.s;
         let ly = &self.layers[l];
         let c = &self.caches[cache];
@@ -495,7 +503,7 @@ impl Model {
 
     /// Runs t tokens (already in s.ids, position in s.pos) and leaves the last token's softcapped logits in s.logits.
     fn forward_t(&self, t: usize) -> crate::Result<()> {
-        let g = &*self.gpu;
+        let (g, d) = (&*self.ops, &*self.dev);
         let s = &self.s;
         let n = t * H;
         let bytes = n * 4;
@@ -507,7 +515,7 @@ impl Model {
             let (hin, hout) = (s.h[*cur], s.h[1 - *cur]);
             self.layer(l, cache, hin, blocks, msgs, hout, t)?;
             if let Some(b) = slot {
-                g.copy(b, hin, bytes)?;
+                d.copy(b, hin, bytes)?;
                 blocks.push(b);
             }
             *cur = 1 - *cur;
@@ -516,12 +524,12 @@ impl Model {
         for l in 0..LOOP0 {
             run(l, l, &mut blocks, None, (l == 0).then_some(s.b0), &mut cur)?;
         }
-        g.copy(s.pre_h, s.h[cur], bytes)?;
+        d.copy(s.pre_h, s.h[cur], bytes)?;
         for pass in 0..PASSES {
             let par = pass % 2;
             let mut bl = vec![s.b0];
             if pass > 0 {
-                g.copy(s.h[cur], s.pre_h, bytes)?;
+                d.copy(s.h[cur], s.pre_h, bytes)?;
             }
             for (i, l) in (LOOP0..LOOP1).enumerate() {
                 let cache = if pass == 0 { l } else { NL + (pass - 1) * (LOOP1 - LOOP0) + i };
@@ -539,7 +547,7 @@ impl Model {
                 };
                 run(l, cache, &mut bl, msgs, slot, &mut cur)?;
             }
-            g.copy(s.pass_h[par], s.h[cur], bytes)?;
+            d.copy(s.pass_h[par], s.h[cur], bytes)?;
             blocks = bl;
         }
         for l in LOOP1..NL {
@@ -557,13 +565,23 @@ impl Model {
 
     fn set_inputs(&self, ids: &[u32], pos: usize) -> crate::Result<()> {
         let b: Vec<u8> = ids.iter().flat_map(|&i| (i as i32).to_ne_bytes()).collect();
-        self.gpu.write(self.s.ids, &b)?;
-        self.gpu.write(self.s.pos, &(pos as i32).to_ne_bytes())?;
+        self.dev.write(self.s.ids, &b)?;
+        self.dev.write(self.s.pos, &(pos as i32).to_ne_bytes())?;
         Ok(())
     }
+}
+
+impl crate::models::Model for Model {
+    fn device(&self) -> &dyn Device { &*self.dev }
+
+    fn max_ctx(&self) -> usize { self.max_ctx }
+
+    fn eos(&self) -> u32 { EOS }
+
+    fn reset(&mut self) -> crate::Result<()> { self.reset_caches() }
 
     /// Reads `ids` at positions pos.. in chunks; the last token's logits stay on the device.
-    pub fn prefill(&mut self, ids: &[u32], pos: usize) -> crate::Result<()> {
+    fn prefill(&mut self, ids: &[u32], pos: usize) -> crate::Result<()> {
         if pos + ids.len() > self.max_ctx {
             return Err(format!("context full: {} tokens of {}", pos + ids.len(), self.max_ctx).into());
         }
@@ -575,7 +593,7 @@ impl Model {
     }
 
     /// One token at position pos (recorded once as a graph, then replayed).
-    pub fn step(&mut self, id: u32, pos: usize) -> crate::Result<()> {
+    fn step(&mut self, id: u32, pos: usize) -> crate::Result<()> {
         if pos + 1 > self.max_ctx {
             return Err(format!("context full: {} tokens", self.max_ctx).into());
         }
@@ -584,28 +602,28 @@ impl Model {
             return self.forward_t(1);
         }
         match self.graph {
-            Some(gid) => self.gpu.replay(gid),
+            Some(gid) => self.dev.replay(gid),
             None => {
-                self.gpu.begin_record()?;
+                self.dev.begin_record()?;
                 let r = self.forward_t(1);
-                let gid = self.gpu.end_record()?;
+                let gid = self.dev.end_record()?;
                 r?;
                 self.graph = Some(gid);
-                self.gpu.replay(gid)
+                self.dev.replay(gid)
             }
         }
     }
 
-    pub fn logits(&self) -> crate::Result<Vec<f32>> {
+    fn logits(&self) -> crate::Result<Vec<f32>> {
         let mut b = vec![0u8; self.vocab * 4];
-        self.gpu.read(self.s.logits, &mut b)?;
+        self.dev.read(self.s.logits, &mut b)?;
         Ok(b.chunks_exact(4).map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
 
-    pub fn argmax(&self) -> crate::Result<u32> {
-        self.gpu.argmax(self.s.logits, self.vocab, self.s.tok)?;
+    fn argmax(&self) -> crate::Result<u32> {
+        self.ops.argmax(self.s.logits, self.vocab, self.s.tok)?;
         let mut b = [0u8; 4];
-        self.gpu.read(self.s.tok, &mut b)?;
+        self.dev.read(self.s.tok, &mut b)?;
         Ok(i32::from_ne_bytes(b) as u32)
     }
 }
