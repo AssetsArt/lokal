@@ -270,7 +270,7 @@ extern "C" __global__ void rms_w(const float* x, const bf16* w, float* out, int 
 template <int NQ>
 __device__ __forceinline__ void mix_body(const float* s0, const float* s1, const float* s2, const float* s3,
                                          const float* s4, const float* s5, int n, const float* q, int m, float* out,
-                                         int T, const bf16* nw) {
+                                         int T, const bf16* nw, bf16* outh) {
     const int PER = 3, NT = 768, NS = 6, NA = NS + NS * NQ;
     __shared__ float part[NT / 32][NA];
     __shared__ float tot[NA];
@@ -342,7 +342,9 @@ __device__ __forceinline__ void mix_body(const float* s0, const float* s1, const
 #pragma unroll
         for (int k = 0; k < PER; k++) {
             int c = threadIdx.x + k * NT;
-            out[((long)j * T + t) * H + c] = nw ? rbf(o[k] * r * bf(nw[c])) : o[k];
+            float ov = nw ? rbf(o[k] * r * bf(nw[c])) : o[k];
+            out[((long)j * T + t) * H + c] = ov;
+            if (outh) outh[((long)j * T + t) * H + c] = tobf(ov);
         }
     }
 }
@@ -350,10 +352,10 @@ __device__ __forceinline__ void mix_body(const float* s0, const float* s1, const
 // Variants by the number of queries, so only the needed reductions run.
 extern "C" __global__ void mix(const float* s0, const float* s1, const float* s2, const float* s3,
                                const float* s4, const float* s5, int n, const float* q, int m, float* out, int T,
-                               const bf16* nw) { pdl_start();
-    if (m == 1) mix_body<1>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw);
-    else if (m == 3) mix_body<3>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw);
-    else mix_body<4>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw);
+                               const bf16* nw, bf16* outh) { pdl_start();
+    if (m == 1) mix_body<1>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw, outh);
+    else if (m == 3) mix_body<3>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw, outh);
+    else mix_body<4>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw, outh);
 }
 
 // Message controllers (loop passes 2 and 3): each mixes a pass message m into a stream h:
@@ -476,6 +478,7 @@ struct Norms {
     const float* x[3];
     const bf16* w[3];
     float* out[3];
+    bf16* outh[3];  // row-major bf16 copies (Humming's inputs), or 0
 };
 // rms3 that also writes bf16 copies in the 4-bit fragment order (for the few-token matrices). outh[j] may be 0.
 struct NormsP {
@@ -507,7 +510,12 @@ extern "C" __global__ void rms3(Norms N) { pdl_start();
     for (int i = threadIdx.x; i < H; i += blockDim.x) ss += xr[i] * xr[i];
     ss = block_sum(ss, red);
     float r = rsqrtf(ss / H + EPS);
-    for (int i = threadIdx.x; i < H; i += blockDim.x) N.out[j][(long)blockIdx.x * H + i] = rbf(xr[i] * r * bf(N.w[j][i]));
+    bf16* oh = N.outh[j];
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        float v = rbf(xr[i] * r * bf(N.w[j][i]));
+        N.out[j][(long)blockIdx.x * H + i] = v;
+        if (oh) oh[(long)blockIdx.x * H + i] = tobf(v);
+    }
 }
 
 __device__ __forceinline__ unsigned pack2(float a, float b) { return (unsigned)tobf(a) | ((unsigned)tobf(b) << 16); }
@@ -4052,6 +4060,93 @@ extern "C" __global__ void __launch_bounds__(256) gate_out_t(Gates G, int T) { p
             long o = (long)t * H + c0 + tx + 16 * j;
             G.out[gi][o] = (1.f - tanhf(f[i][j])) * G.h[gi][o] + tanhf(g[i][j]) * G.m[gi][o];
         }
+}
+
+// gate_out then the sublayer's RMS norm (rms3) for a prompt, fused: the blend of 16 tokens x all H channels stays in
+// registers (16 warps x 144 channels; f, g on tensor cores from z (bf16) and fw / gw), the rows' norms come from shared
+// memory, and only the normed outputs are written (f32, and bf16 copies when outh != 0); the blend itself is not stored.
+// grid (ceil(T / 16), n gates), block 512.
+struct GateNorm {
+    const bf16* w[3];
+    float* out[3];
+    bf16* outh[3];
+};
+extern "C" __global__ void __launch_bounds__(512, 1) gate_rms(Gates G, GateNorm N, int T) { pdl_start();
+    constexpr int NW = 16, NT = H / NW / 8;
+    __shared__ float part[NW][16];
+    __shared__ float rr[16];
+    int gi = blockIdx.y, t0 = blockIdx.x * 16;
+    int lane = threadIdx.x % WARP, w = threadIdx.x / WARP, g = lane / 4, tq = lane % 4;
+    int ra = t0 + g, rb = t0 + g + 8;
+    bool oka = ra < T, okb = rb < T;
+    const float* za = G.z + ((long)gi * T + ra) * 64;
+    const float* zb = G.z + ((long)gi * T + rb) * 64;
+    unsigned A[4][4];
+#pragma unroll
+    for (int ks = 0; ks < 4; ks++) {
+        int k = ks * 16 + 2 * tq;
+        A[ks][0] = oka ? pack2h(za[k], za[k + 1]) : 0u;
+        A[ks][1] = okb ? pack2h(zb[k], zb[k + 1]) : 0u;
+        A[ks][2] = oka ? pack2h(za[k + 8], za[k + 9]) : 0u;
+        A[ks][3] = okb ? pack2h(zb[k + 8], zb[k + 9]) : 0u;
+    }
+    const bf16* fw = G.fw[gi];
+    const bf16* gw = G.gw[gi];
+    const float* hp = G.h[gi];
+    const float* mp = G.m[gi];
+    float y[NT][4];
+    float sa = 0.f, sb = 0.f;
+#pragma unroll
+    for (int j = 0; j < NT; j++) {
+        int n0 = (w * NT + j) * 8;
+        float f[4] = {0.f, 0.f, 0.f, 0.f}, q[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int ks = 0; ks < 4; ks++) {
+            const bf16* fr = fw + (long)(n0 + g) * 64 + ks * 16 + 2 * tq;
+            const bf16* gr = gw + (long)(n0 + g) * 64 + ks * 16 + 2 * tq;
+            mma16816(f, A[ks][0], A[ks][1], A[ks][2], A[ks][3], *(const unsigned*)fr, *(const unsigned*)(fr + 8));
+            mma16816(q, A[ks][0], A[ks][1], A[ks][2], A[ks][3], *(const unsigned*)gr, *(const unsigned*)(gr + 8));
+        }
+        int c = n0 + 2 * tq;
+        float2 ha = make_float2(0.f, 0.f), ma = ha, hb = ha, mb = ha;
+        if (oka) { ha = *(const float2*)(hp + (long)ra * H + c); ma = *(const float2*)(mp + (long)ra * H + c); }
+        if (okb) { hb = *(const float2*)(hp + (long)rb * H + c); mb = *(const float2*)(mp + (long)rb * H + c); }
+        y[j][0] = (1.f - tanhf(f[0])) * ha.x + tanhf(q[0]) * ma.x;
+        y[j][1] = (1.f - tanhf(f[1])) * ha.y + tanhf(q[1]) * ma.y;
+        y[j][2] = (1.f - tanhf(f[2])) * hb.x + tanhf(q[2]) * mb.x;
+        y[j][3] = (1.f - tanhf(f[3])) * hb.y + tanhf(q[3]) * mb.y;
+        sa += y[j][0] * y[j][0] + y[j][1] * y[j][1];
+        sb += y[j][2] * y[j][2] + y[j][3] * y[j][3];
+    }
+    sa += __shfl_xor_sync(0xffffffffu, sa, 1); sa += __shfl_xor_sync(0xffffffffu, sa, 2);
+    sb += __shfl_xor_sync(0xffffffffu, sb, 1); sb += __shfl_xor_sync(0xffffffffu, sb, 2);
+    if (tq == 0) { part[w][g] = sa; part[w][g + 8] = sb; }
+    __syncthreads();
+    if (threadIdx.x < 16) {
+        float x = 0.f;
+        for (int i = 0; i < NW; i++) x += part[i][threadIdx.x];
+        rr[threadIdx.x] = rsqrtf(x / H + EPS);
+    }
+    __syncthreads();
+    float r0 = rr[g], r1 = rr[g + 8];
+    const bf16* nw = N.w[gi];
+    float* out = N.out[gi];
+    bf16* oh = N.outh[gi];
+#pragma unroll
+    for (int j = 0; j < NT; j++) {
+        int c = (w * NT + j) * 8 + 2 * tq;
+        float w0 = bf(nw[c]), w1 = bf(nw[c + 1]);
+        if (oka) {
+            float o0 = rbf(y[j][0] * r0 * w0), o1 = rbf(y[j][1] * r0 * w1);
+            *(float2*)(out + (long)ra * H + c) = make_float2(o0, o1);
+            if (oh) *(unsigned*)(oh + (long)ra * H + c) = pack2h(o0, o1);
+        }
+        if (okb) {
+            float o0 = rbf(y[j][2] * r1 * w0), o1 = rbf(y[j][3] * r1 * w1);
+            *(float2*)(out + (long)rb * H + c) = make_float2(o0, o1);
+            if (oh) *(unsigned*)(oh + (long)rb * H + c) = pack2h(o0, o1);
+        }
+    }
 }
 
 // gate_z on tensor cores: 16 tokens of one controller per block; warp w takes a quarter of K (h or m, half of H)

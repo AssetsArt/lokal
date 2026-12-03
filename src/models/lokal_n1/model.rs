@@ -608,15 +608,21 @@ impl Model {
                 xv = xq;
             }
         }
+        let few = matches!(rows, Rows::Batch) && t >= FEW_MIN;
+        // the gates and the q/k/v norms in one pass when the backend can (prompts)
+        let mut normed = false;
         if let (Some(gs), Some(_)) = (&ly.gates, msgs) {
             let m = |i| msg(i).unwrap();
             let io = |i: usize, x: Ptr| [x, m(i), gs[i].down, gs[i].fw, gs[i].gw, s.g[i]];
-            g.gates(&[io(0, xq), io(1, xk), io(2, xv)], s.z, t)?;
+            let ios = [io(0, xq), io(1, xk), io(2, xv)];
+            normed = !few && g.gates_rms(&ios, s.z, &[(ly.norm_q, s.hq), (ly.norm_k, s.hk), (ly.norm_v, s.hv)], t)?;
+            if !normed {
+                g.gates(&ios, s.z, t)?;
+            }
             xq = s.g[0];
             xk = s.g[1];
             xv = s.g[2];
         }
-        let few = matches!(rows, Rows::Batch) && t >= FEW_MIN;
         // few: bf16 copies in fragment order for the tensor-core matrices (hqh, hkh, hvh, atth)
         let hb = |i: usize| s.hh + (i * t * H * 2) as u64;
         let (hk, hv, hkh, hvh) = if xk == xq && xv == xq && ly.sliding {
@@ -629,7 +635,7 @@ impl Model {
         } else {
             if few {
                 g.rms3h(&[(xq, ly.norm_q, s.hq, hb(0)), (xk, ly.norm_k, s.hk, hb(1)), (xv, ly.norm_v, s.hv, hb(2))], t)?;
-            } else {
+            } else if !normed {
                 g.rms3(&[(xq, ly.norm_q, s.hq), (xk, ly.norm_k, s.hk), (xv, ly.norm_v, s.hv)], t)?;
             }
             (s.hk, s.hv, hb(1), hb(2))
@@ -703,8 +709,11 @@ impl Model {
         stack.push(resid);
         if let (Some(gs), Some(m3)) = (&ly.gates, msg(3)) {
             g.mix(&stack, ly.q_mlp, 1, s.mixo, t, 0)?;
-            g.gates(&[[s.mixo, m3, gs[3].down, gs[3].fw, gs[3].gw, s.g[0]]], s.z, t)?;
-            g.rms3(&[(s.g[0], ly.norm_mlp, s.xn)], t)?;
+            let io = [[s.mixo, m3, gs[3].down, gs[3].fw, gs[3].gw, s.g[0]]];
+            if !g.gates_rms(&io, s.z, &[(ly.norm_mlp, s.xn)], t)? {
+                g.gates(&io, s.z, t)?;
+                g.rms3(&[(s.g[0], ly.norm_mlp, s.xn)], t)?;
+            }
         } else {
             g.mix(&stack, ly.q_mlp, 1, s.xn, t, ly.norm_mlp)?;
         }

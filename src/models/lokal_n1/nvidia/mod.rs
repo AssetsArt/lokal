@@ -26,7 +26,7 @@ const SPLIT_BELOW: usize = 100;
 const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
-    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
+    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "gate_rms", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8",
     "lb_scale", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma",
@@ -74,6 +74,9 @@ pub struct Nvidia {
     hum_out2: std::sync::Mutex<(Ptr, usize)>,
     /// where those outputs are: (the f32 buffer a matrix would have written, bf16 slice, row length)
     hview: std::sync::Mutex<Vec<(Ptr, Ptr, usize)>>,
+    /// bf16 copies written by rms3 / mix next to their f32 outputs (Humming's inputs), by f32 buffer, and which are current
+    twins: std::sync::Mutex<std::collections::HashMap<Ptr, (Ptr, usize)>>,
+    fresh: std::sync::Mutex<Vec<Ptr>>,
 }
 
 /// Tile counters held for the split few-token matrices.
@@ -100,7 +103,9 @@ impl Nvidia {
                   hum_d: std::sync::Mutex::new(std::collections::HashMap::new()),
                   hum_out: std::sync::Mutex::new((0, 0)),
                   hum_out2: std::sync::Mutex::new((0, 0)),
-                  hview: std::sync::Mutex::new(Vec::new()) })
+                  hview: std::sync::Mutex::new(Vec::new()),
+                  twins: std::sync::Mutex::new(std::collections::HashMap::new()),
+                  fresh: std::sync::Mutex::new(Vec::new()) })
     }
 
     /// Dynamic shared memory of a few-token kernel.
@@ -296,7 +301,7 @@ impl Nvidia {
         let so = gu + gu_b as u64;
         let ei = so + so_b as u64;
         let ntp = ei + ei_b as u64;
-        self.go("hum_bf16", (div(t * hh, 1024), 1, 1), 256, 0, Args::default().p(x).p(xb).l((t * hh) as i64))?;
+        let xb = self.bf16_in(x, t, hh, xb)?;
         self.go("hum_align", (1, 1, 1), 1024, 0,
                 Args::default().p(offs).p(pairs).i(np as i64).i(n as i64).i(t as i64).i(cap as i64).p(so).p(ei).p(ntp))?;
         let parts = [(np, 3u32, 0usize), (ne, 2u32, 1usize)];
@@ -320,6 +325,50 @@ impl Nvidia {
         }
         self.go("moe_sum_h", (t as u32, 1, 1), (hh / 8) as u32, 0, Args::default().p(ypair).p(wt).p(out))?;
         Ok(true)
+    }
+
+    /// Humming in use for prompts.
+    fn hum_live(&self) -> bool {
+        self.hum.is_some() && !self.hum_off.load(std::sync::atomic::Ordering::Relaxed) && std::env::var_os("LOKAL_HUMMING_OFF").is_none()
+            && std::env::var_os("LOKAL_TWIN_OFF").is_none()
+    }
+
+    /// The bf16 copy buffer of the f32 output `y` (at least `bytes`), marked current.
+    fn twin(&self, y: Ptr, bytes: usize) -> crate::Result<Ptr> {
+        use crate::backend::Device;
+        let mut m = self.twins.lock().unwrap();
+        let e = m.entry(y).or_insert((0, 0));
+        if e.1 < bytes {
+            if e.0 != 0 {
+                self.gpu.sync()?;
+                self.gpu.free(e.0)?;
+            }
+            let n = bytes.next_power_of_two();
+            *e = (self.gpu.alloc(n)?, n);
+        }
+        let mut f = self.fresh.lock().unwrap();
+        if !f.contains(&y) {
+            f.push(y);
+        }
+        Ok(e.0)
+    }
+
+    /// `y` is written without its bf16 copy.
+    fn stale(&self, y: Ptr) {
+        self.fresh.lock().unwrap().retain(|&p| p != y);
+    }
+
+    /// x [t, k] as bf16 for Humming: its current copy, or converted into `scratch`.
+    fn bf16_in(&self, x: Ptr, t: usize, k: usize, scratch: Ptr) -> crate::Result<Ptr> {
+        if self.fresh.lock().unwrap().contains(&x) {
+            if let Some(&(p, n)) = self.twins.lock().unwrap().get(&x) {
+                if n >= t * k * 2 {
+                    return Ok(p);
+                }
+            }
+        }
+        self.go("hum_bf16", (div(t * k, 1024), 1, 1), 256, 0, Args::default().p(x).p(scratch).l((t * k) as i64))?;
+        Ok(scratch)
     }
 
     /// The bf16 slice and row length standing in for the f32 output `y` of a dense matrix (Humming), or (0, 0).
@@ -427,8 +476,7 @@ impl Nvidia {
         let mut view = Vec::new();
         let mut c = out;
         for (i, ((x, g), &(wc, ws, np))) in groups.iter().zip(&preps).enumerate() {
-            let a = xb + (i * t * kk * 2) as u64;
-            self.go("hum_bf16", (div(t * kk, 1024), 1, 1), 256, 0, Args::default().p(*x).p(a).l((t * kk) as i64))?;
+            let a = self.bf16_in(*x, t, kk, xb + (i * t * kk * 2) as u64)?;
             h.dense_gemm(&self.gpu, np, kk, a, wc, c, ws, t)?;
             let mut off = 0usize;
             for sg in g {
@@ -472,7 +520,7 @@ impl Nvidia {
             o.0
         };
         let a = self.stage(t * k * 2)?;
-        self.go("hum_bf16", (div(t * k, 1024), 1, 1), 256, 0, Args::default().p(x).p(a).l((t * k) as i64))?;
+        let a = self.bf16_in(x, t, k, a)?;
         h.dense_gemm(&self.gpu, np, k, a, wc, out, ws, t)?;
         let mut v = self.hview.lock().unwrap();
         v.retain(|e| e.0 != y);
@@ -609,7 +657,9 @@ impl Ops for Nvidia {
         for i in 0..6 {
             a = a.p(*states.get(i).unwrap_or(&0));
         }
-        self.go("mix", (t as u32, 1, 1), 768, 0, a.i(states.len() as i64).p(q).i(m as i64).p(out).i(t as i64).p(norm))
+        self.stale(out);
+        let outh = if norm != 0 && t >= MMA_MIN && self.hum_live() { self.twin(out, t * C.hidden * 2)? } else { 0 };
+        self.go("mix", (t as u32, 1, 1), 768, 0, a.i(states.len() as i64).p(q).i(m as i64).p(out).i(t as i64).p(norm).p(outh))
     }
 
     fn gates(&self, g: &[GateIo], z: Ptr, t: usize) -> crate::Result<()> {
@@ -639,6 +689,42 @@ impl Ops for Nvidia {
         self.go("gate_out", (div(C.hidden, rows), n, t as u32), 256, 0, Args::default().raw(b).i(t as i64))
     }
 
+    fn gates_rms(&self, g: &[GateIo], z: Ptr, n: &[(Ptr, Ptr)], t: usize) -> crate::Result<bool> {
+        if t < MMA_MIN || g.len() != n.len() || std::env::var_os("LOKAL_GATE_RMS_OFF").is_some()
+            || std::env::var_os("LOKAL_GATE_OLD").is_some() || C.hidden % 128 != 0 {
+            return Ok(false);
+        }
+        let mut b = Vec::new();
+        for field in 0..6 {
+            for i in 0..3 {
+                b.extend_from_slice(&g.get(i).map(|x| x[field]).unwrap_or(0).to_ne_bytes());
+            }
+        }
+        b.extend_from_slice(&z.to_ne_bytes());
+        let ng = g.len() as u32;
+        self.go("gate_z_mma", (1, ng, div(t, 16)), 128, 0, Args::default().raw(b.clone()).i(t as i64))?;
+        let live = self.hum_live();
+        let mut nb = Vec::new();
+        for i in 0..3 {
+            nb.extend_from_slice(&n.get(i).map(|x| x.0).unwrap_or(0).to_ne_bytes());
+        }
+        for i in 0..3 {
+            nb.extend_from_slice(&n.get(i).map(|x| x.1).unwrap_or(0).to_ne_bytes());
+        }
+        for i in 0..3 {
+            let h = match n.get(i) {
+                Some(x) => {
+                    self.stale(x.1);
+                    if live { self.twin(x.1, t * C.hidden * 2)? } else { 0 }
+                }
+                None => 0,
+            };
+            nb.extend_from_slice(&h.to_ne_bytes());
+        }
+        self.go("gate_rms", (div(t, 16), ng, 1), 512, 0, Args::default().raw(b).raw(nb).i(t as i64))?;
+        Ok(true)
+    }
+
     fn rms3(&self, n: &[(Ptr, Ptr, Ptr)], t: usize) -> crate::Result<()> {
         assert!(!n.is_empty() && n.len() <= 3);
         let mut b = Vec::new();
@@ -647,6 +733,18 @@ impl Ops for Nvidia {
                 let v = n.get(i).map(|x| [x.0, x.1, x.2][f]).unwrap_or(0);
                 b.extend_from_slice(&v.to_ne_bytes());
             }
+        }
+        // bf16 copies of a prompt's outputs for Humming
+        let live = t >= MMA_MIN && self.hum_live();
+        for i in 0..3 {
+            let h = match n.get(i) {
+                Some(x) => {
+                    self.stale(x.2);
+                    if live { self.twin(x.2, t * C.hidden * 2)? } else { 0 }
+                }
+                None => 0,
+            };
+            b.extend_from_slice(&h.to_ne_bytes());
         }
         self.go("rms3", (t as u32, n.len() as u32, 1), 768, 0, Args::default().raw(b))
     }
@@ -1044,6 +1142,9 @@ impl Ops for Nvidia {
                 let v = n.get(i).map(|x| [x.0, x.1, x.2, x.3][f]).unwrap_or(0);
                 b.extend_from_slice(&v.to_ne_bytes());
             }
+        }
+        for x in n {
+            self.stale(x.2);
         }
         self.go("rms3p", (t as u32, n.len() as u32, 1), 768, 0, Args::default().raw(b))
     }

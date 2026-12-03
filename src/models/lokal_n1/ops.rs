@@ -82,6 +82,9 @@ pub trait Ops: Send + Sync {
     fn mix(&self, states: &[Ptr], q: Ptr, m: usize, out: Ptr, t: usize, norm: Ptr) -> crate::Result<()>;
     /// Up to 3 message controllers; z: scratch of at least g.len() * t * 64 floats (callers allocate 3 * t * 64).
     fn gates(&self, g: &[GateIo], z: Ptr, t: usize) -> crate::Result<()>;
+    /// gates followed by the RMS norms of their outputs, (norm weight, out) per gate, in one pass when the backend
+    /// can (the gates' own outputs are then not written); false: not done, call gates and rms3.
+    fn gates_rms(&self, _g: &[GateIo], _z: Ptr, _n: &[(Ptr, Ptr)], _t: usize) -> crate::Result<bool> { Ok(false) }
     /// Up to 3 RMS norms with weights: (x, w, out).
     fn rms3(&self, n: &[(Ptr, Ptr, Ptr)], t: usize) -> crate::Result<()>;
     /// Several 4-bit matrices (K = hidden, group 32) with their own inputs, outputs bf16.
