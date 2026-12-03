@@ -24,17 +24,22 @@ const SPLIT_BELOW: usize = 100;
 const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
-    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "moe_up_mma2", "moe_down_mma2", "router_t", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
+    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8",
     "lb_scale", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
-const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "attend_fa", "moe_up_few", "moe_down_few", "q4s_few",
+const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "attend_fa", "attend_fa2", "moe_up_few", "moe_down_few", "q4s_few",
                              "q4s_few16", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2"];
 
+/// Query heads and head size (kernels.cu NH, HD).
+const ATT_NH: usize = 24;
+const ATT_HD: usize = 128;
 /// Dynamic shared memory of attend_fa (kernels.cu).
 const FA_SMEM: u32 = 67328;
+/// Dynamic shared memory of attend_fa2 (kernels.cu).
+const FA2_SMEM: u32 = 101120;
 
 pub struct Nvidia {
     gpu: Arc<Cuda>,
@@ -411,10 +416,27 @@ impl Ops for Nvidia {
     fn attend(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, pos: Ptr,
               ring: usize, sliding: bool, out: Ptr, t: usize, kvb: usize) -> crate::Result<()> {
         if t >= MMA_MIN && std::env::var_os("LOKAL_ATTN_TILE").is_none() {
-            // tensor cores (kernels.cu attend_fa: 64 tokens of one kv head per block, 12 warps)
-            self.go("attend_fa", (8, div(t, 64), 1), 384, FA_SMEM,
+            // tensor cores (kernels.cu attend_fa: 64 tokens of one kv head per block, 12 warps); the keys of a long
+            // full-attention cache split over more blocks and combined by attend_merge
+            let ns: usize = std::env::var("LOKAL_ATTN_SPLIT").ok().and_then(|v| v.parse().ok())
+                .unwrap_or(if !sliding && ring >= 8192 { 4 } else { 1 }).clamp(1, 16);
+            let (po, pml, psk) = if ns > 1 {
+                let rows = ns * t * ATT_NH;
+                let base = self.stage(rows * ATT_HD * 4 + rows * 8 + t * ATT_NH * 4)?;
+                let po = base;
+                let pml = po + (rows * ATT_HD * 4) as u64;
+                (po, pml, pml + (rows * 8) as u64)
+            } else {
+                (0, 0, 0)
+            };
+            let (kf, sm) = if std::env::var_os("LOKAL_ATTN_FA1").is_none() { ("attend_fa2", FA2_SMEM) } else { ("attend_fa", FA_SMEM) };
+            self.go(kf, (8, div(t, 64), ns as u32), 384, sm,
                 Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(pos).i(ring as i64)
-                    .i(sliding as i64).p(out).i(t as i64).i(kvb as i64))?;
+                    .i(sliding as i64).p(out).i(t as i64).i(kvb as i64).i(ns as i64).p(po).p(pml).p(psk))?;
+            if ns > 1 {
+                self.go("attend_merge", (ATT_NH as u32, t as u32, 1), ATT_HD as u32, 0,
+                    Args::default().p(po).p(pml).p(psk).p(gatev).p(out).i(t as i64).i(ns as i64).i(kvb as i64))?;
+            }
         } else if t >= MMA_MIN {
             self.go("attend_tile", (24, div(t, 16), 1), 256, 36 * 1024,
                 Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(pos).i(ring as i64)

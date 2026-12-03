@@ -122,7 +122,7 @@ impl Cuda {
     }
 
     /// Compiles (or takes from the cache) a model's kernel source and looks up `names`; the kernels
-    /// in `big_smem` may use up to 96 KB of dynamic shared memory.
+    /// in `big_smem` may use as much dynamic shared memory as the GPU allows one block.
     pub fn kernels(&self, tag: &str, src: &str, names: &[&'static str], big_smem: &[&'static str]) -> crate::Result<Kernels> {
         let bin = cubin(tag, src, self.cc)?;
         self.ctx.bind_to_thread()?;
@@ -133,13 +133,21 @@ impl Cuda {
                 .map_err(|e| format!("kernel {k}: {e:?}"))?;
             funcs.insert(k, f);
         }
+        // as much as the GPU allows one block (99 KB on an L4, 227 KB on Hopper / Blackwell), at least 96 KB
+        let max = self.ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
+            .unwrap_or(96 * 1024)
+            .max(96 * 1024);
         for k in big_smem {
             unsafe {
+                // less the kernel's static shared memory
+                let st = result::function::get_function_attribute(
+                    funcs[k], sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES).unwrap_or(0);
                 result::function::set_function_attribute(
                     funcs[k],
                     sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    96 * 1024,
-                )?;
+                    max - st,
+                )
+                .map_err(|e| format!("kernel {k}: {} bytes of shared memory: {e:?}", max - st))?;
             }
         }
         Ok(Kernels(funcs))
