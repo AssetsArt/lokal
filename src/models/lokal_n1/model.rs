@@ -597,8 +597,13 @@ impl Model {
         stack.push(h);
         // attention inputs
         let (mut xq, mut xk, mut xv) = (h, h, h);
+        if ly.q_attn.is_none() {
+            // h is a bf16 block state; the norms below read f32
+            g.widen(h, s.mixo, n)?;
+            (xq, xk, xv) = (s.mixo, s.mixo, s.mixo);
+        }
         if let Some((q, m)) = ly.q_attn {
-            g.mix(&stack, q, m, s.mixo, t, 0)?;
+            g.mix(&stack, q, m, s.mixo, t, 0, false)?;
             xq = s.mixo;
             if m == 3 {
                 xk = s.mixo + (n * 4) as u64;
@@ -688,10 +693,11 @@ impl Model {
             }
         }
         // short convolution with this slot's (or each row's) state
-        let conv = |x: Ptr, w: Ptr, state: Ptr, out: Ptr, round: bool, add: Ptr, wt: Ptr| -> crate::Result<()> {
+        // fmt: bit 1 add is a bf16 block state, bit 2 out is one
+        let conv = |x: Ptr, w: Ptr, state: Ptr, out: Ptr, round: bool, add: Ptr, wt: Ptr, fmt: u32| -> crate::Result<()> {
             match rows {
-                Rows::Seq(_) => g.sconv(x, w, 0, state, out, t, H, round, add, wt),
-                Rows::Batch => g.sconv_b(x, w, state, s.slotb, H_STATE, out, t, H, round, add, wt),
+                Rows::Seq(_) => g.sconv(x, w, 0, state, out, t, H, round, add, wt, fmt),
+                Rows::Batch => g.sconv_b(x, w, state, s.slotb, H_STATE, out, t, H, round, add, wt, fmt),
             }
         };
         if few && ly.wo.group == 32 {
@@ -704,29 +710,29 @@ impl Model {
         if ly.boundary {
             stack.push(h);
         }
-        conv(s.o, ly.aconv, sc.ca, s.resid, ly.boundary, if ly.boundary { 0 } else { h }, 0)?;
+        conv(s.o, ly.aconv, sc.ca, s.resid, ly.boundary, if ly.boundary { 0 } else { h }, 0, 1)?;
         let resid = s.resid;
         stack.push(resid);
         if let (Some(gs), Some(m3)) = (&ly.gates, msg(3)) {
-            g.mix(&stack, ly.q_mlp, 1, s.mixo, t, 0)?;
+            g.mix(&stack, ly.q_mlp, 1, s.mixo, t, 0, true)?;
             let io = [[s.mixo, m3, gs[3].down, gs[3].fw, gs[3].gw, s.g[0]]];
             if !g.gates_rms(&io, s.z, &[(ly.norm_mlp, s.xn)], t)? {
                 g.gates(&io, s.z, t)?;
                 g.rms3(&[(s.g[0], ly.norm_mlp, s.xn)], t)?;
             }
         } else {
-            g.mix(&stack, ly.q_mlp, 1, s.xn, t, ly.norm_mlp)?;
+            g.mix(&stack, ly.q_mlp, 1, s.xn, t, ly.norm_mlp, true)?;
         }
         let ne = ly.n_p + ly.n_e;
         g.router(s.xn, ly.router, ne, s.scores, t)?;
         g.topk(s.scores, ly.bias, ne, s.idx, s.wt, t)?;
         if let Some((p4, lb)) = ly.p4lb {
             g.moe_p4lb(s.xn, s.idx, ne, ly.n_p, p4, lb, s.offs, s.pairs, s.a, s.lbt, s.lbx, s.ypair, t)?;
-            conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt)?;
+            conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt, 2)?;
         } else if t <= 2 {
             g.moe_up(s.xn, s.idx, ly.n_p, ly.p, ly.e, s.a, t)?;
             g.moe_down8(s.a, s.idx, ly.n_p, ly.p, ly.e, s.ypair, t)?;
-            conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt)?;
+            conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt, 2)?;
         } else {
             let batch = matches!(rows, Rows::Batch);
             // writing: the experts' weighted sum happens in the convolution (as for one token)
@@ -736,9 +742,9 @@ impl Model {
                 g.moe_grouped(s.xn, s.idx, s.wt, ne, ly.n_p, ly.p, ly.e, s.offs, s.pairs, s.a, s.ypair, s.y, t, false)?;
             }
             if batch {
-                conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt)?;
+                conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt, 2)?;
             } else {
-                conv(s.y, ly.mconv, sc.cm, out, true, resid, 0)?;
+                conv(s.y, ly.mconv, sc.cm, out, true, resid, 0, 2)?;
             }
         }
         Ok(())
@@ -750,11 +756,12 @@ impl Model {
         let (g, d) = (&*self.ops, &*self.dev);
         let s = &self.s;
         let n = t * H;
-        let bytes = n * 4;
+        // block states (h, b*, pre_h, pass_h) are bf16
+        let bytes = n * 2;
         g.embed(s.ids, self.embed_codes, self.embed_scale, self.embed_norm, s.h[0], t)?;
         for &(row, e) in inject {
-            let b: Vec<u8> = e.iter().flat_map(|x| x.to_ne_bytes()).collect();
-            d.write(s.h[0] + (row * H * 4) as u64, &b)?;
+            let b: Vec<u8> = e.iter().flat_map(|&x| to_bf16(x).to_ne_bytes()).collect();
+            d.write(s.h[0] + (row * H * 2) as u64, &b)?;
         }
         let mut cur = 0usize;
         let mut blocks: Vec<Ptr> = Vec::new();
@@ -783,7 +790,7 @@ impl Model {
                 let cache = if pass == 0 { l } else { NL + (pass - 1) * (LOOP1 - LOOP0) + i };
                 let msgs = if pass > 0 {
                     let prev = 1 - par;
-                    g.mix(&[s.b12[prev], s.pass_h[prev]], self.msg_q + (i * 4 * H * 4) as u64, 4, s.msgs, t, 0)?;
+                    g.mix(&[s.b12[prev], s.pass_h[prev]], self.msg_q + (i * 4 * H * 4) as u64, 4, s.msgs, t, 0, false)?;
                     Some(s.msgs)
                 } else {
                     None
@@ -806,10 +813,10 @@ impl Model {
             Rows::Seq(_) => (t - 1, 1),
             Rows::Batch => (0, t),
         };
-        let first = |p: Ptr| p + (skip * H * 4) as u64;
+        let first = |p: Ptr| p + (skip * H * 2) as u64;
         let mut stack: Vec<Ptr> = blocks.iter().map(|&b| first(b)).collect();
         stack.push(first(s.h[cur]));
-        g.mix(&stack, self.q_final, 1, s.xn, n_out, self.norm)?;
+        g.mix(&stack, self.q_final, 1, s.xn, n_out, self.norm, false)?;
         let hd = &self.head;
         if n_out >= FEW_MIN && (hd.group == 16 || hd.group == 32) {
             let seg = Seg { codes: hd.codes, scale: hd.scale, x: s.xn, y: s.logits, n: hd.n };
@@ -909,4 +916,13 @@ impl crate::models::Model for Model {
         self.dev.read(self.s.tok, &mut b)?;
         Ok(b.chunks_exact(4).map(|c| i32::from_ne_bytes([c[0], c[1], c[2], c[3]]) as u32).collect())
     }
+}
+
+/// f32 -> bf16 bits, round to nearest even (as the kernels' tobf).
+fn to_bf16(x: f32) -> u16 {
+    let b = x.to_bits();
+    if x.is_nan() {
+        return ((b >> 16) | 0x40) as u16;
+    }
+    ((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16
 }

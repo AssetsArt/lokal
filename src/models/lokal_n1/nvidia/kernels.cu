@@ -230,7 +230,8 @@ __device__ __forceinline__ void pdl_start() {
 #endif
 }
 
-extern "C" __global__ void embed(const int* ids, const u8* codes, const bf16* scale, const bf16* norm_w, float* out) { pdl_start();
+// out: the stack's first block state, bf16.
+extern "C" __global__ void embed(const int* ids, const u8* codes, const bf16* scale, const bf16* norm_w, bf16* out) { pdl_start();
     __shared__ float red[32];
     int t = blockIdx.x;
     long id = ids[t];
@@ -248,7 +249,19 @@ extern "C" __global__ void embed(const int* ids, const u8* codes, const bf16* sc
     ss = block_sum(ss, red);
     float r = rsqrtf(ss / H + EPS);
     n = 0;
-    for (int i = threadIdx.x; i < H; i += blockDim.x) out[(long)t * H + i] = rbf(v[n++] * r * bf(norm_w[i]));
+    for (int i = threadIdx.x; i < H; i += blockDim.x) out[(long)t * H + i] = tobf(v[n++] * r * bf(norm_w[i]));
+}
+// y = x widened to f32 (a bf16 block state read by an f32 kernel). grid ceil(n / 256), block 256.
+extern "C" __global__ void widen(const bf16* x, float* y, long n) { pdl_start();
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = bf(x[i]);
+}
+// A residual-stream value: bf16 (block states) or f32 (the attention residual), by flag.
+__device__ __forceinline__ float sv(const void* p, bool f32, long i) {
+    return f32 ? ((const float*)p)[i] : bf(((const bf16*)p)[i]);
+}
+__device__ __forceinline__ void sv_put(void* p, bool b16, long i, float v) {
+    if (b16) ((bf16*)p)[i] = tobf(v); else ((float*)p)[i] = v;
 }
 
 // RMS norm with optional weight, output rounded to bf16. grid T.
@@ -268,14 +281,14 @@ extern "C" __global__ void rms_w(const float* x, const bf16* w, float* out, int 
 // With nw != 0 (m == 1): out = bf16(rms(out) * nw). grid T, block 768 (3 channels per thread).
 // Loops run to the fixed maxima (6 states, 4 queries) so every array stays in registers.
 template <int NQ>
-__device__ __forceinline__ void mix_body(const float* s0, const float* s1, const float* s2, const float* s3,
-                                         const float* s4, const float* s5, int n, const float* q, int m, float* out,
-                                         int T, const bf16* nw, bf16* outh) {
+__device__ __forceinline__ void mix_body(const void* s0, const void* s1, const void* s2, const void* s3,
+                                         const void* s4, const void* s5, int n, const float* q, int m, float* out,
+                                         int T, const bf16* nw, bf16* outh, int lastf) {
     const int PER = 3, NT = 768, NS = 6, NA = NS + NS * NQ;
     __shared__ float part[NT / 32][NA];
     __shared__ float tot[NA];
     __shared__ float red[32];
-    const float* st[NS] = {s0, s1, s2, s3, s4, s5};
+    const void* st[NS] = {s0, s1, s2, s3, s4, s5};
     int t = blockIdx.x, lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
     float v[NS][PER];
     float qv[NQ][PER];
@@ -289,7 +302,7 @@ __device__ __forceinline__ void mix_body(const float* s0, const float* s1, const
         float ss = 0.f;
 #pragma unroll
         for (int k = 0; k < PER; k++) {
-            float x = i < n ? st[i][(long)t * H + threadIdx.x + k * NT] : 0.f;
+            float x = i < n ? sv(st[i], i == lastf, (long)t * H + threadIdx.x + k * NT) : 0.f;
             v[i][k] = x;
             ss += x * x;
         }
@@ -350,12 +363,13 @@ __device__ __forceinline__ void mix_body(const float* s0, const float* s1, const
 }
 
 // Variants by the number of queries, so only the needed reductions run.
-extern "C" __global__ void mix(const float* s0, const float* s1, const float* s2, const float* s3,
-                               const float* s4, const float* s5, int n, const float* q, int m, float* out, int T,
-                               const bf16* nw, bf16* outh) { pdl_start();
-    if (m == 1) mix_body<1>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw, outh);
-    else if (m == 3) mix_body<3>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw, outh);
-    else mix_body<4>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw, outh);
+// States are bf16 (the block stack) except state lastf (f32; -1: none).
+extern "C" __global__ void mix(const void* s0, const void* s1, const void* s2, const void* s3,
+                               const void* s4, const void* s5, int n, const float* q, int m, float* out, int T,
+                               const bf16* nw, bf16* outh, int lastf) { pdl_start();
+    if (m == 1) mix_body<1>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw, outh, lastf);
+    else if (m == 3) mix_body<3>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw, outh, lastf);
+    else mix_body<4>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw, outh, lastf);
 }
 
 // Message controllers (loop passes 2 and 3): each mixes a pass message m into a stream h:
@@ -711,8 +725,9 @@ extern "C" __global__ void qr_prep(const float* qraw, const float* rraw, const b
 // out = (conv + x) / sqrt(norm); out_mode 0: f32, 1: rounded to bf16.
 // With add != 0: out = add + bf16(conv) (out_mode 1: then rounded to bf16).
 // With wt != 0, x is y8 [T, 8, C] and the input is bf16(sum_k y8[t, k] * wt[t, k]) (the experts' weighted sum).
-extern "C" __global__ void sconv(const float* x, const bf16* w, const float* dyn, float* state, float* out,
-                                 int T, int C, int out_mode, const float* add, const float* wt) { pdl_start();
+// fmt: bit 1 add is bf16, bit 2 out is bf16 (block states), else f32.
+extern "C" __global__ void sconv(const float* x, const bf16* w, const float* dyn, float* state, void* out,
+                                 int T, int C, int out_mode, const void* add, const float* wt, int fmt) { pdl_start();
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float p0 = state[c], p1 = state[C + c], p2 = state[2 * C + c];
@@ -736,12 +751,8 @@ extern "C" __global__ void sconv(const float* x, const bf16* w, const float* dyn
             y = p0 * bf(w[c * 4]) + p1 * bf(w[c * 4 + 1]) + p2 * bf(w[c * 4 + 2]) + xc * bf(w[c * 4 + 3]);
         }
         float o = (y + xc) * norm;
-        if (add) {
-            o = add[(long)t * C + c] + rbf(o);
-            out[(long)t * C + c] = out_mode ? rbf(o) : o;
-        } else {
-            out[(long)t * C + c] = out_mode ? rbf(o) : o;
-        }
+        if (add) o = sv(add, !(fmt & 1), (long)t * C + c) + rbf(o);
+        sv_put(out, fmt & 2, (long)t * C + c, out_mode ? rbf(o) : o);
         p0 = p1; p1 = p2; p2 = xc;
     }
     state[c] = p0; state[C + c] = p1; state[2 * C + c] = p2;
@@ -858,8 +869,8 @@ extern "C" __global__ void attn_prep_b(AttnPrep A, const int* slots, const int* 
 
 // sconv (static taps) for several conversations at once: row t's state at state + slots[t] * sts.
 // grid (ceil(C/128), rows), block 128.
-extern "C" __global__ void sconv_b(const float* x, const bf16* w, float* state, const int* slots, int sts, float* out,
-                                   int C, int out_mode, const float* add, const float* wt) { pdl_start();
+extern "C" __global__ void sconv_b(const float* x, const bf16* w, float* state, const int* slots, int sts, void* out,
+                                   int C, int out_mode, const void* add, const float* wt, int fmt) { pdl_start();
     int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (c >= C) return;
     float* st = state + (long)slots[t] * sts;
@@ -875,8 +886,8 @@ extern "C" __global__ void sconv_b(const float* x, const bf16* w, float* state, 
     }
     float y = p0 * bf(w[c * 4]) + p1 * bf(w[c * 4 + 1]) + p2 * bf(w[c * 4 + 2]) + xc * bf(w[c * 4 + 3]);
     float o = (y + xc) * rsqrtf(5.f);
-    if (add) o = add[(long)t * C + c] + rbf(o);
-    out[(long)t * C + c] = out_mode ? rbf(o) : o;
+    if (add) o = sv(add, !(fmt & 1), (long)t * C + c) + rbf(o);
+    sv_put(out, fmt & 2, (long)t * C + c, out_mode ? rbf(o) : o);
     st[c] = p1; st[C + c] = p2; st[2 * C + c] = xc;
 }
 
@@ -906,8 +917,8 @@ __device__ __forceinline__ float prev_in(const float* x, const float* st, int t,
 
 // out[t, c] like sconv (static taps or dyn), out_mode / add as in sconv. grid (ceil(C/128), T), block 128.
 // x as a bf16 slice of rows of ld values when xh != 0 (Humming's output).
-extern "C" __global__ void sconv_par(const float* x, const bf16* w, const float* dyn, const float* state, float* out,
-                                     int T, int C, int out_mode, const float* add, const bf16* xh, int ld) { pdl_start();
+extern "C" __global__ void sconv_par(const float* x, const bf16* w, const float* dyn, const float* state, void* out,
+                                     int T, int C, int out_mode, const void* add, const bf16* xh, int ld, int fmt) { pdl_start();
     int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (c >= C) return;
     float xc = apv(x, xh, ld, C, t, c);
@@ -920,8 +931,8 @@ extern "C" __global__ void sconv_par(const float* x, const bf16* w, const float*
         y = p0 * bf(w[c * 4]) + p1 * bf(w[c * 4 + 1]) + p2 * bf(w[c * 4 + 2]) + xc * bf(w[c * 4 + 3]);
     }
     float o = (y + xc) * (dyn ? rsqrtf(9.f) : rsqrtf(5.f));
-    if (add) o = add[(long)t * C + c] + rbf(o);
-    out[(long)t * C + c] = out_mode ? rbf(o) : o;
+    if (add) o = sv(add, !(fmt & 1), (long)t * C + c) + rbf(o);
+    sv_put(out, fmt & 2, (long)t * C + c, out_mode ? rbf(o) : o);
 }
 
 // state <- the last 3 inputs of [state, x_0..x_{T-1}]. grid ceil(C/128), block 128.

@@ -79,7 +79,10 @@ pub trait Ops: Send + Sync {
     fn embed(&self, ids: Ptr, codes: Ptr, scale: Ptr, norm: Ptr, out: Ptr, t: usize) -> crate::Result<()>;
     fn rms_w(&self, x: Ptr, w: Ptr, out: Ptr, t: usize, c: usize) -> crate::Result<()>;
     /// `norm` != 0 (m == 1): the output is RMS-normed with that weight and rounded to bf16.
-    fn mix(&self, states: &[Ptr], q: Ptr, m: usize, out: Ptr, t: usize, norm: Ptr) -> crate::Result<()>;
+    /// The states are bf16 block states, except the last one when `last_f32` (the attention residual).
+    fn mix(&self, states: &[Ptr], q: Ptr, m: usize, out: Ptr, t: usize, norm: Ptr, last_f32: bool) -> crate::Result<()>;
+    /// y (f32) = x (a bf16 block state), n values.
+    fn widen(&self, x: Ptr, y: Ptr, n: usize) -> crate::Result<()>;
     /// Up to 3 message controllers; z: scratch of at least g.len() * t * 64 floats (callers allocate 3 * t * 64).
     fn gates(&self, g: &[GateIo], z: Ptr, t: usize) -> crate::Result<()>;
     /// gates followed by the RMS norms of their outputs, (norm weight, out) per gate, in one pass when the backend
@@ -97,8 +100,10 @@ pub trait Ops: Send + Sync {
                -> crate::Result<()>;
     /// `add` != 0: out = add + bf16(conv), rounded to bf16 when `round`. `wt` != 0: x is the 8 experts' rows
     /// [t, 8, c] and the input is their bf16 weighted sum.
-    fn sconv(&self, x: Ptr, w: Ptr, dyn_: Ptr, state: Ptr, out: Ptr, t: usize, c: usize, round: bool, add: Ptr, wt: Ptr)
-             -> crate::Result<()>;
+    /// fmt: bit 1 `add` is bf16, bit 2 `out` is bf16 (block states), else f32.
+    #[allow(clippy::too_many_arguments)]
+    fn sconv(&self, x: Ptr, w: Ptr, dyn_: Ptr, state: Ptr, out: Ptr, t: usize, c: usize, round: bool, add: Ptr, wt: Ptr,
+             fmt: u32) -> crate::Result<()>;
     fn kv_store(&self, k: Ptr, v: Ptr, kc: Ptr, vc: Ptr, pos: Ptr, ring: usize, t: usize) -> crate::Result<()>;
     /// kvb: the caches' bits (16 on sliding layers); kvs below: bytes of one slot's cache.
     fn attend(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, pos: Ptr,
@@ -148,8 +153,9 @@ pub trait Ops: Send + Sync {
                 posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, rows: usize, kvb: usize)
                 -> crate::Result<()>;
     /// sconv with static taps, one step per row.
+    #[allow(clippy::too_many_arguments)]
     fn sconv_b(&self, x: Ptr, w: Ptr, state: Ptr, slots: Ptr, sts: usize, out: Ptr, rows: usize, c: usize, round: bool,
-               add: Ptr, wt: Ptr) -> crate::Result<()>;
+               add: Ptr, wt: Ptr, fmt: u32) -> crate::Result<()>;
 
     // The image encoder (vision.rs): t rows of one image (a CLS row, then its 20x20-pixel patches), f32 buffers
     // holding bf16 values; width 1024, 16 heads of 64. Its matrices run on q4mv (4-bit) and bmv (bf16).
