@@ -850,6 +850,7 @@ impl crate::models::Model for Model {
                 .collect();
             self.write_ints(self.s.ids, &ch.iter().map(|&x| x as usize).collect::<Vec<_>>())?;
             self.write_ints(self.s.pos, &[pos + c0])?;
+            self.ops.hint_keys(pos + c0 + ch.len());
             self.forward_t(ch.len(), Rows::Seq(slot), &inject)?;
         }
         Ok(())

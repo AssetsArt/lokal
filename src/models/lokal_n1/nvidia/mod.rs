@@ -54,6 +54,8 @@ pub struct Nvidia {
     cnt: Ptr,
     /// bf16 copies (P8 order) of a prompt's inputs to the register-fed matrices: (address, bytes)
     stage: std::sync::Mutex<(Ptr, usize)>,
+    /// keys the current prompt chunk sees at most (Ops::hint_keys; 0: unknown)
+    keys: std::sync::atomic::AtomicUsize,
 }
 
 /// Tile counters held for the split few-token matrices.
@@ -71,7 +73,7 @@ impl Nvidia {
         gpu.read(cnt, &mut b)?;
         gpu.zero(cnt, 20)?;
         let few_smem = [0, 1, 2, 3, 4].map(|i| u32::from_ne_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]));
-        Ok(Self { gpu, ks, few_smem, cnt, stage: std::sync::Mutex::new((0, 0)) })
+        Ok(Self { gpu, ks, few_smem, cnt, stage: std::sync::Mutex::new((0, 0)), keys: std::sync::atomic::AtomicUsize::new(0) })
     }
 
     /// Dynamic shared memory of a few-token kernel.
@@ -217,6 +219,10 @@ impl Nvidia {
 }
 
 impl Ops for Nvidia {
+    fn hint_keys(&self, keys: usize) {
+        self.keys.store(keys, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn embed(&self, ids: Ptr, codes: Ptr, scale: Ptr, norm: Ptr, out: Ptr, t: usize) -> crate::Result<()> {
         self.go("embed", (t as u32, 1, 1), 256, 0, Args::default().p(ids).p(codes).p(scale).p(norm).p(out))
     }
@@ -429,7 +435,11 @@ impl Ops for Nvidia {
             // tensor cores (kernels.cu attend_fa: 64 tokens of one kv head per block, 12 warps); the keys of a long
             // full-attention cache split over more blocks and combined by attend_merge
             let ns: usize = std::env::var("LOKAL_ATTN_SPLIT").ok().and_then(|v| v.parse().ok())
-                .unwrap_or(if !sliding && ring >= 8192 { 4 } else { 1 }).clamp(1, 16);
+                .unwrap_or({
+                    // keys in view: the hint when given, else the whole cache
+                    let k = match self.keys.load(std::sync::atomic::Ordering::Relaxed) { 0 => ring, k => k.min(ring) };
+                    if !sliding && k >= 8192 { 4 } else { 1 }
+                }).clamp(1, 16);
             let (po, pml, psk) = if ns > 1 {
                 let rows = ns * t * ATT_NH;
                 let base = self.stage(rows * ATT_HD * 4 + rows * 8 + t * ATT_NH * 4)?;

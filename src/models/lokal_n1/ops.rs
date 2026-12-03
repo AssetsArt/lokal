@@ -73,6 +73,9 @@ pub struct Lb {
 
 #[allow(clippy::too_many_arguments)]
 pub trait Ops: Send + Sync {
+    /// Prompt reading: the keys the next chunk's attention will see at most (position + chunk), so a backend can
+    /// size its work (only a hint; the default ignores it).
+    fn hint_keys(&self, _keys: usize) {}
     fn embed(&self, ids: Ptr, codes: Ptr, scale: Ptr, norm: Ptr, out: Ptr, t: usize) -> crate::Result<()>;
     fn rms_w(&self, x: Ptr, w: Ptr, out: Ptr, t: usize, c: usize) -> crate::Result<()>;
     /// `norm` != 0 (m == 1): the output is RMS-normed with that weight and rounded to bf16.
