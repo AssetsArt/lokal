@@ -4663,3 +4663,254 @@ extern "C" __global__ void __launch_bounds__(FW * 32) attend_fa2(const float* q,
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Register-fed matrices, wide warps: warp w covers 64 tokens x 32 columns (4 n tiles), so each A fragment from
+// ldmatrix feeds 4 mma and 16 accumulator chains run side by side. The decoded weights are multiplied by their
+// column's scale in bf16 before the mma (as Marlin does), so the sums go straight into acc.
+__device__ __forceinline__ unsigned bf2_mul(unsigned x, unsigned s) {
+    unsigned d;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(d) : "r"(x), "r"(s), "r"(0x80008000u));
+    return d;
+}
+struct __align__(16) Mx2Smem {
+    union {
+        bf16 Xs[3][64][LDS];
+        float Us[64][128 + 4];              // moe_up_mx2: the up warps' sums for the gate warps
+    };
+};
+// acc[mt][nt][4] += X . W^T for the warp's 32 columns. xrow(i): bf16 row of token i in the P8 order (0 = none);
+// wrow(j) / srow(j): code and scale rows of the warp's column j (0..31), one bf16 scale per GROUP (64 or 32).
+// mlim: m tiles (of 16 tokens) holding tokens; the others are skipped.
+template <int BITS, int GROUP, typename XR, typename WR, typename SR>
+__device__ __forceinline__ void mx2_gemm(int K, XR xrow, WR wrow, SR srow, Mx2Smem& sm, float acc[4][4][4], int mlim) {
+    const int tid = threadIdx.x, lane = tid % 32, g = lane / 4, t = lane % 4;
+    const u8* wr[4];
+    const bf16* sr[4];
+#pragma unroll
+    for (int nt = 0; nt < 4; nt++) { wr[nt] = wrow(nt * 8 + g); sr[nt] = srow(nt * 8 + g); }
+    const bf16* xs[2];
+#pragma unroll
+    for (int c = 0; c < 2; c++) xs[c] = xrow((tid + 256 * c) / 8);
+    auto issue = [&](int k0, int buf) {
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            int e = tid + 256 * c, row = e / 8, c8 = e % 8;
+            cp16(&sm.Xs[buf][row][c8 * 8], xs[c] ? (const void*)(xs[c] + k0 + c8 * 8) : (const void*)wr[0], xs[c] != 0);
+        }
+    };
+    unsigned rn[4][2][4];
+    unsigned sn[4][2];                      // bf16x2 scales by n tile and half (equal halves when GROUP is 64)
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int nt = 0; nt < 4; nt++) {
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                bq_load<BITS>(wr[nt], k0 + 32 * h, rn[nt][h]);
+                unsigned short b = *(const unsigned short*)&sr[nt][(k0 + 32 * h) / GROUP];
+                sn[nt][h] = (unsigned)b | ((unsigned)b << 16);
+            }
+        }
+    };
+    issue(0, 0);
+    cp_commit();
+    if (TK < K) issue(TK, 1);
+    cp_commit();
+    fetch(0);
+    const int lr = (lane % 8) + ((lane / 8) % 2) * 8, lc = (lane / 16) * 8;
+    int it = 0;
+    for (int k0 = 0; k0 < K; k0 += TK, it++) {
+        cp_wait1();
+        __syncthreads();
+        if (k0 + 2 * TK < K) issue(k0 + 2 * TK, (it + 2) % 3);
+        cp_commit();
+        const int buf = it % 3;
+        unsigned rc[4][2][4], sc[4][2];
+#pragma unroll
+        for (int nt = 0; nt < 4; nt++)
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                sc[nt][h] = sn[nt][h];
+#pragma unroll
+                for (int c = 0; c < 4; c++) rc[nt][h][c] = rn[nt][h][c];
+            }
+        if (k0 + TK < K) fetch(k0 + TK);
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            unsigned wd[4][4];
+#pragma unroll
+            for (int nt = 0; nt < 4; nt++) {
+                bq_words<BITS>(rc[nt][h], t, wd[nt]);
+#pragma unroll
+                for (int c = 0; c < 4; c++) wd[nt][c] = bf2_mul(wd[nt][c], sc[nt][h]);
+            }
+#pragma unroll
+            for (int k2 = 0; k2 < 2; k2++) {
+                const int kk = 2 * h + k2;
+#pragma unroll
+                for (int mt = 0; mt < 4; mt++) {
+                    if (mt >= mlim) break;
+                    unsigned a0, a1, a2, a3;
+                    ldm_x4(&sm.Xs[buf][mt * 16 + lr][kk * 16 + lc], a0, a1, a2, a3);
+#pragma unroll
+                    for (int nt = 0; nt < 4; nt++) mma16816(acc[mt][nt], a0, a1, a2, a3, wd[nt][2 * k2], wd[nt][2 * k2 + 1]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+}
+
+// Up: 128 gate rows (warps 0-3) and the matching 128 up rows (warps 4-7) per block. grid (I / 128, n), block 256.
+template <int BITS>
+__device__ __forceinline__ void moe_up_mx2_body(const bf16* x, int b, int cnt, const u8* base, const bf16* sbase, long rb,
+                                                long sb, int I, int r0, float gcap, float ucap, bf16* a, const int* pairs,
+                                                Mx2Smem& sm) {
+    const int w = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+    const int col0 = w < 4 ? r0 + 32 * w : I + r0 + 32 * (w - 4);
+    for (int c0 = 0; c0 < cnt; c0 += 64) {
+        float acc[4][4][4] = {};
+        mx2_gemm<BITS, 64>(
+            H,
+            [&](int i) -> const bf16* { return c0 + i < cnt ? x + (long)(pairs[b + c0 + i] / 8) * H : (const bf16*)0; },
+            [&](int j) -> const u8* { return base + (long)(col0 + j) * rb; },
+            [&](int j) -> const bf16* { return sbase + (long)(col0 + j) * sb; }, sm, acc, min(4, (cnt - c0 + 15) / 16));
+        if (w >= 4) {
+#pragma unroll
+            for (int mt = 0; mt < 4; mt++)
+#pragma unroll
+                for (int nt = 0; nt < 4; nt++) {
+                    int c = 32 * (w - 4) + nt * 8 + 2 * t, m = mt * 16 + g;
+                    *(float2*)&sm.Us[m][c] = make_float2(acc[mt][nt][0], acc[mt][nt][1]);
+                    *(float2*)&sm.Us[m + 8][c] = make_float2(acc[mt][nt][2], acc[mt][nt][3]);
+                }
+        }
+        __syncthreads();
+        if (w < 4) {
+#pragma unroll
+            for (int mt = 0; mt < 4; mt++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    int m = mt * 16 + g + (e >> 1) * 8, row = c0 + m;
+                    if (row >= cnt) continue;
+                    long ob = (long)pairs[b + row] * I + r0;
+#pragma unroll
+                    for (int nt = 0; nt < 4; nt++) {
+                        int c = 32 * w + nt * 8 + 2 * t + (e & 1);
+                        float gg = rbf(acc[mt][nt][e]), u = rbf(sm.Us[m][c]);
+                        a[ob + p8(c)] = tobf((tanhf(gg / gcap) * gcap) * sigm(gg) * (tanhf(u / ucap) * ucap));
+                    }
+                }
+        }
+        __syncthreads();
+    }
+}
+extern "C" __global__ void __launch_bounds__(256, 1) moe_up_mx2(const bf16* x, const int* offs, const int* pairs, int np, Part P,
+                                                               Part E, int I, float gcap, float ucap, bf16* a) { pdl_start();
+    __shared__ Mx2Smem sm;
+    int e = blockIdx.y;
+    int b = offs[e], cnt = offs[e + 1] - b;
+    if (cnt == 0) return;
+    bool p = e < np;
+    int le = p ? e : e - np, bits = p ? 3 : 2;
+    const Part& Q = p ? P : E;
+    long rb = (long)H / 8 * bits, sb = H / 64;
+    const u8* base = Q.w13 + (long)le * 2 * I * rb;
+    const bf16* sbase = Q.s13 + (long)le * 2 * I * sb;
+    int r0 = blockIdx.x * 128;
+    if (p) moe_up_mx2_body<3>(x, b, cnt, base, sbase, rb, sb, I, r0, gcap, ucap, a, pairs, sm);
+    else moe_up_mx2_body<2>(x, b, cnt, base, sbase, rb, sb, I, r0, gcap, ucap, a, pairs, sm);
+}
+
+// Down: 256 output rows per block, written from the registers. grid (H / 256, n), block 256.
+template <int BITS>
+__device__ __forceinline__ void moe_down_mx2_body(const bf16* a, int b, int cnt, const u8* base, const bf16* sbase, long rb,
+                                                  long sb, int I, int r0, float* ypair, const int* pairs, Mx2Smem& sm) {
+    const int w = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+    const int col0 = r0 + 32 * w;
+    for (int c0 = 0; c0 < cnt; c0 += 64) {
+        float acc[4][4][4] = {};
+        mx2_gemm<BITS, 64>(
+            I,
+            [&](int i) -> const bf16* { return c0 + i < cnt ? a + (long)pairs[b + c0 + i] * I : (const bf16*)0; },
+            [&](int j) -> const u8* { return base + (long)(col0 + j) * rb; },
+            [&](int j) -> const bf16* { return sbase + (long)(col0 + j) * sb; }, sm, acc, min(4, (cnt - c0 + 15) / 16));
+#pragma unroll
+        for (int mt = 0; mt < 4; mt++)
+#pragma unroll
+            for (int hh = 0; hh < 2; hh++) {
+                int row = c0 + mt * 16 + g + hh * 8;
+                if (row >= cnt) continue;
+                float* yr = ypair + (long)pairs[b + row] * H + col0;
+#pragma unroll
+                for (int nt = 0; nt < 4; nt++)
+                    *(float2*)(yr + nt * 8 + 2 * t) = make_float2(rbf(acc[mt][nt][2 * hh]), rbf(acc[mt][nt][2 * hh + 1]));
+            }
+    }
+}
+extern "C" __global__ void __launch_bounds__(256, 1) moe_down_mx2(const bf16* a, const int* offs, const int* pairs, int np, Part P,
+                                                                 Part E, int I, float* ypair) { pdl_start();
+    __shared__ Mx2Smem sm;
+    int e = blockIdx.y;
+    int b = offs[e], cnt = offs[e + 1] - b;
+    if (cnt == 0) return;
+    bool p = e < np;
+    int le = p ? e : e - np, bits = p ? 3 : 2;
+    const Part& Q = p ? P : E;
+    long rb = (long)I / 8 * bits, sb = I / 64;
+    int r0 = blockIdx.x * 256;
+    const u8* base = Q.w2 + (long)le * H * rb;
+    const bf16* sbase = Q.s2 + (long)le * H * sb;
+    if (p) moe_down_mx2_body<3>(a, b, cnt, base, sbase, rb, sb, I, r0, ypair, pairs, sm);
+    else moe_down_mx2_body<2>(a, b, cnt, base, sbase, rb, sb, I, r0, ypair, pairs, sm);
+}
+
+// Dense 4-bit matrices of a prompt on wide warps (group 32), written from the registers. Columns past n read row
+// n - 1 (results dropped). q4seg_mx2: grid (sum over segments of ceil(n / 256), ceil(T / 64)), block 256.
+__device__ __forceinline__ void mx2_store(float acc[4][4][4], float* y, int ldy, int t0, int T, int col0, int n, int mlim) {
+    const int lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+#pragma unroll
+    for (int mt = 0; mt < 4; mt++) {
+        if (mt >= mlim) break;
+#pragma unroll
+        for (int hh = 0; hh < 2; hh++) {
+            int row = t0 + mt * 16 + g + hh * 8;
+            if (row >= T) continue;
+#pragma unroll
+            for (int nt = 0; nt < 4; nt++) {
+                int c = col0 + nt * 8 + 2 * t;
+                if (c + 1 < n) *(float2*)(y + (long)row * ldy + c) = make_float2(rbf(acc[mt][nt][2 * hh]), rbf(acc[mt][nt][2 * hh + 1]));
+                else if (c < n) y[(long)row * ldy + c] = rbf(acc[mt][nt][2 * hh]);
+            }
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(256, 1) q4seg_mx2(Segs S, int T) { pdl_start();
+    __shared__ Mx2Smem sm;
+    int b = blockIdx.x, i = 0;
+    while (i < S.count - 1 && b >= S.s[i].blocks) { b -= S.s[i].blocks; i++; }
+    const Seg& g = S.s[i];
+    int t0 = blockIdx.y * 64, col0 = b * 256 + 32 * (threadIdx.x / 32);
+    int mlim = min(4, (T - t0 + 15) / 16);
+    float acc[4][4][4] = {};
+    mx2_gemm<4, 32>(
+        H,
+        [&](int r) -> const bf16* { return t0 + r < T ? (const bf16*)g.x + (long)(t0 + r) * H : (const bf16*)0; },
+        [&](int j) -> const u8* { return g.codes + (long)min(col0 + j, g.n - 1) * (H / 2); },
+        [&](int j) -> const bf16* { return g.scale + (long)min(col0 + j, g.n - 1) * (H / 32); }, sm, acc, mlim);
+    mx2_store(acc, g.y, g.n, t0, T, col0, g.n, mlim);
+}
+// q4mm_mx2: grid (ceil(N / 256), ceil(T / 64)), block 256.
+extern "C" __global__ void __launch_bounds__(256, 1) q4mm_mx2(const bf16* x, int ldx, const u8* codes, const bf16* scale, int N, int K,
+                                                             float* y, int ldy, int T) { pdl_start();
+    __shared__ Mx2Smem sm;
+    int t0 = blockIdx.y * 64, col0 = blockIdx.x * 256 + 32 * (threadIdx.x / 32);
+    int mlim = min(4, (T - t0 + 15) / 16);
+    float acc[4][4][4] = {};
+    mx2_gemm<4, 32>(
+        K,
+        [&](int r) -> const bf16* { return t0 + r < T ? x + (long)(t0 + r) * ldx : (const bf16*)0; },
+        [&](int j) -> const u8* { return codes + (long)min(col0 + j, N - 1) * (K / 2); },
+        [&](int j) -> const bf16* { return scale + (long)min(col0 + j, N - 1) * (K / 32); }, sm, acc, mlim);
+    mx2_store(acc, y, ldy, t0, T, col0, N, mlim);
+}
