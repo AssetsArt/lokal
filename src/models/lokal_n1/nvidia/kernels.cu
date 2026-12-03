@@ -5445,3 +5445,140 @@ extern "C" __global__ void __launch_bounds__(256, 1) moe_down_hm(const bf16* a, 
     if (p) moe_down_hm_body<3>(a, b, cnt, c0, base, sbase, rb, sb, I, r0, ypair, pairs, smraw);
     else moe_down_hm_body<2>(a, b, cnt, c0, base, sbase, rb, sb, I, r0, ypair, pairs, smraw);
 }
+
+// ---------------------------------------------------------------------------
+// Dense 4-bit matrices (group 32) of a prompt in Humming-style tiles: 128 tokens x 256 rows per block, warps 2 x 4 of
+// 64 x 64; per 64-k stage, cp.async brings the 128 input rows (bf16, P8 order), each weight row's 32 bytes (rows
+// 48 bytes apart in shared memory: no bank conflicts) and its 2 scales. Rows past n read row n - 1 (dropped).
+#define HMD_BW 48
+#define HMD_A (3 * 128 * LDS * 2)                 // 55296
+#define HMD_B (3 * 256 * HMD_BW)                  // 36864
+#define HMD_SMEM (HMD_A + HMD_B + 3 * 256 * 4)    // 95232 (nvidia/mod.rs HMD_SMEM)
+template <typename XR, typename WR, typename SR>
+__device__ __forceinline__ void hmd_tile(int K, XR xrow, WR wrow, SR srow, unsigned char* sm, float acc[4][8][4], int mlim) {
+    const int tid = threadIdx.x, lane = tid % 32, w = tid / 32, wm = w / 4, wn = w % 4, g = lane / 4, t = lane % 4;
+    bf16* As = (bf16*)sm;
+    unsigned char* Bs = sm + HMD_A;
+    unsigned* Ss = (unsigned*)(sm + HMD_A + HMD_B);
+    const bf16* xp[4];
+#pragma unroll
+    for (int c = 0; c < 4; c++) xp[c] = xrow((tid + 256 * c) / 8);
+    const u8* wp[4];
+#pragma unroll
+    for (int q = 0; q < 4; q++) wp[q] = wrow((tid + 256 * q) / 4);
+    const bf16* sp = srow(tid);
+    auto issue = [&](int k0, int buf) {
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int e = tid + 256 * c, row = e / 8, c8 = e % 8;
+            cp16(As + ((long)buf * 128 + row) * LDS + c8 * 8, xp[c] ? (const void*)(xp[c] + k0 + c8 * 8) : (const void*)wp[0], xp[c] != 0);
+        }
+#pragma unroll
+        for (int q = 0; q < 4; q++) {
+            int u = tid + 256 * q, row = u / 4, part = u % 4;
+            cp8(Bs + ((long)buf * 256 + row) * HMD_BW + 8 * part, wp[q] + k0 / 2 + 8 * part, true);
+        }
+        cp4(Ss + buf * 256 + tid, sp + k0 / 32, true);
+    };
+    issue(0, 0);
+    cp_commit();
+    if (TK < K) issue(TK, 1);
+    cp_commit();
+    cp_wait1();
+    __syncthreads();
+    const int lr = (lane % 8) + ((lane / 8) % 2) * 8, lc = (lane / 16) * 8;
+    const int rbase = wn * 64 + g;
+    unsigned raw[8][4];
+    auto lds_raw = [&](int buf, int h) {
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++) bq_load<4>(Bs + ((long)buf * 256 + rbase + 8 * nt) * HMD_BW, 32 * h, raw[nt]);
+    };
+    lds_raw(0, 0);
+    const int nsteps = K / TK;
+    for (int s = 0; s < nsteps; s++) {
+        const int buf = s % 3;
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            unsigned wd[8][4];
+#pragma unroll
+            for (int nt = 0; nt < 8; nt++) {
+                unsigned sw = Ss[buf * 256 + rbase + 8 * nt];
+                unsigned sb = h ? (sw >> 16) : (sw & 0xffffu);
+                unsigned s2 = sb | (sb << 16);
+                bq_words<4>(raw[nt], t, wd[nt]);
+#pragma unroll
+                for (int c = 0; c < 4; c++) wd[nt][c] = bf2_mul(wd[nt][c], s2);
+            }
+            if (h == 0) {
+                lds_raw(buf, 1);
+            } else if (s + 1 < nsteps) {
+                asm volatile("cp.async.wait_group 0;" ::: "memory");
+                __syncthreads();
+                if (s + 2 < nsteps) issue((s + 2) * TK, (s + 2) % 3);
+                cp_commit();
+                lds_raw((s + 1) % 3, 0);
+            }
+#pragma unroll
+            for (int k2 = 0; k2 < 2; k2++) {
+                const int kk = 2 * h + k2;
+#pragma unroll
+                for (int mt = 0; mt < 4; mt++) {
+                    if (mt >= mlim) break;
+                    unsigned a0, a1, a2, a3;
+                    ldm_x4(As + ((long)buf * 128 + wm * 64 + mt * 16 + lr) * LDS + kk * 16 + lc, a0, a1, a2, a3);
+#pragma unroll
+                    for (int nt = 0; nt < 8; nt++) mma16816(acc[mt][nt], a0, a1, a2, a3, wd[nt][2 * k2], wd[nt][2 * k2 + 1]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+}
+__device__ __forceinline__ void hmd_store(float acc[4][8][4], float* y, int ldy, int t0, int T, int col0, int n, int mlim) {
+    const int lane = threadIdx.x % 32, w = threadIdx.x / 32, wm = w / 4, wn = w % 4, g = lane / 4, t = lane % 4;
+#pragma unroll
+    for (int mt = 0; mt < 4; mt++) {
+        if (mt >= mlim) break;
+#pragma unroll
+        for (int hh = 0; hh < 2; hh++) {
+            int row = t0 + wm * 64 + mt * 16 + g + hh * 8;
+            if (row >= T) continue;
+#pragma unroll
+            for (int nt = 0; nt < 8; nt++) {
+                int c = col0 + wn * 64 + nt * 8 + 2 * t;
+                if (c + 1 < n) *(float2*)(y + (long)row * ldy + c) = make_float2(rbf(acc[mt][nt][2 * hh]), rbf(acc[mt][nt][2 * hh + 1]));
+                else if (c < n) y[(long)row * ldy + c] = rbf(acc[mt][nt][2 * hh]);
+            }
+        }
+    }
+}
+// q4seg_hm: grid (sum over segments of ceil(n / 256), ceil(T / 128)), block 256.
+extern "C" __global__ void __launch_bounds__(256, 1) q4seg_hm(Segs S, int T) { pdl_start();
+    extern __shared__ __align__(16) unsigned char smraw[];
+    int b = blockIdx.x, i = 0;
+    while (i < S.count - 1 && b >= S.s[i].blocks) { b -= S.s[i].blocks; i++; }
+    const Seg& gs = S.s[i];
+    const int t0 = blockIdx.y * 128, col0 = b * 256, wm = threadIdx.x / 32 / 4;
+    const int mlim = max(0, min(4, (T - t0 - wm * 64 + 15) / 16));
+    float acc[4][8][4] = {};
+    hmd_tile(
+        H,
+        [&](int r) -> const bf16* { return t0 + r < T ? (const bf16*)gs.x + (long)(t0 + r) * H : (const bf16*)0; },
+        [&](int j) -> const u8* { return gs.codes + (long)min(col0 + j, gs.n - 1) * (H / 2); },
+        [&](int j) -> const bf16* { return gs.scale + (long)min(col0 + j, gs.n - 1) * (H / 32); }, smraw, acc, mlim);
+    hmd_store(acc, gs.y, gs.n, t0, T, col0, gs.n, mlim);
+}
+// q4mm_hm: grid (ceil(N / 256), ceil(T / 128)), block 256.
+extern "C" __global__ void __launch_bounds__(256, 1) q4mm_hm(const bf16* x, int ldx, const u8* codes, const bf16* scale, int N, int K,
+                                                            float* y, int ldy, int T) { pdl_start();
+    extern __shared__ __align__(16) unsigned char smraw[];
+    const int t0 = blockIdx.y * 128, col0 = blockIdx.x * 256, wm = threadIdx.x / 32 / 4;
+    const int mlim = max(0, min(4, (T - t0 - wm * 64 + 15) / 16));
+    float acc[4][8][4] = {};
+    hmd_tile(
+        K,
+        [&](int r) -> const bf16* { return t0 + r < T ? x + (long)(t0 + r) * ldx : (const bf16*)0; },
+        [&](int j) -> const u8* { return codes + (long)min(col0 + j, N - 1) * (K / 2); },
+        [&](int j) -> const bf16* { return scale + (long)min(col0 + j, N - 1) * (K / 32); }, smraw, acc, mlim);
+    hmd_store(acc, y, ldy, t0, T, col0, N, mlim);
+}

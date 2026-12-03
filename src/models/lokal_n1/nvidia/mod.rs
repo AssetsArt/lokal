@@ -24,13 +24,13 @@ const SPLIT_BELOW: usize = 100;
 const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
-    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
+    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8",
     "lb_scale", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
-const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "attend_fa", "attend_fa2", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "moe_up_few", "moe_down_few", "q4s_few",
+const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "attend_fa", "attend_fa2", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "moe_up_few", "moe_down_few", "q4s_few",
                              "q4s_few16", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2"];
 
 /// Query heads and head size (kernels.cu NH, HD).
@@ -44,6 +44,8 @@ const FA2_SMEM: u32 = 101120;
 const MXT_SMEM: u32 = 55296;
 /// Dynamic shared memory of moe_up_hm / moe_down_hm (kernels.cu HM_SMEM).
 const HM_SMEM: u32 = 93184;
+/// Dynamic shared memory of q4seg_hm / q4mm_hm (kernels.cu HMD_SMEM).
+const HMD_SMEM: u32 = 95232;
 
 pub struct Nvidia {
     gpu: Arc<Cuda>,
@@ -307,6 +309,8 @@ impl Ops for Nvidia {
             let mx = wide && std::env::var_os("LOKAL_DENSE_MMA2").is_none();
             // wide warps (q4seg_mx2 / q4mm_mx2) unless LOKAL_DENSE_MX1
             let mx2 = mx && std::env::var_os("LOKAL_DENSE_MX1").is_none();
+            // Humming-style tiles (q4seg_hm) when LOKAL_DENSE_HM (no faster on an L4)
+            let hmd = std::env::var_os("LOKAL_DENSE_HM").is_some();
             // register-fed tiles read bf16 copies of the inputs (one per distinct x)
             let mut xs: Vec<(Ptr, Ptr)> = Vec::new();
             if mx {
@@ -340,6 +344,9 @@ impl Ops for Nvidia {
             }
             b2.extend_from_slice(&(segs.len() as i32).to_ne_bytes());
             b2.extend_from_slice(&0i32.to_ne_bytes());
+            if mx2 && hmd {
+                return self.go("q4seg_hm", (total, div(t, 128), 1), 256, HMD_SMEM, Args::default().raw(b2).i(t as i64));
+            }
             if mx2 {
                 return self.go("q4seg_mx2", (total, div(t, 64), 1), 256, 0, Args::default().raw(b2).i(t as i64));
             }
@@ -373,6 +380,10 @@ impl Ops for Nvidia {
             if std::env::var_os("LOKAL_DENSE_MMA2").is_none() {
                 let xb = self.stage(t * k * 2)?;
                 self.to_p8(x, ldx, xb, k, t)?;
+                if std::env::var_os("LOKAL_DENSE_HM").is_some() && k % 64 == 0 {
+                    return self.go("q4mm_hm", (div(n, 256), div(t, 128), 1), 256, HMD_SMEM,
+                        Args::default().p(xb).i(k as i64).p(codes).p(scale).i(n as i64).i(k as i64).p(y).i(ldy as i64).i(t as i64));
+                }
                 let (kn, w) = if std::env::var_os("LOKAL_DENSE_MX1").is_none() { ("q4mm_mx2", 256) } else { ("q4mm_mx", 128) };
                 return self.go(kn, (div(n, w), div(t, 64), 1), 256, 0,
                     Args::default().p(xb).i(k as i64).p(codes).p(scale).i(n as i64).i(k as i64).p(y).i(ldy as i64).i(t as i64));
