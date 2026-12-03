@@ -24,13 +24,13 @@ const SPLIT_BELOW: usize = 100;
 const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
-    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
+    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8",
     "lb_scale", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
-const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "attend_fa", "attend_fa2", "moe_up_few", "moe_down_few", "q4s_few",
+const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "attend_fa", "attend_fa2", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "moe_up_few", "moe_down_few", "q4s_few",
                              "q4s_few16", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2"];
 
 /// Query heads and head size (kernels.cu NH, HD).
@@ -40,6 +40,10 @@ const ATT_HD: usize = 128;
 const FA_SMEM: u32 = 67328;
 /// Dynamic shared memory of attend_fa2 (kernels.cu).
 const FA2_SMEM: u32 = 101120;
+/// Dynamic shared memory of moe_up_mxt / moe_down_mxt (kernels.cu MXT_SMEM: 3 * 128 * 72 * 2).
+const MXT_SMEM: u32 = 55296;
+/// Dynamic shared memory of moe_up_hm / moe_down_hm (kernels.cu HM_SMEM).
+const HM_SMEM: u32 = 93184;
 
 pub struct Nvidia {
     gpu: Arc<Cuda>,
@@ -522,10 +526,32 @@ impl Ops for Nvidia {
             // bf16 inputs (P8 order); the activations go to `a` as bf16 too (P8, for moe_down_mx)
             let xb = self.stage(t * c.hidden * 2)?;
             self.to_p8(x, c.hidden, xb, c.hidden, t)?;
-            self.go(ku, (div(c.inter, wu), n as u32, 1), 256, 0,
-                    Args::default().p(xb).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(a))?;
+            let tall = mx2 && out != 0 && std::env::var_os("LOKAL_YPAIR_F32").is_none() && std::env::var_os("LOKAL_MOE_TALL").is_some();
+            // Humming-style tiles (moe_up_hm / moe_down_hm) unless LOKAL_MOE_MX2
+            let hm = mx2 && out != 0 && std::env::var_os("LOKAL_YPAIR_F32").is_none() && std::env::var_os("LOKAL_MOE_MX2").is_none()
+                && !tall && c.inter % 128 == 0 && c.hidden % 256 == 0 && c.hidden / 64 <= 36;
+            if hm {
+                let mb = div(t, 128);
+                self.go("moe_up_hm", (div(c.inter, 128), n as u32, mb), 256, HM_SMEM,
+                        Args::default().p(xb).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(a))?;
+                self.go("moe_down_hm", (div(c.hidden, 256), n as u32, mb), 256, HM_SMEM,
+                        Args::default().p(a).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))?;
+                return self.go("moe_sum_h", (t as u32, 1, 1), (c.hidden / 8) as u32, 0, Args::default().p(ypair).p(wt).p(out));
+            }
+            if !tall && !hm {
+                self.go(ku, (div(c.inter, wu), n as u32, 1), 256, 0,
+                        Args::default().p(xb).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(a))?;
+            }
             // with the sum here (out != 0): bf16 pairs and moe_sum_h
             let half = mx2 && out != 0 && std::env::var_os("LOKAL_YPAIR_F32").is_none();
+            // tall warps (128 tokens per tile, moe_up_mxt / moe_down_mxt) when LOKAL_MOE_TALL
+            if half && std::env::var_os("LOKAL_MOE_TALL").is_some() {
+                self.go("moe_up_mxt", (div(c.inter, 64), n as u32, 1), 256, MXT_SMEM,
+                        Args::default().p(xb).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(a))?;
+                self.go("moe_down_mxt", (div(c.hidden, 128), n as u32, 1), 256, MXT_SMEM,
+                        Args::default().p(a).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))?;
+                return self.go("moe_sum_h", (t as u32, 1, 1), (c.hidden / 8) as u32, 0, Args::default().p(ypair).p(wt).p(out));
+            }
             let kd = if half { "moe_down_mx2h" } else { kd };
             self.go(kd, (div(c.hidden, wd), n as u32, 1), 256, 0,
                     Args::default().p(a).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))?;
