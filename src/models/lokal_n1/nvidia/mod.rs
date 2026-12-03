@@ -24,7 +24,7 @@ const SPLIT_BELOW: usize = 100;
 const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
-    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "moe_up_mx2", "moe_down_mx2", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
+    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8",
     "lb_scale", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma",
@@ -465,6 +465,15 @@ impl Ops for Nvidia {
 
     fn router(&self, x: Ptr, rw: Ptr, n: usize, scores: Ptr, t: usize) -> crate::Result<()> {
         if t >= MMA_MIN && std::env::var_os("LOKAL_ROUTER_OLD").is_none() {
+            // tensor cores with bf16 inputs as the reference (LOKAL_ROUTER_F32: f32 tiles)
+            if std::env::var_os("LOKAL_ROUTER_F32").is_none() {
+                return self.go("router_mma", (div(n, 64), div(t, 64), 1), 128, 0,
+                               Args::default().p(x).p(rw).i(n as i64).p(scores).i(t as i64));
+            }
+            if std::env::var_os("LOKAL_ROUTER_T64").is_none() {
+                return self.go("router_t16", (div(n, 64), div(t, 16), 1), 256, 0,
+                               Args::default().p(x).p(rw).i(n as i64).p(scores).i(t as i64));
+            }
             return self.go("router_t", (div(n, 64), div(t, 64), 1), 256, 0,
                            Args::default().p(x).p(rw).i(n as i64).p(scores).i(t as i64));
         }
@@ -515,8 +524,14 @@ impl Ops for Nvidia {
             self.to_p8(x, c.hidden, xb, c.hidden, t)?;
             self.go(ku, (div(c.inter, wu), n as u32, 1), 256, 0,
                     Args::default().p(xb).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(a))?;
+            // with the sum here (out != 0): bf16 pairs and moe_sum_h
+            let half = mx2 && out != 0 && std::env::var_os("LOKAL_YPAIR_F32").is_none();
+            let kd = if half { "moe_down_mx2h" } else { kd };
             self.go(kd, (div(c.hidden, wd), n as u32, 1), 256, 0,
                     Args::default().p(a).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))?;
+            if half {
+                return self.go("moe_sum_h", (t as u32, 1, 1), (c.hidden / 8) as u32, 0, Args::default().p(ypair).p(wt).p(out));
+            }
         } else if t >= MMA_MIN && std::env::var_os("LOKAL_MOE_OLD").is_none() {
             // wide tiles (kernels.cu moe_up_mma2 / moe_down_mma2)
             self.go("moe_up_mma2", (div(c.inter, 64), n as u32, 1), 256, 0,

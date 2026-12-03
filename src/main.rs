@@ -366,13 +366,29 @@ fn bench(a: Args) -> Result<()> {
     };
     // about 10 tokens per sentence
     let filler = "The quick brown fox jumps over the lazy dog. ".repeat(400 * sizes.iter().max().unwrap_or(&4096).div_ceil(4000));
-    for &n in &sizes {
-        let ids: Vec<u32> = e.encode(&filler)?.into_iter().take(n).collect();
+    // warm (one untimed read first, as the vLLM numbers are), then the best of LOKAL_BENCH_REPS reads (default 2)
+    let reps: usize = std::env::var("LOKAL_BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).max(1);
+    if let Some(&n0) = sizes.first() {
+        let ids: Vec<u32> = e.encode(&filler)?.into_iter().take(n0.min(4096)).collect();
         e.reset();
-        let t = Instant::now();
         e.read(&ids)?;
         e.model.device().sync()?;
-        let pf = t.elapsed().as_secs_f64();
+    }
+    for &n in &sizes {
+        let ids: Vec<u32> = e.encode(&filler)?.into_iter().take(n).collect();
+        let mut pf = f64::MAX;
+        for _ in 0..reps {
+            e.reset();
+            let t = Instant::now();
+            e.read(&ids)?;
+            e.model.device().sync()?;
+            pf = pf.min(t.elapsed().as_secs_f64());
+        }
+        if std::env::var_os("LOKAL_BENCH_NOGEN").is_some() {
+            // prompt reading only (profiles of it)
+            println!("prompt {n:5} tokens: read {:7.0} tok/s ({:.1} ms)", n as f64 / pf, pf * 1e3);
+            continue;
+        }
         e.reset();
         let (out, st) = e.generate(&ids[..n.min(128)], &[], &p, |_| true)?;
         println!(
