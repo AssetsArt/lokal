@@ -33,6 +33,10 @@ pub struct Humming {
     pub dn3: Kernels,
     pub rp2: Kernels,
     pub rp3: Kernels,
+    pub rp4: Kernels,
+    /// dense 4-bit GEMMs (group 32) by (N, K), compiled on first use, with their dynamic shared memory
+    dense: std::sync::Mutex<std::collections::HashMap<(usize, usize), (Kernels, u32)>>,
+    inc: String,
     /// dynamic shared memory of the GEMMs (their SMEM_SIZE)
     pub smem: u32,
     pub sms: u32,
@@ -65,25 +69,14 @@ impl Humming {
 
     fn build(gpu: &Cuda, inc: &str) -> crate::Result<Self> {
         use crate::backend::Device;
-        let one = |name: &str, key: &'static str| -> crate::Result<(Kernels, Option<u32>)> {
-            let src = gen(&format!("{name}.cu"));
-            let expr = gen(&format!("{name}.expr")).trim();
-            let mut opts: Vec<String> = gen(&format!("{name}.flags")).lines()
-                .filter(|l| !l.starts_with("-I") && *l != "-no-cache" && !l.trim().is_empty())
-                .map(String::from).collect();
-            opts.push(format!("-I{inc}"));
-            let cccl = format!("{inc}/cccl");
-            if std::path::Path::new(&cccl).exists() {
-                opts.push(format!("-I{cccl}"));
-            }
-            gpu.kernels_named(&format!("humming-{name}"), src, &opts, HEADERS, &[(key, expr)], 0)
-        };
+        let one = |name: &str, key: &'static str| compile(gpu, inc, name, key, None);
         let (up2, s1) = one("moe_k2304_u2", "up")?;
         let (up3, s2) = one("moe_k2304_u3", "up")?;
         let (dn2, s3) = one("moe_k1152_u2", "dn")?;
         let (dn3, s4) = one("moe_k1152_u3", "dn")?;
         let (rp2, _) = one("repack_u2", "rp")?;
         let (rp3, _) = one("repack_u3", "rp")?;
+        let (rp4, _) = one("repack_u4", "rp")?;
         let smem = [s1, s2, s3, s4].iter().map(|s| s.unwrap_or(0)).max().unwrap_or(0);
         if smem == 0 {
             return Err("no SMEM_SIZE in the Humming modules".into());
@@ -93,7 +86,7 @@ impl Humming {
         }
         let locks = gpu.alloc(2048 * 4)?;
         gpu.zero(locks, 2048 * 4)?;
-        Ok(Self { up2, up3, dn2, dn3, rp2, rp3, smem, sms: gpu.sm_count(), locks })
+        Ok(Self { up2, up3, dn2, dn3, rp2, rp3, rp4, dense: Default::default(), inc: inc.to_string(), smem, sms: gpu.sm_count(), locks })
     }
 
     /// The indexed GEMM: C rows (pair ids) = A rows (id / top_k) . W(expert)^T for the part's sorted ids.
@@ -107,10 +100,46 @@ impl Humming {
         gpu.launch_with(ks, k, (self.sms, 1, 1), 256, self.smem, args, false)
     }
 
+    /// The dense GEMM C [M, N] (bf16) = A [M, K] (bf16) . W^T for 4-bit W (group 32) in Humming's layout:
+    /// N a multiple of 256 with K 2304 (any such N) or N 2304 with K 3072.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_gemm(&self, gpu: &Cuda, nn: usize, kk: usize, a: Ptr, w: Ptr, c: Ptr, scales: Ptr, m: usize) -> crate::Result<()> {
+        let mut map = self.dense.lock().unwrap();
+        if !map.contains_key(&(nn, kk)) {
+            let name = match kk { 2304 => "dense_k2304", 3072 if nn == 2304 => "dense_k3072", _ => return Err(format!("no Humming dense GEMM for K {kk}").into()) };
+            let (ks, sm) = compile(gpu, &self.inc, name, "d", Some(nn))?;
+            let sm = sm.ok_or("no SMEM_SIZE in a Humming dense module")?;
+            gpu.set_smem(&ks, "d", sm)?;
+            map.insert((nn, kk), (ks, sm));
+        }
+        let (ks, sm) = &map[&(nn, kk)];
+        let args = Args::default().p(a).p(w).p(c).p(0).p(0).p(scales).p(0).p(0).p(0).p(0).p(0).p(0).p(0).p(0)
+            .p(self.locks).i(m as i64).i(1).i(0);
+        gpu.launch_with(ks, "d", (self.sms, 1, 1), 256, *sm, args, false)
+    }
+
     /// Humming's repack of packed codes [n, N, K bits / 8] into its layout (same size).
     pub fn repack(&self, gpu: &Cuda, bits: u32, src: Ptr, dst: Ptr, n: usize, nn: usize, kk: usize) -> crate::Result<()> {
-        let ks = if bits == 2 { &self.rp2 } else { &self.rp3 };
+        let ks = match bits { 2 => &self.rp2, 3 => &self.rp3, _ => &self.rp4 };
         let args = Args::default().p(src).p(dst).p(0).i(nn as i64).i(kk as i64).i(nn as i64).i(kk as i64).i(3);
         gpu.launch_with(ks, "rp", ((nn / 64) as u32, (kk / 64) as u32, n as u32), 32, 0, args, false)
     }
+}
+
+/// One generated Humming source (third_party/humming/gen/NAME.{cu,expr,flags}) built by NVRTC, its kernel under `key`;
+/// `n` fills the @N@ of a dense template.
+fn compile(gpu: &Cuda, inc: &str, name: &str, key: &'static str, n: Option<usize>) -> crate::Result<(Kernels, Option<u32>)> {
+    let fill = |s: &str| match n { Some(n) => s.replace("@N@", &n.to_string()), None => s.to_string() };
+    let src = fill(gen(&format!("{name}.cu")));
+    let expr = fill(gen(&format!("{name}.expr")).trim());
+    let mut opts: Vec<String> = gen(&format!("{name}.flags")).lines()
+        .filter(|l| !l.starts_with("-I") && *l != "-no-cache" && !l.trim().is_empty())
+        .map(String::from).collect();
+    opts.push(format!("-I{inc}"));
+    let cccl = format!("{inc}/cccl");
+    if std::path::Path::new(&cccl).exists() {
+        opts.push(format!("-I{cccl}"));
+    }
+    let tag = match n { Some(n) => format!("humming-{name}-{n}"), None => format!("humming-{name}") };
+    gpu.kernels_named(&tag, &src, &opts, HEADERS, &[(key, &expr)], 0)
 }

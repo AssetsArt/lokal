@@ -876,6 +876,20 @@ extern "C" __global__ void sconv_b(const float* x, const bf16* w, float* state, 
 // Prompt reading: short convolutions with the tokens in parallel. Each output reads its 3 previous inputs
 // (from the state before the chunk for the first tokens); the state is updated afterwards by conv_state.
 
+// A dense output read as f32 (row width w) or, when h != 0, as bf16 rows of ld values (Humming's output, a
+// column slice of a wider matrix).
+__device__ __forceinline__ float apv(const float* f, const bf16* h, int ld, int w, long t, int i) {
+    return h ? bf(h[t * ld + i]) : f[t * w + i];
+}
+// prev_in over such an output
+__device__ __forceinline__ float prev_in_h(const float* x, const bf16* xh, int ld, const float* st, int t, int j, int c, int C) {
+    int u = t - j;
+    return u >= 0 ? apv(x, xh, ld, C, u, c) : st[(3 + u) * C + c];
+}
+// the output gate of row t at oi = t * NH * HD + i, f32 or a bf16 slice (gh, ld gld)
+__device__ __forceinline__ float gate_at(const float* g, const bf16* gh, int gld, long t, long oi) {
+    return gh ? bf(gh[t * gld + (oi - t * (long)(NH * HD))]) : g[oi];
+}
 __device__ __forceinline__ float prev_in(const float* x, const float* st, int t, int j, int c, int C) {
     // input of token t - j (j = 1..3); negative tokens come from the state (oldest first)
     int u = t - j;
@@ -910,6 +924,15 @@ extern "C" __global__ void conv_state(const float* x, float* state, int T, int C
     for (int j = 0; j < 3; j++) state[j * C + c] = v[j];
 }
 
+// conv_state over a bf16 slice (Humming's output) when xh != 0. grid (ceil(C/128)), block 128.
+extern "C" __global__ void conv_state_h(const float* x, const bf16* xh, int ld, float* state, int T, int C) { pdl_start();
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float v[3];
+    for (int j = 0; j < 3; j++) v[j] = prev_in_h(x, xh, ld, state, T, 3 - j, c, C);
+    for (int j = 0; j < 3; j++) state[j * C + c] = v[j];
+}
+
 // Attention inputs with the tokens in parallel (see attn_prep). grid (NH + 2 * NKV, T), block HD.
 // The k/v convolution states are updated afterwards by conv_state.
 struct AttnPrepP {
@@ -917,6 +940,8 @@ struct AttnPrepP {
     const float* kraw; const float* vraw; const bf16* kw; const bf16* vw; const float* kdyn; const float* vdyn;
     float* ck; float* cv; u8* kc; u8* vc; float* q; float* r; const int* posp;
     int ring; int full; int kvb; float qclip; float rclip; float log_alpha; float log_floor;
+    // q, r, k, v as bf16 slices of Humming's outputs (0: the f32 buffers above), with their row lengths
+    const bf16* qh; const bf16* rh; const bf16* kh; const bf16* vh; int ldq; int ldr; int ldk; int ldv;
 };
 extern "C" __global__ void attn_prep_par(AttnPrepP A, int T) { pdl_start();
     __shared__ float red[32];
@@ -928,11 +953,11 @@ extern "C" __global__ void attn_prep_par(AttnPrepP A, int T) { pdl_start();
         int h = b;
         float ls = 1.f;
         if (A.full) ls = 1.f + A.log_alpha * logf(fmaxf((float)(pos0 + t + 1) / A.log_floor, 1.f));
-        float v = A.qraw[(long)t * NH * HD + h * HD + d] * bf(A.q_scale[h * HD + d]);
+        float v = apv(A.qraw, A.qh, A.ldq, NH * HD, t, h * HD + d) * bf(A.q_scale[h * HD + d]);
         float ss = block_sum(v * v, red);
         float qq = rbf(v * fminf(A.qclip / (sqrtf(ss) + 1e-6f), 1.f) * ls);
         A.q[(long)t * NH * HD + h * HD + d] = kvb < 16 ? rbf(hrot(qq, d, hs, 0)) : qq;
-        float rv = d < DREL ? A.rraw[(long)t * NH * DREL + h * DREL + d] * bf(A.r_scale[h * DREL + d]) : 0.f;
+        float rv = d < DREL ? apv(A.rraw, A.rh, A.ldr, NH * DREL, t, h * DREL + d) * bf(A.r_scale[h * DREL + d]) : 0.f;
         float rs = block_sum(rv * rv, red);
         if (d < DREL) A.r[(long)t * NH * DREL + h * DREL + d] = rbf(rv * fminf(A.rclip / (sqrtf(rs) + 1e-6f), 1.f) * ls);
         return;
@@ -941,11 +966,13 @@ extern "C" __global__ void attn_prep_par(AttnPrepP A, int T) { pdl_start();
     int c = h * HD + d;
     const int C = NKV * HD;
     const float* x = isv ? A.vraw : A.kraw;
+    const bf16* xh = isv ? A.vh : A.kh;
+    int xld = isv ? A.ldv : A.ldk;
     const bf16* w = isv ? A.vw : A.kw;
     const float* dyn = isv ? A.vdyn : A.kdyn;
     const float* st = isv ? A.cv : A.ck;
-    float xc = x[(long)t * C + c];
-    float p2 = prev_in(x, st, t, 1, c, C), p1 = prev_in(x, st, t, 2, c, C), p0 = prev_in(x, st, t, 3, c, C);
+    float xc = apv(x, xh, xld, C, t, c);
+    float p2 = prev_in_h(x, xh, xld, st, t, 1, c, C), p1 = prev_in_h(x, xh, xld, st, t, 2, c, C), p0 = prev_in_h(x, xh, xld, st, t, 3, c, C);
     float y;
     if (dyn) {
         const float* dd = dyn + (long)t * NKV * 4 + h * 4;
@@ -1057,12 +1084,12 @@ __device__ __forceinline__ void attend_one(const float* q, const float* r, const
 
 // After attention over rotated caches: out = bf16(bf16(R o) * sigmoid(gate)) (and outh as attend writes it).
 // grid (NH, T), block HD.
-extern "C" __global__ void kv_unrot(float* out, const float* gatev, bf16* outh) { pdl_start();
+extern "C" __global__ void kv_unrot(float* out, const float* gatev, bf16* outh, const bf16* gh, int gld) { pdl_start();
     __shared__ float hs[HD];
     int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     long oi = (long)t * NH * HD + h * HD + d;
     float x = hrot(out[oi], d, hs, 1);
-    float v = rbf(rbf(x) * sigm(gatev[oi]));
+    float v = rbf(rbf(x) * sigm(gate_at(gatev, gh, gld, t, oi)));
     out[oi] = v;
     if (outh) {
         int c = h * HD + d;
@@ -4437,7 +4464,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4mm_mx(const bf16* x, int 
 
 // The splits of attend_fa combined, with the sink and (16-bit caches) the output gate. grid (NH, T), block HD.
 extern "C" __global__ void attend_merge(const float* po, const float* pml, const float* psk, const float* gatev, float* out,
-                                        int T, int nsplit, int kvb) { pdl_start();
+                                        int T, int nsplit, int kvb, const bf16* gh, int gld) { pdl_start();
     int qh = blockIdx.x, tk = blockIdx.y, d = threadIdx.x;
     float sk = psk[(long)tk * NH + qh];
     float M = sk;
@@ -4451,7 +4478,7 @@ extern "C" __global__ void attend_merge(const float* po, const float* pml, const
     }
     long oi = (long)tk * NH * HD + qh * HD + d;
     float v = num / den;
-    out[oi] = kvb < 16 ? v : rbf(rbf(v) * sigm(gatev[oi]));
+    out[oi] = kvb < 16 ? v : rbf(rbf(v) * sigm(gate_at(gatev, gh, gld, tk, oi)));
 }
 
 // attend_fa with K and V row-major in shared memory read by ldmatrix (V by ldmatrix.trans), two buffers, the next
@@ -4463,7 +4490,7 @@ __device__ __forceinline__ void ldm_x4t(const void* p, unsigned& a0, unsigned& a
 }
 extern "C" __global__ void __launch_bounds__(FW * 32) attend_fa2(const float* q, const float* r, const bf16* proj,
         const float* hq, const bf16* sink_w, const float* gatev, const u8* kc, const u8* vc, const int* posp, int ring,
-        int sliding, float* out, int T, int kvb, int nsplit, float* po, float* pml, float* psk) { pdl_start();
+        int sliding, float* out, int T, int kvb, int nsplit, float* po, float* pml, float* psk, const bf16* gh, int gld) { pdl_start();
     extern __shared__ unsigned char smraw[];
     bf16* KV = (bf16*)smraw;                     // [2 buffers][K, V][FK][KLD], both row-major by key
     bf16* bt = KV + 4 * FK * KLD;                // [FW][16][BLD]: bias by (row, distance - dbase)
@@ -4658,7 +4685,7 @@ extern "C" __global__ void __launch_bounds__(FW * 32) attend_fa2(const float* q,
             for (int c = 0; c < 2; c++) {
                 long oi = (long)tk * NH * HD + qh * HD + nt * 8 + 2 * tq + c;
                 float v = o[nt][2 * h2 + c] * f;
-                out[oi] = kvb < 16 ? v : rbf(rbf(v) * sigm(gatev[oi]));
+                out[oi] = kvb < 16 ? v : rbf(rbf(v) * sigm(gate_at(gatev, gh, gld, tk, oi)));
             }
     }
 }
