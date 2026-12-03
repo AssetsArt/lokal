@@ -81,7 +81,7 @@ fn args() -> Result<Args> {
         model: String::new(),
         ctx: 32768,
         kv_bits: 16,
-        chunk: 1024,
+        chunk: 4096, // prompt tokens per step: 4096 reads 4K-8K prompts 4-6% faster than 1024 on an L4 (fuller expert tiles); about 2.4 GB of scratch
         parallel: 0,
         effort: "0.7".into(),
         params: Params::default(),
