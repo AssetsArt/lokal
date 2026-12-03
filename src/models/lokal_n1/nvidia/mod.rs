@@ -26,7 +26,7 @@ const SPLIT_BELOW: usize = 100;
 const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
-    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "gate_rms", "widen", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
+    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "gate_rms", "sink_lg", "widen", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8",
     "lb_scale", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma",
@@ -874,19 +874,29 @@ impl Ops for Nvidia {
                     let k = match self.keys.load(std::sync::atomic::Ordering::Relaxed) { 0 => ring, k => k.min(ring) };
                     if !sliding && k >= 8192 { 4 } else { 1 }
                 }).clamp(1, 16);
+            let (kf, sm) = if std::env::var_os("LOKAL_ATTN_FA1").is_none() { ("attend_fa2", FA2_SMEM) } else { ("attend_fa", FA_SMEM) };
+            // attend_fa2 reads the sink logits made beforehand by sink_lg (unless LOKAL_SINK_INLINE); the split
+            // buffers come after them
+            let pre = kf == "attend_fa2" && std::env::var_os("LOKAL_SINK_INLINE").is_none();
+            let sb = if pre { t * ATT_NH * 4 } else { 0 };
+            let rows = ns * t * ATT_NH;
+            let need = sb + if ns > 1 { rows * ATT_HD * 4 + rows * 8 + t * ATT_NH * 4 } else { 0 };
+            let base = if need > 0 { self.stage(need)? } else { 0 };
+            let sink = if pre { base } else { 0 };
+            if pre {
+                self.go("sink_lg", (div(t, 8), 1, 1), (ATT_NH * 32) as u32, 0,
+                        Args::default().p(hq).p(sink_w).p(sink).i(t as i64))?;
+            }
             let (po, pml, psk) = if ns > 1 {
-                let rows = ns * t * ATT_NH;
-                let base = self.stage(rows * ATT_HD * 4 + rows * 8 + t * ATT_NH * 4)?;
-                let po = base;
+                let po = base + sb as u64;
                 let pml = po + (rows * ATT_HD * 4) as u64;
                 (po, pml, pml + (rows * 8) as u64)
             } else {
                 (0, 0, 0)
             };
-            let (kf, sm) = if std::env::var_os("LOKAL_ATTN_FA1").is_none() { ("attend_fa2", FA2_SMEM) } else { ("attend_fa", FA_SMEM) };
             self.go(kf, (8, div(t, 64), ns as u32), 384, sm,
                 Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(pos).i(ring as i64)
-                    .i(sliding as i64).p(out).i(t as i64).i(kvb as i64).i(ns as i64).p(po).p(pml).p(psk).p(gh).i(gld as i64))?;
+                    .i(sliding as i64).p(out).i(t as i64).i(kvb as i64).i(ns as i64).p(po).p(pml).p(psk).p(gh).i(gld as i64).p(sink))?;
             if ns > 1 {
                 self.go("attend_merge", (ATT_NH as u32, t as u32, 1), ATT_HD as u32, 0,
                     Args::default().p(po).p(pml).p(psk).p(gatev).p(out).i(t as i64).i(ns as i64).i(kvb as i64).p(gh).i(gld as i64))?;

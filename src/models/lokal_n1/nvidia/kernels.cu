@@ -4595,14 +4595,52 @@ __device__ __forceinline__ void ldm_x4t(const void* p, unsigned& a0, unsigned& a
     unsigned s = (unsigned)__cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(s));
 }
+// Sink logits of a prompt for attend_fa2: sink[t][h] = bf16(hq[t] . sink_w[h]), the same sums in the same order as
+// attend_fa2 made them itself (lane k, k + 32, ..., then warp_sum). 8 tokens per block, warp h = head h; the tokens'
+// rows go through shared memory 256 columns at a time, read once for all 24 heads. grid ceil(T / 8), block NH * 32.
+extern "C" __global__ void __launch_bounds__(NH * 32) sink_lg(const float* hq, const bf16* sink_w, float* sink, int T) { pdl_start();
+    __shared__ float xs[8][256];
+    const int lane = threadIdx.x % WARP, h = threadIdx.x / WARP, t0 = blockIdx.x * 8;
+    float sd[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const bf16* sw = sink_w + (long)h * H;
+    for (int k0 = 0; k0 < H; k0 += 256) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < 8 * 64; i += blockDim.x) {
+            int tt = i / 64, c4 = i % 64;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (t0 + tt < T) v = *(const float4*)(hq + (long)(t0 + tt) * H + k0 + c4 * 4);
+            *(float4*)&xs[tt][c4 * 4] = v;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 256; kk += WARP) {
+            float wv = bf(sw[k0 + kk + lane]);
+#pragma unroll
+            for (int i = 0; i < 8; i++) sd[i] += xs[i][kk + lane] * wv;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        float v = warp_sum(sd[i]);
+        if (lane == 0 && t0 + i < T) sink[(long)(t0 + i) * NH + h] = rbf(v);
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(FW * 32) attend_fa2(const float* q, const float* r, const bf16* proj,
         const float* hq, const bf16* sink_w, const float* gatev, const u8* kc, const u8* vc, const int* posp, int ring,
-        int sliding, float* out, int T, int kvb, int nsplit, float* po, float* pml, float* psk, const bf16* gh, int gld) { pdl_start();
+        int sliding, float* out, int T, int kvb, int nsplit, float* po, float* pml, float* psk, const bf16* gh, int gld,
+        const float* sink) { pdl_start();
     extern __shared__ unsigned char smraw[];
     bf16* KV = (bf16*)smraw;                     // [2 buffers][K, V][FK][KLD], both row-major by key
     bf16* bt = KV + 4 * FK * KLD;                // [FW][16][BLD]: bias by (row, distance - dbase)
     float* sks = (float*)(bt + FW * 16 * BLD);   // [FW][16]: sink logits
+    // the last tokens first: under the causal mask their blocks have the most keys, so the long blocks start in the
+    // first wave and the short ones fill the gaps (FA2_FWD=1: in order)
+#ifdef FA2_FWD
     const int kvh = blockIdx.x, t0 = blockIdx.y * FQ, sp = blockIdx.z;
+#else
+    const int kvh = blockIdx.x, t0 = (gridDim.y - 1 - blockIdx.y) * FQ, sp = blockIdx.z;
+#endif
     const int lane = threadIdx.x % WARP, w = threadIdx.x / WARP, g = lane / 4, tq = lane % 4;
     const int qh = kvh * (NH / NKV) + w / (FQ / 16);
     const int tw = t0 + (w % (FQ / 16)) * 16;    // the warp's first token
@@ -4610,13 +4648,18 @@ extern "C" __global__ void __launch_bounds__(FW * 32) attend_fa2(const float* q,
     const int last = min(T, t0 + FQ) - 1;
     const int rb = kv_rb(kvb);
     bf16* mybt = bt + w * 16 * BLD;
-    for (int i = 0; i < 16 && (nsplit == 1 || sp == 0); i++) {
-        int tk = tw + i;
-        float sd = 0.f;
-        if (tk <= last)
-            for (int k = lane; k < H; k += WARP) sd += hq[(long)tk * H + k] * bf(sink_w[(long)qh * H + k]);
-        sd = warp_sum(sd);
-        if (lane == 0) sks[w * 16 + i] = rbf(sd);
+    if (sink) {
+        // the sink logits made beforehand (sink_lg)
+        if (lane < 16 && (nsplit == 1 || sp == 0)) sks[w * 16 + lane] = tw + lane <= last ? sink[(long)(tw + lane) * NH + qh] : 0.f;
+    } else {
+        for (int i = 0; i < 16 && (nsplit == 1 || sp == 0); i++) {
+            int tk = tw + i;
+            float sd = 0.f;
+            if (tk <= last)
+                for (int k = lane; k < H; k += WARP) sd += hq[(long)tk * H + k] * bf(sink_w[(long)qh * H + k]);
+            sd = warp_sum(sd);
+            if (lane == 0) sks[w * 16 + i] = rbf(sd);
+        }
     }
     // A fragments: q of rows g and g + 8 (8 steps of 16 dims), r (one step of 16)
     const int ta = tw + g, tb = tw + g + 8;
