@@ -897,12 +897,13 @@ __device__ __forceinline__ float prev_in(const float* x, const float* st, int t,
 }
 
 // out[t, c] like sconv (static taps or dyn), out_mode / add as in sconv. grid (ceil(C/128), T), block 128.
+// x as a bf16 slice of rows of ld values when xh != 0 (Humming's output).
 extern "C" __global__ void sconv_par(const float* x, const bf16* w, const float* dyn, const float* state, float* out,
-                                     int T, int C, int out_mode, const float* add) { pdl_start();
+                                     int T, int C, int out_mode, const float* add, const bf16* xh, int ld) { pdl_start();
     int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (c >= C) return;
-    float xc = x[(long)t * C + c];
-    float p2 = prev_in(x, state, t, 1, c, C), p1 = prev_in(x, state, t, 2, c, C), p0 = prev_in(x, state, t, 3, c, C);
+    float xc = apv(x, xh, ld, C, t, c);
+    float p2 = prev_in_h(x, xh, ld, state, t, 1, c, C), p1 = prev_in_h(x, xh, ld, state, t, 2, c, C), p0 = prev_in_h(x, xh, ld, state, t, 3, c, C);
     float y;
     if (dyn) {
         const float* d = dyn + (long)t * NKV * 4 + (c / HD) * 4;

@@ -70,6 +70,8 @@ pub struct Nvidia {
     hum_d: std::sync::Mutex<std::collections::HashMap<Vec<Ptr>, (Ptr, Ptr, usize)>>,
     /// bf16 outputs of the last prompt's dense matrices on Humming (grow-only buffer)
     hum_out: std::sync::Mutex<(Ptr, usize)>,
+    /// the same for the attention output matrix
+    hum_out2: std::sync::Mutex<(Ptr, usize)>,
     /// where those outputs are: (the f32 buffer a matrix would have written, bf16 slice, row length)
     hview: std::sync::Mutex<Vec<(Ptr, Ptr, usize)>>,
 }
@@ -97,6 +99,7 @@ impl Nvidia {
                   hum_off: std::sync::atomic::AtomicBool::new(false),
                   hum_d: std::sync::Mutex::new(std::collections::HashMap::new()),
                   hum_out: std::sync::Mutex::new((0, 0)),
+                  hum_out2: std::sync::Mutex::new((0, 0)),
                   hview: std::sync::Mutex::new(Vec::new()) })
     }
 
@@ -438,6 +441,45 @@ impl Nvidia {
         Ok(Some(rest))
     }
 
+    /// y = x . W^T on Humming for a prompt (false: not available); y's bf16 stand-in goes to `hview`.
+    #[allow(clippy::too_many_arguments)]
+    fn q4mv_humming(&self, x: Ptr, codes: Ptr, scale: Ptr, n: usize, k: usize, y: Ptr, t: usize) -> crate::Result<bool> {
+        use crate::backend::Device;
+        let Some(h) = self.hum.as_ref() else { return Ok(false) };
+        if self.hum_off.load(std::sync::atomic::Ordering::Relaxed) || std::env::var_os("LOKAL_HUMMING_OFF").is_some()
+            || std::env::var_os("LOKAL_HUMMING_DENSE_OFF").is_some() {
+            return Ok(false);
+        }
+        let (wc, ws, np) = match self.hum_dense_prep(&[Seg { codes, scale, x, y, n }], k) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("lokal: Humming dense weights do not fit ({err}); using lokal's own dense kernels");
+                self.hum_off.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Ok(false);
+            }
+        };
+        let out = {
+            let mut o = self.hum_out2.lock().unwrap();
+            let need = t * np * 2;
+            if o.1 < need {
+                if o.0 != 0 {
+                    self.gpu.sync()?;
+                    self.gpu.free(o.0)?;
+                }
+                let m = need.next_power_of_two();
+                *o = (self.gpu.alloc(m)?, m);
+            }
+            o.0
+        };
+        let a = self.stage(t * k * 2)?;
+        self.go("hum_bf16", (div(t * k, 1024), 1, 1), 256, 0, Args::default().p(x).p(a).l((t * k) as i64))?;
+        h.dense_gemm(&self.gpu, np, k, a, wc, out, ws, t)?;
+        let mut v = self.hview.lock().unwrap();
+        v.retain(|e| e.0 != y);
+        v.push((y, out, np));
+        Ok(true)
+    }
+
     /// q4seg on lokal's kernels.
     fn q4seg_own(&self, segs: &[Seg], t: usize) -> crate::Result<()> {
         assert!(!segs.is_empty() && segs.len() <= 8);
@@ -642,6 +684,11 @@ impl Ops for Nvidia {
 
     fn q4mv(&self, x: Ptr, ldx: usize, codes: Ptr, scale: Ptr, n: usize, k: usize, group: usize, y: Ptr, ldy: usize,
             mode: i32, cap: f32, t: usize) -> crate::Result<()> {
+        // the attention output (2304 x 3072) of a prompt on Humming, its bf16 output read in place by sconv_par
+        if t >= MMA_MIN && mode == 0 && group == 32 && n == 2304 && k == 3072 && ldx == k && ldy == n
+            && self.q4mv_humming(x, codes, scale, n, k, y, t)? {
+            return Ok(());
+        }
         let rpw = if t == 1 { rows_per_warp(n) } else { 1 };
         let rows = rpw * 256 / WARP as usize;
         assert!(k % 32 == 0 && (group == 16 || group == 32));
@@ -696,9 +743,12 @@ impl Ops for Nvidia {
     fn sconv(&self, x: Ptr, w: Ptr, dyn_: Ptr, state: Ptr, out: Ptr, t: usize, c: usize, round: bool, add: Ptr,
              wt: Ptr) -> crate::Result<()> {
         if t >= MMA_MIN && wt == 0 {
+            // x as Humming's bf16 output when the matrix before ran there
+            let (xh, ld) = self.view(x);
             self.go("sconv_par", (div(c, 128), t as u32, 1), 128, 0,
-                    Args::default().p(x).p(w).p(dyn_).p(state).p(out).i(t as i64).i(c as i64).i(round as i64).p(add))?;
-            return self.go("conv_state", (div(c, 128), 1, 1), 128, 0, Args::default().p(x).p(state).i(t as i64).i(c as i64));
+                    Args::default().p(x).p(w).p(dyn_).p(state).p(out).i(t as i64).i(c as i64).i(round as i64).p(add).p(xh).i(ld as i64))?;
+            return self.go("conv_state_h", (div(c, 128), 1, 1), 128, 0,
+                           Args::default().p(x).p(xh).i(ld as i64).p(state).i(t as i64).i(c as i64));
         }
         self.go("sconv", (div(c, 128), 1, 1), 128, 0,
                 Args::default().p(x).p(w).p(dyn_).p(state).p(out).i(t as i64).i(c as i64).i(round as i64).p(add).p(wt))
