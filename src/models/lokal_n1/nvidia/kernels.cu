@@ -372,6 +372,116 @@ extern "C" __global__ void mix(const void* s0, const void* s1, const void* s2, c
     else mix_body<4>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw, outh, lastf);
 }
 
+// mix with one warp per token (no block barriers): pass 1 the norms and the query dots, then per output a pass over
+// the states again (mostly from L2; one sweep for all outputs was slower: registers), with nw first its norm. Each lane takes 8 adjacent channels
+// per step. Same formulas as mix_body; the sums run in another order. grid ceil(T / 8), block 256.
+__device__ __forceinline__ void ld8(const void* p, bool f32, long i, float x[8]) {
+    if (f32) {
+        float4 a = *(const float4*)((const float*)p + i), b = *(const float4*)((const float*)p + i + 4);
+        x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w; x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
+    } else {
+        uint4 u = *(const uint4*)((const bf16*)p + i);
+        unsigned w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+        for (int e = 0; e < 4; e++) { x[2 * e] = __uint_as_float(w[e] << 16); x[2 * e + 1] = __uint_as_float(w[e] & 0xffff0000u); }
+    }
+}
+template <int NQ>
+__device__ __forceinline__ void mixw_body(const void* s0, const void* s1, const void* s2, const void* s3,
+                                          const void* s4, const void* s5, int n, const float* q, int m, float* out,
+                                          int T, const bf16* nw, bf16* outh, int lastf) {
+    const int NS = 6, NA = NS + NS * NQ;
+    const void* st[NS] = {s0, s1, s2, s3, s4, s5};
+    const int lane = threadIdx.x % WARP, t = blockIdx.x * (blockDim.x / WARP) + threadIdx.x / WARP;
+    if (t >= T) return;
+    const long row = (long)t * H;
+    float acc[NA];
+#pragma unroll
+    for (int a = 0; a < NA; a++) acc[a] = 0.f;
+    for (int c = lane * 8; c < H; c += WARP * 8) {
+        float qv[NQ][8];
+#pragma unroll
+        for (int j = 0; j < NQ; j++) {
+            if (j < m) ld8(q + j * H, true, c, qv[j]);
+            else {
+#pragma unroll
+                for (int e = 0; e < 8; e++) qv[j][e] = 0.f;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < NS; i++) {
+            if (i >= n) break;
+            float x[8];
+            ld8(st[i], i == lastf, row + c, x);
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+                acc[i] += x[e] * x[e];
+#pragma unroll
+                for (int j = 0; j < NQ; j++) acc[NS + i * NQ + j] += x[e] * qv[j][e];
+            }
+        }
+    }
+#pragma unroll
+    for (int a = 0; a < NA; a++) acc[a] = warp_sum(acc[a]);
+    float rinv[NS];
+#pragma unroll
+    for (int i = 0; i < NS; i++) rinv[i] = rsqrtf(acc[i] / H + EPS);
+#pragma unroll
+    for (int j = 0; j < NQ; j++) {
+        if (j >= m) break;
+        float lg[NS], mx = -1e30f;
+#pragma unroll
+        for (int i = 0; i < NS; i++) {
+            lg[i] = i < n ? acc[NS + i * NQ + j] * rinv[i] * rsqrtf((float)H) : -1e30f;
+            mx = fmaxf(mx, lg[i]);
+        }
+        float den = 0.f;
+#pragma unroll
+        for (int i = 0; i < NS; i++) { lg[i] = i < n ? __expf(lg[i] - mx) : 0.f; den += lg[i]; }
+        float* orow = out + ((long)j * T + t) * H;
+        bf16* hrow = outh ? outh + ((long)j * T + t) * H : nullptr;
+        float r = 1.f;
+        for (int pass = nw ? 0 : 1; pass < 2; pass++) {
+            float ss = 0.f;
+            for (int c = lane * 8; c < H; c += WARP * 8) {
+                float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                for (int i = 0; i < NS; i++) {
+                    if (i >= n) break;
+                    float x[8];
+                    ld8(st[i], i == lastf, row + c, x);
+#pragma unroll
+                    for (int e = 0; e < 8; e++) o[e] += lg[i] / den * x[e] * rinv[i];
+                }
+                if (pass == 0) {
+#pragma unroll
+                    for (int e = 0; e < 8; e++) ss += o[e] * o[e];
+                    continue;
+                }
+                float ov[8];
+#pragma unroll
+                for (int e = 0; e < 8; e++) ov[e] = nw ? rbf(o[e] * r * bf(nw[c + e])) : o[e];
+                *(float4*)(orow + c) = make_float4(ov[0], ov[1], ov[2], ov[3]);
+                *(float4*)(orow + c + 4) = make_float4(ov[4], ov[5], ov[6], ov[7]);
+                if (hrow) {
+                    uint4 u;
+                    u.x = (unsigned)tobf(ov[0]) | ((unsigned)tobf(ov[1]) << 16); u.y = (unsigned)tobf(ov[2]) | ((unsigned)tobf(ov[3]) << 16);
+                    u.z = (unsigned)tobf(ov[4]) | ((unsigned)tobf(ov[5]) << 16); u.w = (unsigned)tobf(ov[6]) | ((unsigned)tobf(ov[7]) << 16);
+                    *(uint4*)(hrow + c) = u;
+                }
+            }
+            if (pass == 0) r = rsqrtf(warp_sum(ss) / H + EPS);
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) mix_w(const void* s0, const void* s1, const void* s2, const void* s3,
+                                 const void* s4, const void* s5, int n, const float* q, int m, float* out, int T,
+                                 const bf16* nw, bf16* outh, int lastf) { pdl_start();
+    if (m == 1) mixw_body<1>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw, outh, lastf);
+    else if (m == 3) mixw_body<3>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw, outh, lastf);
+    else mixw_body<4>(s0, s1, s2, s3, s4, s5, n, q, m, out, T, nw, outh, lastf);
+}
+
 // Message controllers (loop passes 2 and 3): each mixes a pass message m into a stream h:
 // z = bf16([rms(h), rms(m)] @ down^T) (64), out = (1 - tanh(z . f_i)) h_i + tanh(z . g_i) m_i.
 // Up to 3 controllers per launch (blockIdx.y). Two kernels: gate_z then gate_out.
