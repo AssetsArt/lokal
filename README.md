@@ -29,7 +29,7 @@ curl http://127.0.0.1:8000/v1/chat/completions -H 'content-type: application/jso
 
 ## Speed
 
-lokal-n1 on an RTX PRO 6000 (Blackwell), tokens written per second through `lokal serve`, all requests
+lokal-n1 on a Colab G4 GPU, tokens written per second through `lokal serve`, all requests
 together (256 tokens each, the average of three runs), next to the vLLM fork with the same client:
 
 | | 1 request | 8 requests | 32 requests |
@@ -85,47 +85,6 @@ lokal serve -m MODEL [options]          OpenAI-compatible server
 lokal run   -m MODEL [options] -p TEXT  one reply (--image FILE: with an image)
 lokal bench -m MODEL [options]          prompt-reading and writing speed
 ```
-
-## How it works
-
-```
-src/
-  main.rs, server.rs     terminal chat and OpenAI-compatible server
-  media.rs               images in messages: fetching (data: / http URLs) and decoding
-  engine.rs              cache reuse, sampling, generation (any model)
-  chat/                  chat template (the model's chat_template.jinja) and reply formats (inkling.rs)
-  backend/               the GPU device: memory, CUDA graphs, compiling and running a model's kernels
-  models/
-    mod.rs               the Model trait and the registry (config.json model_type -> architecture)
-    weights.rs           model.safetensors, memory-mapped
-    lokal_n1/            one folder per model
-      config.rs          what config.json must say
-      model.rs           the forward pass
-      vision.rs          the image encoder and how an image becomes its prompt tokens
-      ops.rs             the GPU operations the forward pass uses
-      nvidia/            those operations on NVIDIA: kernels.cu and how each one launches
-```
-
-- lokal-n1 (`src/models/lokal_n1/model.rs`): 24 layers, the middle 12 run three times per token with
-  messages between the passes, block attention residuals, sliding-window and full attention with learned
-  relative position bias and per-token sinks, short convolutions, and top-8 experts (a few per layer in
-  3 bits, the rest in 2 bits).
-- Images (`src/models/lokal_n1/vision.rs`): Inkling 2's encoder, a 23-layer ViT (width 1024) over 20x20-pixel
-  patches with 2-D rotary attention, then a 2x2 merge into one prompt token per 40x40 cell, whose input
-  embedding replaces the token table's. Its matrices are 4-bit in the file, as the text model's. The patch
-  values, position table and rotary angles are made on the host with the reference's roundings; the layers
-  run on the GPU, once per image when the prompt is read. A conversation's cache is reused only when its
-  images are the same.
-- The kernels read the file's 2/3/4-bit weights as they are. NVRTC compiles them for the GPU found, so
-  there is no PTX left for the driver to JIT.
-- One step (one token for each reply) is recorded once per number of replies as a CUDA graph and replayed.
-  On compute capability 9.0+ each kernel starts launching while the one before finishes (programmatic
-  dependent launch).
-- Writing several replies uses tensor cores: the 2/3/4-bit weights stream through shared memory and are
-  decoded straight into the MMA fragments, so they are read once per step for all replies.
-- A new model is a new folder under `src/models/` and one line in `REGISTRY`. AMD (HIP, the same kernel
-  source) and Apple silicon (Metal) are planned as further platforms: a device in `src/backend/` and an
-  `amd/` or `metal/` folder next to a model's `nvidia/`.
 
 ## License
 
