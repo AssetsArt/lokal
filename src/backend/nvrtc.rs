@@ -103,3 +103,66 @@ pub fn compile_cubin(src: &str, file: &str, arch: &str, opts: &[&str]) -> crate:
         Ok(bin)
     }
 }
+
+/// `compile_cubin` with named headers (include name, text) and name expressions: returns the cubin and each
+/// expression's lowered (mangled) name. `opts` are passed as given (no architecture added).
+pub fn compile_named(src: &str, file: &str, opts: &[String], headers: &[(&str, &str)], exprs: &[&str])
+                     -> crate::Result<(Vec<u8>, Vec<String>)> {
+    let lib = load()?;
+    unsafe {
+        let create: Symbol<unsafe extern "C" fn(*mut Prog, *const c_char, *const c_char, c_int, *const *const c_char, *const *const c_char) -> c_int> =
+            lib.get(b"nvrtcCreateProgram")?;
+        let add_expr: Symbol<unsafe extern "C" fn(Prog, *const c_char) -> c_int> = lib.get(b"nvrtcAddNameExpression")?;
+        let lowered: Symbol<unsafe extern "C" fn(Prog, *const c_char, *mut *const c_char) -> c_int> = lib.get(b"nvrtcGetLoweredName")?;
+        let compile: Symbol<unsafe extern "C" fn(Prog, c_int, *const *const c_char) -> c_int> = lib.get(b"nvrtcCompileProgram")?;
+        let log_size: Symbol<unsafe extern "C" fn(Prog, *mut usize) -> c_int> = lib.get(b"nvrtcGetProgramLogSize")?;
+        let get_log: Symbol<unsafe extern "C" fn(Prog, *mut c_char) -> c_int> = lib.get(b"nvrtcGetProgramLog")?;
+        let cubin_size: Symbol<unsafe extern "C" fn(Prog, *mut usize) -> c_int> = lib.get(b"nvrtcGetCUBINSize")?;
+        let get_cubin: Symbol<unsafe extern "C" fn(Prog, *mut c_char) -> c_int> = lib.get(b"nvrtcGetCUBIN")?;
+        let destroy: Symbol<unsafe extern "C" fn(*mut Prog) -> c_int> = lib.get(b"nvrtcDestroyProgram")?;
+        let csrc = CString::new(src)?;
+        let name = CString::new(file)?;
+        let hsrc: Vec<CString> = headers.iter().map(|h| CString::new(h.1).unwrap()).collect();
+        let hname: Vec<CString> = headers.iter().map(|h| CString::new(h.0).unwrap()).collect();
+        let hs: Vec<*const c_char> = hsrc.iter().map(|c| c.as_ptr()).collect();
+        let hn: Vec<*const c_char> = hname.iter().map(|c| c.as_ptr()).collect();
+        let mut prog: Prog = std::ptr::null_mut();
+        if create(&mut prog, csrc.as_ptr(), name.as_ptr(), hs.len() as c_int, hs.as_ptr(), hn.as_ptr()) != 0 {
+            return Err("nvrtcCreateProgram failed".into());
+        }
+        let cexprs: Vec<CString> = exprs.iter().map(|e| CString::new(*e).unwrap()).collect();
+        for e in &cexprs {
+            add_expr(prog, e.as_ptr());
+        }
+        let all: Vec<CString> = opts.iter().map(|o| CString::new(o.as_str()).unwrap()).collect();
+        let ptrs: Vec<*const c_char> = all.iter().map(|c| c.as_ptr()).collect();
+        let rc = compile(prog, ptrs.len() as c_int, ptrs.as_ptr());
+        if rc != 0 {
+            let mut n = 0usize;
+            log_size(prog, &mut n);
+            let mut buf = vec![0u8; n.max(1)];
+            get_log(prog, buf.as_mut_ptr() as *mut c_char);
+            destroy(&mut prog);
+            let log = String::from_utf8_lossy(&buf);
+            return Err(format!("NVRTC could not compile {file}:\n{}", &log[..log.len().min(3000)]).into());
+        }
+        let mut names = Vec::new();
+        for e in &cexprs {
+            let mut p: *const c_char = std::ptr::null();
+            if lowered(prog, e.as_ptr(), &mut p) != 0 || p.is_null() {
+                destroy(&mut prog);
+                return Err(format!("{file}: no lowered name for {:?}", e).into());
+            }
+            names.push(std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned());
+        }
+        let mut n = 0usize;
+        if cubin_size(prog, &mut n) != 0 || n == 0 {
+            destroy(&mut prog);
+            return Err(format!("NVRTC gave no cubin for {file}").into());
+        }
+        let mut bin = vec![0u8; n];
+        get_cubin(prog, bin.as_mut_ptr() as *mut c_char);
+        destroy(&mut prog);
+        Ok((bin, names))
+    }
+}

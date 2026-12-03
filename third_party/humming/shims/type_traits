@@ -1,0 +1,10 @@
+
+            #include <cuda/std/type_traits>
+            namespace std {
+            using cuda::std::is_same;
+            using cuda::std::conditional_t;
+            using cuda::std::conditional;
+            using cuda::std::enable_if;
+            using cuda::std::enable_if_t;
+            }
+        

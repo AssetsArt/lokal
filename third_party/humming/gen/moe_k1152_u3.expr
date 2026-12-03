@@ -1,0 +1,1 @@
+humming< MmaOpClass, Shape<0, 2304, 1152>, Shape<128, 256, 64>, Shape<64, 64, 64>, Shape<0, 0, 0>, FloatingPointType<16, 8, 7>, IntegerType<false, 3>, FloatingPointType<16, 8, 7>, FloatingPointType<16, 8, 7>, LayerConfig, ComputeConfig, TuningConfig>

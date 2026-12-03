@@ -7,6 +7,8 @@ use crate::backend::cuda::{Args, Cuda, Kernels};
 use crate::backend::Ptr;
 use std::sync::Arc;
 
+mod humming;
+
 const SRC: &str = include_str!("kernels.cu");
 const WARP: u32 = 32;
 /// From this many tokens on, matrices run on tensor cores (sm_80+).
@@ -24,7 +26,7 @@ const SPLIT_BELOW: usize = 100;
 const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
-    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
+    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8",
     "lb_scale", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma",
@@ -60,6 +62,10 @@ pub struct Nvidia {
     keys: std::sync::atomic::AtomicUsize,
     /// the 3-bit experts' weights as nibbles for prompt reading (p3to4), by the source tensor
     p4: std::sync::Mutex<std::collections::HashMap<Ptr, Ptr>>,
+    /// Humming's MoE GEMM for prompts (None: unavailable) and the expert weights in its layout, by source tensor
+    hum: Option<humming::Humming>,
+    hum_w: std::sync::Mutex<std::collections::HashMap<Ptr, (Ptr, Ptr)>>,
+    hum_off: std::sync::atomic::AtomicBool,
 }
 
 /// Tile counters held for the split few-token matrices.
@@ -77,8 +83,12 @@ impl Nvidia {
         gpu.read(cnt, &mut b)?;
         gpu.zero(cnt, 20)?;
         let few_smem = [0, 1, 2, 3, 4].map(|i| u32::from_ne_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]));
+        let hum = humming::Humming::new(&gpu);
         Ok(Self { gpu, ks, few_smem, cnt, stage: std::sync::Mutex::new((0, 0)), keys: std::sync::atomic::AtomicUsize::new(0),
-                  p4: std::sync::Mutex::new(std::collections::HashMap::new()) })
+                  p4: std::sync::Mutex::new(std::collections::HashMap::new()),
+                  hum,
+                  hum_w: std::sync::Mutex::new(std::collections::HashMap::new()),
+                  hum_off: std::sync::atomic::AtomicBool::new(false) })
     }
 
     /// Dynamic shared memory of a few-token kernel.
@@ -207,6 +217,97 @@ impl Nvidia {
             *st = (self.gpu.alloc(n)?, n);
         }
         Ok(st.0)
+    }
+
+    /// A part's expert weights (n experts of nn rows x kk codes, bits each) in Humming's layout, made once.
+    fn hum_prep(&self, codes: Ptr, scales: Ptr, n: usize, bits: u32, nn: usize, kk: usize) -> crate::Result<(Ptr, Ptr)> {
+        use crate::backend::Device;
+        let mut m = self.hum_w.lock().unwrap();
+        if let Some(&v) = m.get(&codes) {
+            return Ok(v);
+        }
+        let h = self.hum.as_ref().unwrap();
+        let cb = n * nn * kk * bits as usize / 8;
+        let g = kk / 64;
+        let sbytes = n * nn * g * 2;
+        let dc = self.gpu.alloc(cb)?;
+        let ds = match self.gpu.alloc(sbytes) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = self.gpu.free(dc);
+                return Err(e);
+            }
+        };
+        h.repack(&self.gpu, bits, codes, dc, n, nn, kk)?;
+        self.go("hum_scales", (div(n * nn * g, 256), 1, 1), 256, 0,
+                Args::default().p(scales).p(ds).i(n as i64).i(nn as i64).i(g as i64))?;
+        m.insert(codes, (dc, ds));
+        Ok((dc, ds))
+    }
+
+    /// The experts of a prompt on Humming (false: not available or out of memory; lokal's kernels then run).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_humming(&self, x: Ptr, wt: Ptr, n: usize, np: usize, p: Part, e: Part, offs: Ptr, pairs: Ptr, a: Ptr,
+                   ypair: Ptr, out: Ptr, t: usize) -> crate::Result<bool> {
+        let Some(h) = self.hum.as_ref() else { return Ok(false) };
+        if self.hum_off.load(std::sync::atomic::Ordering::Relaxed) || std::env::var_os("LOKAL_HUMMING_OFF").is_some() {
+            return Ok(false);
+        }
+        let c = &C;
+        let (hh, ii) = (c.hidden, c.inter);
+        let ne = n - np;
+        let prep = || -> crate::Result<[(Ptr, Ptr); 4]> {
+            let z = (0, 0);
+            Ok([
+                if np > 0 { self.hum_prep(p.w13, p.s13, np, 3, 2 * ii, hh)? } else { z },
+                if ne > 0 { self.hum_prep(e.w13, e.s13, ne, 2, 2 * ii, hh)? } else { z },
+                if np > 0 { self.hum_prep(p.w2, p.s2, np, 3, hh, ii)? } else { z },
+                if ne > 0 { self.hum_prep(e.w2, e.s2, ne, 2, hh, ii)? } else { z },
+            ])
+        };
+        let w = match prep() {
+            Ok(w) => w,
+            Err(err) => {
+                eprintln!("lokal: Humming weights do not fit ({err}); using lokal's own expert kernels");
+                self.hum_off.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Ok(false);
+            }
+        };
+        let cap = (8 * t + n * 127).div_ceil(128) * 128;
+        let xb_b = t * hh * 2;
+        let gu_b = 8 * t * 2 * ii * 2;
+        let so_b = 2 * cap * 4;
+        let ei_b = 2 * (cap / 128) * 4;
+        let base = self.stage(xb_b + gu_b + so_b + ei_b + 64)?;
+        let xb = base;
+        let gu = xb + xb_b as u64;
+        let so = gu + gu_b as u64;
+        let ei = so + so_b as u64;
+        let ntp = ei + ei_b as u64;
+        self.go("hum_bf16", (div(t * hh, 1024), 1, 1), 256, 0, Args::default().p(x).p(xb).l((t * hh) as i64))?;
+        self.go("hum_align", (1, 1, 1), 1024, 0,
+                Args::default().p(offs).p(pairs).i(np as i64).i(n as i64).i(t as i64).i(cap as i64).p(so).p(ei).p(ntp))?;
+        let parts = [(np, 3u32, 0usize), (ne, 2u32, 1usize)];
+        for &(cnt, bits, q) in &parts {
+            if cnt == 0 {
+                continue;
+            }
+            let (wc, ws) = w[q];
+            h.gemm(&self.gpu, true, bits, xb, wc, gu, ws, so + (q * cap * 4) as u64, ei + (q * (cap / 128) * 4) as u64,
+                   ntp + (q * 4) as u64, t, 8)?;
+        }
+        self.go("hum_act", (div(8 * t * ii, 256), 1, 1), 256, 0,
+                Args::default().p(gu).p(a).i((8 * t) as i64).i(ii as i64).f(c.gate_cap).f(c.up_cap))?;
+        for &(cnt, bits, q) in &parts {
+            if cnt == 0 {
+                continue;
+            }
+            let (wc, ws) = w[2 + q];
+            h.gemm(&self.gpu, false, bits, a, wc, ypair, ws, so + (q * cap * 4) as u64, ei + (q * (cap / 128) * 4) as u64,
+                   ntp + (q * 4) as u64, 8 * t, 1)?;
+        }
+        self.go("moe_sum_h", (t as u32, 1, 1), (hh / 8) as u32, 0, Args::default().p(ypair).p(wt).p(out))?;
+        Ok(true)
     }
 
     /// The 3-bit expert weights at `src` (rows x k codes) as nibbles, made once (kernels.cu p3to4).
@@ -569,6 +670,9 @@ impl Ops for Nvidia {
             // Humming-style tiles (moe_up_hm / moe_down_hm) unless LOKAL_MOE_MX2
             let hm = mx2 && out != 0 && std::env::var_os("LOKAL_YPAIR_F32").is_none() && std::env::var_os("LOKAL_MOE_MX2").is_none()
                 && !tall && c.inter % 128 == 0 && c.hidden % 256 == 0 && c.hidden / 64 <= 36;
+            if hm && self.moe_humming(x, wt, n, np, p, e, offs, pairs, a, ypair, out, t)? {
+                return Ok(());
+            }
             if hm {
                 let sms = self.gpu.sm_count();
                 // the 2-bit experts read the inputs in the P16 order (a second copy after the P8 one)

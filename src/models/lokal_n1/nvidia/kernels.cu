@@ -5654,3 +5654,54 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4mm_hm(const bf16* x, int 
         [&](int j) -> const bf16* { return scale + (long)min(col0 + j, N - 1) * (K / 32); }, smraw, acc, mlim);
     hmd_store(acc, y, ldy, t0, T, col0, N, mlim);
 }
+
+// ---------------------------------------------------------------------------
+// Helpers of the Humming path (nvidia/humming.rs).
+// Scales [n][N][G] -> Humming's [n][G][N] with an 8 x 8 transpose in each 64-column block. grid ceil(n G N / 256).
+extern "C" __global__ void hum_scales(const bf16* in, bf16* out, int n, int N, int G) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)n * G * N) return;
+    long e = idx / ((long)G * N);
+    int r = (int)(idx % ((long)G * N)), g = r / N, c = r % N, a = c / 64, i = (c % 64) / 8, j = c % 8;
+    out[idx] = in[((long)e * N + 64 * a + 8 * j + i) * G + g];
+}
+// Humming's sorted ids for the two parts (P: experts < np, E: the rest) from moe_sort's offs / pairs: each expert's
+// pairs padded to whole 128-row blocks (pads: T * 8), one part-local expert id per block, the padded total.
+// sorted [2][cap], eids [2][cap / 128], ntp [2]. grid 1, block 1024.
+extern "C" __global__ void hum_align(const int* offs, const int* pairs, int np, int n, int T, int cap, unsigned* sorted,
+                                     unsigned* eids, unsigned* ntp) { pdl_start();
+    __shared__ int base[132];
+    if (threadIdx.x == 0) {
+        for (int q = 0; q < 2; q++) {
+            int acc = 0;
+            for (int e = q ? np : 0; e < (q ? n : np); e++) { base[e] = acc; acc += (offs[e + 1] - offs[e] + 127) / 128 * 128; }
+            ntp[q] = acc;
+        }
+    }
+    __syncthreads();
+    for (int e = 0; e < n; e++) {
+        int q = e >= np, cnt = offs[e + 1] - offs[e], padded = (cnt + 127) / 128 * 128;
+        unsigned* so = sorted + (long)q * cap;
+        for (int r = threadIdx.x; r < padded; r += blockDim.x) {
+            int pos = base[e] + r;
+            so[pos] = r < cnt ? (unsigned)pairs[offs[e] + r] : (unsigned)(T * 8);
+            if (r % 128 == 0) eids[(long)q * (cap / 128) + pos / 128] = e - (q ? np : 0);
+        }
+    }
+}
+// SwiGLU of Humming's gate_up rows (gate columns, then up) into bf16 activations. grid ceil(rows I / 256).
+extern "C" __global__ void hum_act(const bf16* gu, bf16* a, int rows, int I, float gcap, float ucap) { pdl_start();
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)rows * I) return;
+    long r = idx / I;
+    int j = (int)(idx % I);
+    float g = bf(gu[r * 2 * I + j]), u = bf(gu[r * 2 * I + I + j]);
+    a[idx] = tobf((tanhf(g / gcap) * gcap) * sigm(g) * (tanhf(u / ucap) * ucap));
+}
+// f32 -> bf16 (n values, a multiple of 4). grid ceil(n / 1024), block 256.
+extern "C" __global__ void hum_bf16(const float* x, bf16* y, long n) { pdl_start();
+    long i = ((long)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i >= n) return;
+    float4 v = *(const float4*)(x + i);
+    *(uint2*)(y + i) = make_uint2(pack2h(v.x, v.y), pack2h(v.z, v.w));
+}

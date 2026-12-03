@@ -1,0 +1,11 @@
+--gpu-architecture=sm_89
+-std=c++17
+-DHUMMING_DEBUG_KERNEL=0
+--dopt=on
+-extra-device-vectorization
+--ptxas-options=-O3
+--ptxas-options=--register-usage-level=10
+--diag-suppress=39,161,174,177,940,1444
+-default-device
+-D_CCCL_META_UNROLL_LIMIT=10
+-no-cache

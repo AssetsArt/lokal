@@ -153,14 +153,100 @@ impl Cuda {
         Ok(Kernels(funcs))
     }
 
+    /// Compute capability (major, minor).
+    pub fn cc(&self) -> (i32, i32) { self.cc }
+
     /// Streaming multiprocessors of the GPU.
     pub fn sm_count(&self) -> u32 {
         self.ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT).unwrap_or(1).max(1) as u32
     }
 
+    /// Compiles (or takes from the cache) a source with named headers and name expressions; the kernels come
+    /// back under the given keys (one per expression), each allowed `smem` dynamic shared memory when > 48 KB.
+    /// Also returns the u32 global `SMEM_SIZE` when the module has one.
+    pub fn kernels_named(&self, tag: &str, src: &str, opts: &[String], headers: &[(&str, &str)],
+                         exprs: &[(&'static str, &str)], smem: u32) -> crate::Result<(Kernels, Option<u32>)> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        src.hash(&mut h);
+        opts.hash(&mut h);
+        for (n, t) in headers {
+            n.hash(&mut h);
+            t.hash(&mut h);
+        }
+        for e in exprs {
+            e.1.hash(&mut h);
+        }
+        let dir = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache/lokal/kernels"));
+        let path = dir.as_ref().map(|d| d.join(format!("{tag}-sm{}{}-{:016x}.cubin", self.cc.0, self.cc.1, h.finish())));
+        let mut cached = None;
+        if let (Some(d), Some(p)) = (&dir, &path) {
+            if private_dir(d) {
+                if let (Ok(b), Ok(n)) = (std::fs::read(p), std::fs::read_to_string(p.with_extension("names"))) {
+                    cached = Some((b, n.lines().map(String::from).collect::<Vec<_>>()));
+                }
+            }
+        }
+        let (bin, names) = match cached {
+            Some(c) if c.1.len() == exprs.len() => c,
+            _ => {
+                let ex: Vec<&str> = exprs.iter().map(|e| e.1).collect();
+                let c = super::nvrtc::compile_named(src, &format!("{tag}.cu"), opts, headers, &ex)?;
+                if let (Some(d), Some(p)) = (&dir, &path) {
+                    if private_dir(d) {
+                        let _ = std::fs::write(p, &c.0);
+                        let _ = std::fs::write(p.with_extension("names"), c.1.join("\n"));
+                    }
+                }
+                c
+            }
+        };
+        self.ctx.bind_to_thread()?;
+        let module = unsafe { result::module::load_data(bin.as_ptr() as *const c_void) }?;
+        let mut funcs = HashMap::new();
+        for (i, (key, _)) in exprs.iter().enumerate() {
+            let f = unsafe { result::module::get_function(module, CString::new(names[i].as_str()).unwrap()) }
+                .map_err(|e| format!("kernel {key}: {e:?}"))?;
+            if smem > 48 * 1024 {
+                unsafe {
+                    result::function::set_function_attribute(
+                        f, sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)?;
+                }
+            }
+            funcs.insert(*key, f);
+        }
+        let mut size = None;
+        unsafe {
+            let mut dptr: sys::CUdeviceptr = 0;
+            let mut bytes: usize = 0;
+            let name = CString::new("SMEM_SIZE").unwrap();
+            if sys::cuModuleGetGlobal_v2(&mut dptr, &mut bytes, module, name.as_ptr()) == sys::CUresult::CUDA_SUCCESS && bytes == 4 {
+                let mut v = 0u32;
+                sys::cuMemcpyDtoH_v2(&mut v as *mut u32 as *mut c_void, dptr, 4).result()?;
+                size = Some(v);
+            }
+        }
+        Ok((Kernels(funcs), size))
+    }
+
+    /// Sets a kernel's dynamic shared memory limit.
+    pub fn set_smem(&self, ks: &Kernels, k: &'static str, smem: u32) -> crate::Result<()> {
+        unsafe {
+            result::function::set_function_attribute(
+                ks.0[k], sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)?;
+        }
+        Ok(())
+    }
+
     /// Launches kernel `k` of `ks` on the stream (block = 1-D threads).
     pub fn launch(&self, ks: &Kernels, k: &'static str, grid: (u32, u32, u32), block: u32, smem: u32, args: Args)
                   -> crate::Result<()> {
+        self.launch_with(ks, k, grid, block, smem, args, self.pdl)
+    }
+
+    /// `launch`, with programmatic dependent launch only when `pdl` (kernels that never wait must not use it).
+    pub fn launch_with(&self, ks: &Kernels, k: &'static str, grid: (u32, u32, u32), block: u32, smem: u32, args: Args,
+                       pdl: bool) -> crate::Result<()> {
         let mut ptrs: Vec<*mut c_void> = args.0.iter().map(|b| b.as_ptr() as *mut c_void).collect();
         let ev = self.prof.as_ref().map(|_| unsafe {
             let a = result::event::create(sys::CUevent_flags::CU_EVENT_DEFAULT).unwrap();
@@ -169,7 +255,7 @@ impl Cuda {
             (a, b)
         });
         unsafe {
-            if self.pdl {
+            if pdl {
                 let mut attr: sys::CUlaunchAttribute = std::mem::zeroed();
                 attr.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
                 attr.value.programmaticStreamSerializationAllowed = 1;

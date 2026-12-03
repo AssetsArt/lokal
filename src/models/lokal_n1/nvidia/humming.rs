@@ -1,0 +1,116 @@
+//! Experts of a prompt on Humming's indexed MoE GEMM (vLLM's kernel; third_party/humming, Apache-2.0, v0.1.20,
+//! commit 0832818, sources as Humming's JIT generated them for an L4). Needs sm_89 and a CUDA toolkit include folder
+//! (cuda_bf16.h, cccl); anything missing leaves lokal's own kernels in charge.
+
+use crate::backend::cuda::{Args, Cuda, Kernels};
+use crate::backend::Ptr;
+
+include!(concat!(env!("OUT_DIR"), "/humming_headers.rs"));
+
+fn gen(name: &str) -> &'static str {
+    GEN.iter().find(|g| g.0 == name).map(|g| g.1).unwrap_or("")
+}
+
+/// A CUDA include folder with cuda_bf16.h: LOKAL_CUDA_INCLUDE, $CUDA_HOME/include, $CUDA_PATH/include, /usr/local/cuda/include.
+fn cuda_include() -> Option<String> {
+    let mut c: Vec<String> = Vec::new();
+    if let Ok(v) = std::env::var("LOKAL_CUDA_INCLUDE") {
+        c.push(v);
+    }
+    for k in ["CUDA_HOME", "CUDA_PATH"] {
+        if let Ok(v) = std::env::var(k) {
+            c.push(format!("{v}/include"));
+        }
+    }
+    c.push("/usr/local/cuda/include".into());
+    c.into_iter().find(|d| std::path::Path::new(d).join("cuda_bf16.h").exists())
+}
+
+pub struct Humming {
+    pub up2: Kernels,
+    pub up3: Kernels,
+    pub dn2: Kernels,
+    pub dn3: Kernels,
+    pub rp2: Kernels,
+    pub rp3: Kernels,
+    /// dynamic shared memory of the GEMMs (their SMEM_SIZE)
+    pub smem: u32,
+    pub sms: u32,
+    /// the GEMMs' lock buffer (unused without Stream-K)
+    pub locks: Ptr,
+}
+
+impl Humming {
+    pub fn new(gpu: &Cuda) -> Option<Self> {
+        if std::env::var("LOKAL_HUMMING").ok().as_deref() == Some("0") || gpu.cc() != (8, 9) {
+            if std::env::var_os("LOKAL_HUMMING_LOG").is_some() { eprintln!("lokal: Humming off (cc {:?})", gpu.cc()); }
+            return None;
+        }
+        let Some(inc) = cuda_include() else {
+            eprintln!("lokal: Humming kernels unavailable, using lokal's own (no CUDA include folder with cuda_bf16.h; set LOKAL_CUDA_INCLUDE)");
+            return None;
+        };
+        match Self::build(gpu, &inc) {
+            Ok(h) => {
+                if std::env::var_os("LOKAL_HUMMING_LOG").is_some() { eprintln!("lokal: Humming on (smem {}, {} SMs)", h.smem, h.sms); }
+                Some(h)
+            }
+            Err(e) => {
+                if std::env::var_os("LOKAL_HUMMING_LOG").is_some() { eprintln!("lokal: Humming build failed:\n{e}"); }
+                eprintln!("lokal: Humming kernels unavailable, using lokal's own ({})", e.to_string().lines().next().unwrap_or(""));
+                None
+            }
+        }
+    }
+
+    fn build(gpu: &Cuda, inc: &str) -> crate::Result<Self> {
+        use crate::backend::Device;
+        let one = |name: &str, key: &'static str| -> crate::Result<(Kernels, Option<u32>)> {
+            let src = gen(&format!("{name}.cu"));
+            let expr = gen(&format!("{name}.expr")).trim();
+            let mut opts: Vec<String> = gen(&format!("{name}.flags")).lines()
+                .filter(|l| !l.starts_with("-I") && *l != "-no-cache" && !l.trim().is_empty())
+                .map(String::from).collect();
+            opts.push(format!("-I{inc}"));
+            let cccl = format!("{inc}/cccl");
+            if std::path::Path::new(&cccl).exists() {
+                opts.push(format!("-I{cccl}"));
+            }
+            gpu.kernels_named(&format!("humming-{name}"), src, &opts, HEADERS, &[(key, expr)], 0)
+        };
+        let (up2, s1) = one("moe_k2304_u2", "up")?;
+        let (up3, s2) = one("moe_k2304_u3", "up")?;
+        let (dn2, s3) = one("moe_k1152_u2", "dn")?;
+        let (dn3, s4) = one("moe_k1152_u3", "dn")?;
+        let (rp2, _) = one("repack_u2", "rp")?;
+        let (rp3, _) = one("repack_u3", "rp")?;
+        let smem = [s1, s2, s3, s4].iter().map(|s| s.unwrap_or(0)).max().unwrap_or(0);
+        if smem == 0 {
+            return Err("no SMEM_SIZE in the Humming modules".into());
+        }
+        for (ks, k) in [(&up2, "up"), (&up3, "up"), (&dn2, "dn"), (&dn3, "dn")] {
+            gpu.set_smem(ks, k, smem)?;
+        }
+        let locks = gpu.alloc(2048 * 4)?;
+        gpu.zero(locks, 2048 * 4)?;
+        Ok(Self { up2, up3, dn2, dn3, rp2, rp3, smem, sms: gpu.sm_count(), locks })
+    }
+
+    /// The indexed GEMM: C rows (pair ids) = A rows (id / top_k) . W(expert)^T for the part's sorted ids.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm(&self, gpu: &Cuda, up: bool, bits: u32, a: Ptr, w: Ptr, c: Ptr, scales: Ptr, sorted: Ptr, eids: Ptr,
+                ntp: Ptr, shape_m: usize, top_k: usize) -> crate::Result<()> {
+        let ks = match (up, bits) { (true, 2) => &self.up2, (true, _) => &self.up3, (false, 2) => &self.dn2, (false, _) => &self.dn3 };
+        let k = if up { "up" } else { "dn" };
+        let args = Args::default().p(a).p(w).p(c).p(0).p(0).p(scales).p(0).p(0).p(0).p(sorted).p(eids).p(ntp).p(0).p(0)
+            .p(self.locks).i(shape_m as i64).i(top_k as i64).i(0);
+        gpu.launch_with(ks, k, (self.sms, 1, 1), 256, self.smem, args, false)
+    }
+
+    /// Humming's repack of packed codes [n, N, K bits / 8] into its layout (same size).
+    pub fn repack(&self, gpu: &Cuda, bits: u32, src: Ptr, dst: Ptr, n: usize, nn: usize, kk: usize) -> crate::Result<()> {
+        let ks = if bits == 2 { &self.rp2 } else { &self.rp3 };
+        let args = Args::default().p(src).p(dst).p(0).i(nn as i64).i(kk as i64).i(nn as i64).i(kk as i64).i(3);
+        gpu.launch_with(ks, "rp", ((nn / 64) as u32, (kk / 64) as u32, n as u32), 32, 0, args, false)
+    }
+}
