@@ -5254,6 +5254,30 @@ extern "C" __global__ void __launch_bounds__(256, 1) moe_down_mxt(const bf16* a,
     else moe_down_mxt_body<2>(a, b, cnt, base, sbase, rb, sb, I, r0, ypair, pairs, (bf16*)smraw);
 }
 
+// P16 order (2-bit weights): in each group of 16 values, (p, p + 8) side by side, so the file's 2-bit codes p and
+// p + 8 of a word sit 16 bits apart and one shift + mask makes a bf16 pair.
+__device__ __forceinline__ int p16(int j) { return (j & ~15) + 2 * (j & 7) + ((j >> 3) & 1); }
+// mma B words of 32 2-bit codes (two u32 words) for inputs in the P16 order: words t / t + 4 of each 16-k step.
+__device__ __forceinline__ void bq_words16(const unsigned raw[4], int t, unsigned w[4]) {
+#pragma unroll
+    for (int q = 0; q < 2; q++) {
+        w[2 * q] = bf2_sub(((raw[q] >> (2 * t)) & 0x00030003u) | 0x43004300u, 0xC302C302u);
+        w[2 * q + 1] = bf2_sub(((raw[q] >> (2 * t + 8)) & 0x00030003u) | 0x43004300u, 0xC302C302u);
+    }
+}
+// f32 rows -> bf16 rows in the P16 order. grid (ceil(K / 4096), T), block 256 (16 values per thread).
+extern "C" __global__ void to_p16(const float* x, int ldx, bf16* y, int K) { pdl_start();
+    int t = blockIdx.y, k = (blockIdx.x * 256 + threadIdx.x) * 16;
+    if (k >= K) return;
+    const float4* s = (const float4*)(x + (long)t * ldx + k);
+    float v[16];
+#pragma unroll
+    for (int q = 0; q < 4; q++) { float4 f = s[q]; v[4 * q] = f.x; v[4 * q + 1] = f.y; v[4 * q + 2] = f.z; v[4 * q + 3] = f.w; }
+    uint4* d = (uint4*)(y + (long)t * K + k);
+    d[0] = make_uint4(pack2h(v[0], v[8]), pack2h(v[1], v[9]), pack2h(v[2], v[10]), pack2h(v[3], v[11]));
+    d[1] = make_uint4(pack2h(v[4], v[12]), pack2h(v[5], v[13]), pack2h(v[6], v[14]), pack2h(v[7], v[15]));
+}
+
 // ---------------------------------------------------------------------------
 // Experts of a prompt as Humming does them (file layout kept): block = 128 tokens of one expert x 256 weight rows,
 // 8 warps as 2 (tokens) x 4 (rows), warp tile 64 x 64. Per 64-k stage, cp.async brings the 128 input rows (bf16,
@@ -5320,7 +5344,8 @@ __device__ __forceinline__ void hm_tile(int K, XR xrow, WR wrow, SR srow, unsign
             for (int nt = 0; nt < 8; nt++) {
                 unsigned short sb = *(const unsigned short*)&Ss[(rbase + 8 * nt) * HM_SG + s];
                 unsigned s2 = (unsigned)sb | ((unsigned)sb << 16);
-                bq_words<BITS>(raw[nt], t, wd[nt]);
+                if (BITS == 2) bq_words16(raw[nt], t, wd[nt]);
+                else bq_words<BITS>(raw[nt], t, wd[nt]);
 #pragma unroll
                 for (int c = 0; c < 4; c++) wd[nt][c] = bf2_mul(wd[nt][c], s2);
             }
@@ -5350,7 +5375,7 @@ __device__ __forceinline__ void hm_tile(int K, XR xrow, WR wrow, SR srow, unsign
     __syncthreads();
 }
 
-// Up: block rows = 128 gate rows + the matching 128 up rows; warp wn: gate rows r0 + 32 wn .. + 31 (n tiles 0-3) and
+// Up: block rows = 128 gate rows + the matching 128 up rows (2-bit experts: inputs and activations in the P16 order); warp wn: gate rows r0 + 32 wn .. + 31 (n tiles 0-3) and
 // their up rows (n tiles 4-7), so SwiGLU pairs acc[mt][nt] with acc[mt][nt + 4]. grid (I / 128, n, ceil(T / 128)).
 template <int BITS>
 __device__ __forceinline__ void moe_up_hm_body(const bf16* x, int b, int cnt, int c0, const u8* base, const bf16* sbase,
@@ -5380,12 +5405,12 @@ __device__ __forceinline__ void moe_up_hm_body(const bf16* x, int b, int cnt, in
             for (int nt = 0; nt < 4; nt++) {
                 int col = r0 + 32 * wn + nt * 8 + 2 * t + (e & 1);
                 float gg = rbf(acc[mt][nt][e]), u = rbf(acc[mt][nt + 4][e]);
-                a[ob + p8(col)] = tobf((tanhf(gg / gcap) * gcap) * sigm(gg) * (tanhf(u / ucap) * ucap));
+                a[ob + (BITS == 2 ? p16(col) : p8(col))] = tobf((tanhf(gg / gcap) * gcap) * sigm(gg) * (tanhf(u / ucap) * ucap));
             }
         }
     }
 }
-extern "C" __global__ void __launch_bounds__(256, 1) moe_up_hm(const bf16* x, const int* offs, const int* pairs, int np, Part P,
+extern "C" __global__ void __launch_bounds__(256, 1) moe_up_hm(const bf16* x, const bf16* x16, const int* offs, const int* pairs, int np, Part P,
                                                               Part E, int I, float gcap, float ucap, bf16* a) { pdl_start();
     extern __shared__ __align__(16) unsigned char smraw[];
     int e = blockIdx.y;
@@ -5399,7 +5424,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) moe_up_hm(const bf16* x, co
     const bf16* sbase = Q.s13 + (long)le * 2 * I * sb;
     int r0 = blockIdx.x * 128;
     if (p) moe_up_hm_body<3>(x, b, cnt, c0, base, sbase, rb, sb, I, r0, gcap, ucap, a, pairs, smraw);
-    else moe_up_hm_body<2>(x, b, cnt, c0, base, sbase, rb, sb, I, r0, gcap, ucap, a, pairs, smraw);
+    else moe_up_hm_body<2>(x16, b, cnt, c0, base, sbase, rb, sb, I, r0, gcap, ucap, a, pairs, smraw);
 }
 
 // Down: 256 output rows per block, bf16 pairs. grid (H / 256, n, ceil(T / 128)).
