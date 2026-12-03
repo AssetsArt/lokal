@@ -153,6 +153,11 @@ impl Cuda {
         Ok(Kernels(funcs))
     }
 
+    /// Streaming multiprocessors of the GPU.
+    pub fn sm_count(&self) -> u32 {
+        self.ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT).unwrap_or(1).max(1) as u32
+    }
+
     /// Launches kernel `k` of `ks` on the stream (block = 1-D threads).
     pub fn launch(&self, ks: &Kernels, k: &'static str, grid: (u32, u32, u32), block: u32, smem: u32, args: Args)
                   -> crate::Result<()> {

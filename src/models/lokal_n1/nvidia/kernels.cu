@@ -5258,12 +5258,32 @@ extern "C" __global__ void __launch_bounds__(256, 1) moe_down_mxt(const bf16* a,
 // p + 8 of a word sit 16 bits apart and one shift + mask makes a bf16 pair.
 __device__ __forceinline__ int p16(int j) { return (j & ~15) + 2 * (j & 7) + ((j >> 3) & 1); }
 // mma B words of 32 2-bit codes (two u32 words) for inputs in the P16 order: words t / t + 4 of each 16-k step.
+__device__ __forceinline__ unsigned and_or(unsigned a, unsigned b, unsigned c) {   // (a & b) | c in one LOP3
+    unsigned d;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
 __device__ __forceinline__ void bq_words16(const unsigned raw[4], int t, unsigned w[4]) {
 #pragma unroll
     for (int q = 0; q < 2; q++) {
-        w[2 * q] = bf2_sub(((raw[q] >> (2 * t)) & 0x00030003u) | 0x43004300u, 0xC302C302u);
-        w[2 * q + 1] = bf2_sub(((raw[q] >> (2 * t + 8)) & 0x00030003u) | 0x43004300u, 0xC302C302u);
+        w[2 * q] = bf2_sub(and_or(raw[q] >> (2 * t), 0x00030003u, 0x43004300u), 0xC302C302u);
+        w[2 * q + 1] = bf2_sub(and_or(raw[q] >> (2 * t + 8), 0x00030003u, 0x43004300u), 0xC302C302u);
     }
+}
+// mma B words of 32 3-bit codes kept as nibbles (p3to4; inputs in the P8 order): code - 4.
+__device__ __forceinline__ void bq_words4o(const unsigned raw[4], int t, unsigned w[4]) {
+#pragma unroll
+    for (int k = 0; k < 4; k++) w[k] = bf2_sub(and_or(raw[k] >> (4 * t), 0x000F000Fu, 0x43004300u), 0xC304C304u);
+}
+// 3-bit code rows (8 codes in 3 bytes) -> nibble rows (8 codes in 4 bytes, low nibble first). One unit of 8 per thread.
+extern "C" __global__ void p3to4(const u8* src, u8* dst, long units) {
+    long u = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (u >= units) return;
+    const u8* s3 = src + u * 3;
+    unsigned v = (unsigned)s3[0] | ((unsigned)s3[1] << 8) | ((unsigned)s3[2] << 16), o = 0;
+#pragma unroll
+    for (int i = 0; i < 8; i++) o |= ((v >> (3 * i)) & 7u) << (4 * i);
+    ((unsigned*)dst)[u] = o;
 }
 // f32 rows -> bf16 rows in the P16 order. grid (ceil(K / 4096), T), block 256 (16 values per thread).
 extern "C" __global__ void to_p16(const float* x, int ldx, bf16* y, int K) { pdl_start();
@@ -5283,15 +5303,15 @@ extern "C" __global__ void to_p16(const float* x, int ldx, bf16* y, int K) { pdl
 // 8 warps as 2 (tokens) x 4 (rows), warp tile 64 x 64. Per 64-k stage, cp.async brings the 128 input rows (bf16,
 // P8 order) and each weight row's 16 / 24 bytes into shared memory (3 stages); the tile's scales come once. Each half
 // stage's weights are decoded (and scaled) while the other half's mma run; one barrier per stage.
-// grid (rows / 256, n experts, ceil(T / 128)): blockIdx.z picks the 128-token slice of the expert (empty: exit).
-#define HM_BW 24                                  // bytes per weight row and stage in shared memory
+// Persistent blocks over a tile list (hm_tiles): (expert, 128-token slice, block of weight rows).
+#define HM_BW 32                                  // bytes per weight row and stage in shared memory
 #define HM_A (3 * 128 * LDS * 2)                  // 55296
-#define HM_B (3 * 256 * HM_BW)                    // 18432
-#define HM_SG 38                                  // scale groups per row in shared memory (K / 64 <= 36, + 2)
-#define HM_SMEM (HM_A + HM_B + 256 * HM_SG * 2)   // 93184 (nvidia/mod.rs HM_SMEM)
+#define HM_B (3 * 256 * HM_BW)                    // 24576
+#define HM_SG 36                                  // scale groups per row in shared memory (K / 64 <= 36)
+#define HM_SMEM (HM_A + HM_B + 256 * HM_SG * 2)   // 98304 (nvidia/mod.rs HM_SMEM)
 template <int BITS, bool UP, typename XR, typename WR, typename SR>
 __device__ __forceinline__ void hm_tile(int K, XR xrow, WR wrow, SR srow, unsigned char* sm, float acc[4][8][4], int mlim) {
-    constexpr int U = BITS == 2 ? 2 : 3;          // 8-byte units per weight row and stage
+    constexpr int U = BITS == 2 ? 2 : BITS == 3 ? 3 : 4;   // 8-byte units per weight row and stage (4: 3-bit codes as nibbles)
     const int tid = threadIdx.x, lane = tid % 32, w = tid / 32, wm = w / 4, wn = w % 4, g = lane / 4, t = lane % 4;
     bf16* As = (bf16*)sm;
     unsigned char* Bs = sm + HM_A;
@@ -5345,6 +5365,7 @@ __device__ __forceinline__ void hm_tile(int K, XR xrow, WR wrow, SR srow, unsign
                 unsigned short sb = *(const unsigned short*)&Ss[(rbase + 8 * nt) * HM_SG + s];
                 unsigned s2 = (unsigned)sb | ((unsigned)sb << 16);
                 if (BITS == 2) bq_words16(raw[nt], t, wd[nt]);
+                else if (BITS == 4) bq_words4o(raw[nt], t, wd[nt]);
                 else bq_words<BITS>(raw[nt], t, wd[nt]);
 #pragma unroll
                 for (int c = 0; c < 4; c++) wd[nt][c] = bf2_mul(wd[nt][c], s2);
@@ -5410,21 +5431,42 @@ __device__ __forceinline__ void moe_up_hm_body(const bf16* x, int b, int cnt, in
         }
     }
 }
+// Tiles of a prompt's experts: (expert, 128-token slice) in expert order, nb weight-row blocks each (nb fastest).
+// Persistent blocks take tiles blockIdx.x, + gridDim.x, ...; *mbs (shared) gets each expert's first slice.
+__device__ __forceinline__ int hm_tiles(const int* offs, int ne, int* mbs) {
+    if (threadIdx.x == 0) {
+        int acc = 0;
+        for (int e = 0; e < ne; e++) { mbs[e] = acc; acc += (offs[e + 1] - offs[e] + 127) / 128; }
+        mbs[ne] = acc;
+    }
+    __syncthreads();
+    return mbs[ne];
+}
+__device__ __forceinline__ int hm_expert(const int* mbs, int ne, int m) {   // the expert of global slice m
+    int lo = 0, hi = ne - 1;
+    while (lo < hi) { int mid = (lo + hi + 1) / 2; if (mbs[mid] <= m) lo = mid; else hi = mid - 1; }
+    return lo;
+}
+// moe_up_hm: grid (persistent blocks), block 256; ne experts (pairs grouped by moe_sort).
 extern "C" __global__ void __launch_bounds__(256, 1) moe_up_hm(const bf16* x, const bf16* x16, const int* offs, const int* pairs, int np, Part P,
-                                                              Part E, int I, float gcap, float ucap, bf16* a) { pdl_start();
+                                                              Part E, int I, float gcap, float ucap, bf16* a, int ne, const u8* p4) { pdl_start();
     extern __shared__ __align__(16) unsigned char smraw[];
-    int e = blockIdx.y;
-    int b = offs[e], cnt = offs[e + 1] - b, c0 = blockIdx.z * 128;
-    if (c0 >= cnt) return;
-    bool p = e < np;
-    int le = p ? e : e - np, bits = p ? 3 : 2;
-    const Part& Q = p ? P : E;
-    long rb = (long)H / 8 * bits, sb = H / 64;
-    const u8* base = Q.w13 + (long)le * 2 * I * rb;
-    const bf16* sbase = Q.s13 + (long)le * 2 * I * sb;
-    int r0 = blockIdx.x * 128;
-    if (p) moe_up_hm_body<3>(x, b, cnt, c0, base, sbase, rb, sb, I, r0, gcap, ucap, a, pairs, smraw);
-    else moe_up_hm_body<2>(x16, b, cnt, c0, base, sbase, rb, sb, I, r0, gcap, ucap, a, pairs, smraw);
+    __shared__ int mbs[132];
+    const int nb = I / 128, total = hm_tiles(offs, ne, mbs) * nb;
+    for (int tile = blockIdx.x; tile < total; tile += gridDim.x) {
+        int m = tile / nb, e = hm_expert(mbs, ne, m);
+        int b = offs[e], cnt = offs[e + 1] - b, c0 = (m - mbs[e]) * 128;
+        bool p = e < np;
+        int le = p ? e : e - np, bits = p ? 3 : 2;
+        const Part& Q = p ? P : E;
+        long rb = (long)H / 8 * bits, sb = H / 64;
+        const u8* base = Q.w13 + (long)le * 2 * I * rb;
+        const bf16* sbase = Q.s13 + (long)le * 2 * I * sb;
+        int r0 = (tile % nb) * 128;
+        if (p && p4) moe_up_hm_body<4>(x, b, cnt, c0, p4 + (long)le * 2 * I * (H / 2), sbase, H / 2, sb, I, r0, gcap, ucap, a, pairs, smraw);
+        else if (p) moe_up_hm_body<3>(x, b, cnt, c0, base, sbase, rb, sb, I, r0, gcap, ucap, a, pairs, smraw);
+        else moe_up_hm_body<2>(x16, b, cnt, c0, base, sbase, rb, sb, I, r0, gcap, ucap, a, pairs, smraw);
+    }
 }
 
 // Down: 256 output rows per block, bf16 pairs. grid (H / 256, n, ceil(T / 128)).
@@ -5454,21 +5496,26 @@ __device__ __forceinline__ void moe_down_hm_body(const bf16* a, int b, int cnt, 
         }
     }
 }
+// moe_down_hm: grid (persistent blocks), block 256.
 extern "C" __global__ void __launch_bounds__(256, 1) moe_down_hm(const bf16* a, const int* offs, const int* pairs, int np, Part P,
-                                                                Part E, int I, bf16* ypair) { pdl_start();
+                                                                Part E, int I, bf16* ypair, int ne, const u8* p4) { pdl_start();
     extern __shared__ __align__(16) unsigned char smraw[];
-    int e = blockIdx.y;
-    int b = offs[e], cnt = offs[e + 1] - b, c0 = blockIdx.z * 128;
-    if (c0 >= cnt) return;
-    bool p = e < np;
-    int le = p ? e : e - np, bits = p ? 3 : 2;
-    const Part& Q = p ? P : E;
-    long rb = (long)I / 8 * bits, sb = I / 64;
-    int r0 = blockIdx.x * 256;
-    const u8* base = Q.w2 + (long)le * H * rb;
-    const bf16* sbase = Q.s2 + (long)le * H * sb;
-    if (p) moe_down_hm_body<3>(a, b, cnt, c0, base, sbase, rb, sb, I, r0, ypair, pairs, smraw);
-    else moe_down_hm_body<2>(a, b, cnt, c0, base, sbase, rb, sb, I, r0, ypair, pairs, smraw);
+    __shared__ int mbs[132];
+    const int nb = H / 256, total = hm_tiles(offs, ne, mbs) * nb;
+    for (int tile = blockIdx.x; tile < total; tile += gridDim.x) {
+        int m = tile / nb, e = hm_expert(mbs, ne, m);
+        int b = offs[e], cnt = offs[e + 1] - b, c0 = (m - mbs[e]) * 128;
+        bool p = e < np;
+        int le = p ? e : e - np, bits = p ? 3 : 2;
+        const Part& Q = p ? P : E;
+        long rb = (long)I / 8 * bits, sb = I / 64;
+        int r0 = (tile % nb) * 256;
+        const u8* base = Q.w2 + (long)le * H * rb;
+        const bf16* sbase = Q.s2 + (long)le * H * sb;
+        if (p && p4) moe_down_hm_body<4>(a, b, cnt, c0, p4 + (long)le * H * (I / 2), sbase, I / 2, sb, I, r0, ypair, pairs, smraw);
+        else if (p) moe_down_hm_body<3>(a, b, cnt, c0, base, sbase, rb, sb, I, r0, ypair, pairs, smraw);
+        else moe_down_hm_body<2>(a, b, cnt, c0, base, sbase, rb, sb, I, r0, ypair, pairs, smraw);
+    }
 }
 
 // ---------------------------------------------------------------------------
