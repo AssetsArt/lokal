@@ -24,7 +24,7 @@ const SPLIT_BELOW: usize = 100;
 const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
-    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "moe_up_mma2", "moe_down_mma2", "router_t", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
+    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "moe_up_mma2", "moe_down_mma2", "router_t", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8",
     "lb_scale", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma",
@@ -43,6 +43,8 @@ pub struct Nvidia {
     few_smem: [u32; 5],
     /// tile counters of the split few-token matrices (each resets its own after use)
     cnt: Ptr,
+    /// bf16 copies (P8 order) of a prompt's inputs to the register-fed matrices: (address, bytes)
+    stage: std::sync::Mutex<(Ptr, usize)>,
 }
 
 /// Tile counters held for the split few-token matrices.
@@ -60,7 +62,7 @@ impl Nvidia {
         gpu.read(cnt, &mut b)?;
         gpu.zero(cnt, 20)?;
         let few_smem = [0, 1, 2, 3, 4].map(|i| u32::from_ne_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]));
-        Ok(Self { gpu, ks, few_smem, cnt })
+        Ok(Self { gpu, ks, few_smem, cnt, stage: std::sync::Mutex::new((0, 0)) })
     }
 
     /// Dynamic shared memory of a few-token kernel.
@@ -176,6 +178,26 @@ fn segs_bytes(segs: &[Seg], tile: usize) -> (Vec<u8>, u32) {
 }
 
 impl Nvidia {
+    /// The staging buffer, at least `bytes` (grown when needed; prompts only, outside CUDA graphs).
+    fn stage(&self, bytes: usize) -> crate::Result<Ptr> {
+        use crate::backend::Device;
+        let mut st = self.stage.lock().unwrap();
+        if st.1 < bytes {
+            if st.0 != 0 {
+                self.gpu.sync()?;
+                self.gpu.free(st.0)?;
+            }
+            let n = bytes.next_power_of_two();
+            *st = (self.gpu.alloc(n)?, n);
+        }
+        Ok(st.0)
+    }
+
+    /// x (t rows of k f32, row stride ldx) as bf16 rows in the P8 order at y (kernels.cu to_p8).
+    fn to_p8(&self, x: Ptr, ldx: usize, y: Ptr, k: usize, t: usize) -> crate::Result<()> {
+        self.go("to_p8", (div(k, 2048), t as u32, 1), 256, 0, Args::default().p(x).i(ldx as i64).p(y).i(k as i64))
+    }
+
     /// After attention over rotated k/v caches (kvb < 16): rotate the outputs back and apply their gates.
     fn kv_unrot(&self, out: Ptr, gatev: Ptr, outh: Ptr, kvb: usize, t: usize) -> crate::Result<()> {
         if kvb >= 16 {
@@ -267,10 +289,30 @@ impl Ops for Nvidia {
             // the same segment table with blocks counted in 64-row tiles
             // wide tiles of 128 rows (q4seg_mma2) unless LOKAL_DENSE_OLD
             let wide = std::env::var_os("LOKAL_DENSE_OLD").is_none();
+            let mx = wide && std::env::var_os("LOKAL_DENSE_MMA2").is_none();
+            // register-fed tiles read bf16 copies of the inputs (one per distinct x)
+            let mut xs: Vec<(Ptr, Ptr)> = Vec::new();
+            if mx {
+                let mut distinct: Vec<Ptr> = Vec::new();
+                for sg in segs {
+                    if !distinct.contains(&sg.x) {
+                        distinct.push(sg.x);
+                    }
+                }
+                let base = self.stage(distinct.len() * t * h * 2)?;
+                for (i, &x) in distinct.iter().enumerate() {
+                    let y = base + (i * t * h * 2) as u64;
+                    self.to_p8(x, h, y, h, t)?;
+                    xs.push((x, y));
+                }
+            }
             let mut b2 = Vec::new();
             let mut total = 0u32;
             for i in 0..8 {
-                let sg = segs.get(i).copied().unwrap_or(Seg { codes: 0, scale: 0, x: 0, y: 0, n: 0 });
+                let mut sg = segs.get(i).copied().unwrap_or(Seg { codes: 0, scale: 0, x: 0, y: 0, n: 0 });
+                if let Some(&(_, y)) = xs.iter().find(|p| p.0 == sg.x && sg.n > 0) {
+                    sg.x = y;
+                }
                 let blocks = div(sg.n, if wide { 128 } else { 64 });
                 total += blocks;
                 for v in [sg.codes, sg.scale, sg.x, sg.y] {
@@ -281,6 +323,9 @@ impl Ops for Nvidia {
             }
             b2.extend_from_slice(&(segs.len() as i32).to_ne_bytes());
             b2.extend_from_slice(&0i32.to_ne_bytes());
+            if mx {
+                return self.go("q4seg_mx", (total, div(t, 64), 1), 256, 0, Args::default().raw(b2).i(t as i64));
+            }
             if wide {
                 return self.go("q4seg_mma2", (total, div(t, 64), 1), 256, 0, Args::default().raw(b2).i(t as i64));
             }
@@ -305,6 +350,12 @@ impl Ops for Nvidia {
         let rows = rpw * 256 / WARP as usize;
         assert!(k % 32 == 0 && (group == 16 || group == 32));
         if t >= MMA_MIN && group == 32 && mode == 0 && k % 64 == 0 && std::env::var_os("LOKAL_DENSE_OLD").is_none() {
+            if std::env::var_os("LOKAL_DENSE_MMA2").is_none() {
+                let xb = self.stage(t * k * 2)?;
+                self.to_p8(x, ldx, xb, k, t)?;
+                return self.go("q4mm_mx", (div(n, 128), div(t, 64), 1), 256, 0,
+                    Args::default().p(xb).i(k as i64).p(codes).p(scale).i(n as i64).i(k as i64).p(y).i(ldy as i64).i(t as i64));
+            }
             return self.go("q4mm2", (div(n, 128), div(t, 64), 1), 256, 0,
                 Args::default().p(x).i(ldx as i64).p(codes).p(scale).i(n as i64).i(k as i64).p(y).i(ldy as i64).i(t as i64));
         }
@@ -426,8 +477,18 @@ impl Ops for Nvidia {
                     Args::default().p(x).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(a))?;
             self.go("moe_down_mma16", (div(c.hidden, 64), n as u32, 1), 128, 0,
                     Args::default().p(a).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))?;
+        } else if t >= MMA_MIN && std::env::var_os("LOKAL_MOE_OLD").is_none() && std::env::var_os("LOKAL_MOE_MMA2").is_none() {
+            // a prompt: weights straight to registers (kernels.cu moe_up_mx / moe_down_mx)
+            let (ku, kd) = ("moe_up_mx", "moe_down_mx");
+            // bf16 inputs (P8 order); the activations go to `a` as bf16 too (P8, for moe_down_mx)
+            let xb = self.stage(t * c.hidden * 2)?;
+            self.to_p8(x, c.hidden, xb, c.hidden, t)?;
+            self.go(ku, (div(c.inter, 64), n as u32, 1), 256, 0,
+                    Args::default().p(xb).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(a))?;
+            self.go(kd, (div(c.hidden, 128), n as u32, 1), 256, 0,
+                    Args::default().p(a).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))?;
         } else if t >= MMA_MIN && std::env::var_os("LOKAL_MOE_OLD").is_none() {
-            // a prompt: wide tiles (kernels.cu moe_up_mma2 / moe_down_mma2)
+            // wide tiles (kernels.cu moe_up_mma2 / moe_down_mma2)
             self.go("moe_up_mma2", (div(c.inter, 64), n as u32, 1), 256, 0,
                     Args::default().p(x).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(a))?;
             self.go("moe_down_mma2", (div(c.hidden, 128), n as u32, 1), 256, 0,

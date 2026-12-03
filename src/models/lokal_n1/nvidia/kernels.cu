@@ -4108,3 +4108,312 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4mm2(const float* x, int l
         if (t0 + m < T && n0 + n < N) y[(long)(t0 + m) * ldy + n0 + n] = rbf(Cs[m][n]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Experts of a prompt, weights straight to registers (no shared memory for them): each lane loads the codes of its
+// own B fragments (rows nt * 8 + g of the warp's 16 columns) from the file layout and decodes only the 4 of 16
+// decode32 words it needs per 32 codes (words t, t + 4, t + 8, t + 12: the k order of the tiles is decode32's).
+// Inputs as in tile_gemm (permuted per BITS, 64 x 64 bf16 tiles, double buffered), A fragments by ldmatrix.
+// Block 256 = 8 warps x 16 columns; warp tile 64 tokens x 16 columns; one group of 64 per k step.
+__device__ __forceinline__ void ldm_x4(const bf16* p, unsigned& a0, unsigned& a1, unsigned& a2, unsigned& a3) {
+    unsigned s = (unsigned)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(s));
+}
+template <int BITS>
+__device__ __forceinline__ void bq_load(const u8* row, int kofs, unsigned raw[4]) {
+    if (BITS == 4) {
+        uint4 w = *(const uint4*)(row + kofs / 2);
+        raw[0] = w.x; raw[1] = w.y; raw[2] = w.z; raw[3] = w.w;
+    } else if (BITS == 3) {
+        const unsigned* p = (const unsigned*)(row + kofs * 3 / 8);
+        raw[0] = p[0]; raw[1] = p[1]; raw[2] = p[2];
+    } else {
+        uint2 w = *(const uint2*)(row + kofs / 4);
+        raw[0] = w.x; raw[1] = w.y; raw[2] = 0u;
+    }
+}
+// decode32 words t, t + 4, t + 8, t + 12 of 32 codes.
+template <int BITS>
+__device__ __forceinline__ void bq_words(const unsigned raw[4], int t, unsigned w[4]) {
+    if (BITS == 4) {
+#pragma unroll
+        for (int k = 0; k < 4; k++) w[k] = bf2_sub(((raw[k] >> (4 * t)) & 0x000F000Fu) | 0x43004300u, 0xC308C308u);
+    } else if (BITS == 3) {
+        unsigned u[4] = {raw[0] & 0xffffffu, (raw[0] >> 24) | ((raw[1] & 0xffffu) << 8), (raw[1] >> 16) | ((raw[2] & 0xffu) << 16), raw[2] >> 8};
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            unsigned v = u[k] >> (3 * t);
+            w[k] = bf2_sub((v & 7u) | ((v << 4) & 0x70000u) | 0x43004300u, 0xC304C304u);
+        }
+    } else {
+        // P8 order (pairs (8 j + p, 8 j + p + 4)) from the file's 2-bit words, where code 16 j + r sits at bit 2 r
+        // (r < 8) or 16 + 2 (r - 8) of word j
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            unsigned v = raw[k >> 1] >> (2 * t + 16 * (k & 1));
+            w[k] = bf2_sub((v & 3u) | ((v << 8) & 0x30000u) | 0x43004300u, 0xC302C302u);
+        }
+    }
+}
+// 16 inputs (from k = 16 q of a 64 step, q = 0..3) in the permuted order of pack_x32: words 8 q .. 8 q + 7 of the row.
+template <int BITS>
+__device__ __forceinline__ void pack_x16(const float* x, int q, unsigned* d) {
+    if (BITS == 2) {  // pairs (16 j + p, 16 j + p + 8): one group of 16
+#pragma unroll
+        for (int p = 0; p < 8; p++) d[p] = pack2h(x[p], x[p + 8]);
+    } else {          // pairs (8 j + p, 8 j + p + 4): two groups of 8
+#pragma unroll
+        for (int j = 0; j < 2; j++)
+#pragma unroll
+            for (int p = 0; p < 4; p++) d[j * 4 + p] = pack2h(x[8 * j + p], x[8 * j + p + 4]);
+    }
+}
+
+
+// acc[mt][nt][4] (16 MT tokens x the warp's 16 columns) += X . W^T over K. xrow(i): f32 row of token i (0 = none);
+// wrow(j): code row of the warp's column j (0..15); srow(j): its scale row (bf16, one per GROUP). The 16 B words of a
+// k step are decoded first; then two m tiles at a time run their 4 k steps (4 independent mma chains) and are scaled.
+template <int MT>
+struct __align__(16) MxSmemT {
+    union {
+        bf16 Xs[3][16 * MT][LDS];           // three stages of 64-wide input tiles
+        float Cs[64][TN2 + 4];              // 64 rows: larger tiles leave theirs in parts
+    };
+};
+__device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1;" ::: "memory"); }
+
+// acc[mt][nt][4] (16 MT tokens x the warp's 16 columns) += X . W^T over K. xrow(i): bf16 row of token i in the P8
+// order (to_p8; 0 = none); wrow(j): code row of the warp's column j (0..15); srow(j): its scale row (bf16, one per
+// GROUP). Inputs arrive by cp.async, three stages; the 16 B words of a k step are decoded first, then two m tiles at a
+// time run their 4 k steps (4 independent mma chains) and are scaled.
+template <int BITS, int GROUP, int MT, typename XR, typename WR, typename SR>
+__device__ __forceinline__ void mx_gemm(int K, XR xrow, WR wrow, SR srow, MxSmemT<MT>& sm, float acc[MT][2][4]) {
+    constexpr int NG = 64 / GROUP;          // scale groups per k step (1 or 2)
+    constexpr int CPT = MT / 2;             // 16-byte input chunks per thread per k step (16 MT rows x 8 / 256)
+    const int tid = threadIdx.x, lane = tid % 32, g = lane / 4, t = lane % 4;
+    const u8* wr0 = wrow(g);
+    const u8* wr1 = wrow(8 + g);
+    const bf16* sr0 = srow(2 * t);
+    const bf16* sr1 = srow(2 * t + 1);
+    const bf16* sr2 = srow(8 + 2 * t);
+    const bf16* sr3 = srow(8 + 2 * t + 1);
+    const bf16* xs[CPT];
+#pragma unroll
+    for (int c = 0; c < CPT; c++) xs[c] = xrow((tid + 256 * c) / 8);
+    auto issue = [&](int k0, int buf) {
+#pragma unroll
+        for (int c = 0; c < CPT; c++) {
+            int e = tid + 256 * c, row = e / 8, c8 = e % 8;
+            cp16(&sm.Xs[buf][row][c8 * 8], xs[c] ? (const void*)(xs[c] + k0 + c8 * 8) : (const void*)wr0, xs[c] != 0);
+        }
+    };
+    unsigned rn[2][2][4];
+    float sn[NG][4];
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int h = 0; h < 2; h++) { bq_load<BITS>(wr0, k0 + 32 * h, rn[0][h]); bq_load<BITS>(wr1, k0 + 32 * h, rn[1][h]); }
+#pragma unroll
+        for (int q = 0; q < NG; q++) {
+            int gi = k0 / GROUP + q;
+            sn[q][0] = bf(sr0[gi]); sn[q][1] = bf(sr1[gi]); sn[q][2] = bf(sr2[gi]); sn[q][3] = bf(sr3[gi]);
+        }
+    };
+    issue(0, 0);
+    cp_commit();
+    if (TK < K) issue(TK, 1);
+    cp_commit();
+    fetch(0);
+    const int lr = (lane % 8) + ((lane / 8) % 2) * 8, lc = (lane / 16) * 8;
+    int it = 0;
+    for (int k0 = 0; k0 < K; k0 += TK, it++) {
+        cp_wait1();
+        __syncthreads();
+        if (k0 + 2 * TK < K) issue(k0 + 2 * TK, (it + 2) % 3);
+        cp_commit();
+        const int buf = it % 3;
+        unsigned wd[2][2][4];               // [n tile][half][word]
+        float sc[NG][4];
+#pragma unroll
+        for (int h = 0; h < 2; h++) { bq_words<BITS>(rn[0][h], t, wd[0][h]); bq_words<BITS>(rn[1][h], t, wd[1][h]); }
+#pragma unroll
+        for (int q = 0; q < NG; q++)
+#pragma unroll
+            for (int i = 0; i < 4; i++) sc[q][i] = sn[q][i];
+        if (k0 + TK < K) fetch(k0 + TK);
+#pragma unroll
+        for (int m2 = 0; m2 < MT; m2 += 2) {
+#pragma unroll
+            for (int q = 0; q < NG; q++) {
+                float part[2][2][4];
+#pragma unroll
+                for (int a = 0; a < 2; a++)
+#pragma unroll
+                    for (int b = 0; b < 2; b++) part[a][b][0] = part[a][b][1] = part[a][b][2] = part[a][b][3] = 0.f;
+#pragma unroll
+                for (int ks = 0; ks < 4 / NG; ks++) {
+                    int kk = q * (4 / NG) + ks, h = kk / 2, k2 = kk % 2;
+#pragma unroll
+                    for (int mi = 0; mi < 2; mi++) {
+                        unsigned a0, a1, a2, a3;
+                        ldm_x4(&sm.Xs[buf][(m2 + mi) * 16 + lr][kk * 16 + lc], a0, a1, a2, a3);
+                        mma16816(part[mi][0], a0, a1, a2, a3, wd[0][h][2 * k2], wd[0][h][2 * k2 + 1]);
+                        mma16816(part[mi][1], a0, a1, a2, a3, wd[1][h][2 * k2], wd[1][h][2 * k2 + 1]);
+                    }
+                }
+#pragma unroll
+                for (int mi = 0; mi < 2; mi++) {
+                    float (*A)[4] = acc[m2 + mi];
+                    A[0][0] += part[mi][0][0] * sc[q][0]; A[0][1] += part[mi][0][1] * sc[q][1];
+                    A[0][2] += part[mi][0][2] * sc[q][0]; A[0][3] += part[mi][0][3] * sc[q][1];
+                    A[1][0] += part[mi][1][0] * sc[q][2]; A[1][1] += part[mi][1][1] * sc[q][3];
+                    A[1][2] += part[mi][1][2] * sc[q][2]; A[1][3] += part[mi][1][3] * sc[q][3];
+                }
+            }
+        }
+    }
+    __syncthreads();
+}
+// Position of value j of a row in the P8 order (within each group of 8: (0, 4), (1, 5), (2, 6), (3, 7) side by side).
+__device__ __forceinline__ int p8(int j) { return (j & ~7) + 2 * (j & 3) + ((j >> 2) & 1); }
+// f32 rows -> bf16 rows in the P8 order. grid (ceil(K / 2048), T), block 256 (8 values per thread).
+extern "C" __global__ void to_p8(const float* x, int ldx, bf16* y, int K) { pdl_start();
+    int t = blockIdx.y, k8 = (blockIdx.x * 256 + threadIdx.x) * 8;
+    if (k8 >= K) return;
+    const float4* s = (const float4*)(x + (long)t * ldx + k8);
+    float4 a = s[0], b = s[1];
+    *(uint4*)(y + (long)t * K + k8) = make_uint4(pack2h(a.x, b.x), pack2h(a.y, b.y), pack2h(a.z, b.z), pack2h(a.w, b.w));
+}
+using MxSmem = MxSmemT<4>;
+
+// Up: 64 gate rows (warps 0-3) and the matching 64 up rows (warps 4-7), 16 MT tokens per tile.
+// moe_up_mx (MT 4): grid (I / 64, n experts), block 256.
+template <int BITS, int MT>
+__device__ __forceinline__ void moe_up_mx_body(const bf16* x, int b, int cnt, const u8* base, const bf16* sbase, long rb,
+                                               long sb, int I, int r0, float gcap, float ucap, bf16* a, const int* pairs,
+                                               MxSmemT<MT>& sm) {
+    int w = threadIdx.x / 32;
+    int col0 = w < 4 ? r0 + 16 * w : I + r0 + 16 * (w - 4);
+    for (int c0 = 0; c0 < cnt; c0 += 16 * MT) {
+        float acc[MT][2][4] = {};
+        mx_gemm<BITS, 64, MT>(
+            H,
+            [&](int i) -> const bf16* { return c0 + i < cnt ? x + (long)(pairs[b + c0 + i] / 8) * H : (const bf16*)0; },
+            [&](int j) -> const u8* { return base + (long)(col0 + j) * rb; },
+            [&](int j) -> const bf16* { return sbase + (long)(col0 + j) * sb; }, sm, acc);
+#pragma unroll
+        for (int hb = 0; hb < MT / 4; hb++) {
+            store_tile<4, TN2 + 4>(acc + 4 * hb, sm.Cs);
+            __syncthreads();
+            for (int q = threadIdx.x; q < 64 * 64; q += blockDim.x) {
+                int m = q / 64, j = q % 64, row = c0 + 64 * hb + m;
+                if (row < cnt) {
+                    float gg = rbf(sm.Cs[m][j]), u = rbf(sm.Cs[m][64 + j]);
+                    a[(long)pairs[b + row] * I + p8(r0 + j)] = tobf((tanhf(gg / gcap) * gcap) * sigm(gg) * (tanhf(u / ucap) * ucap));
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+#define MOE_UP_MX(NAME, MT)                                                                                              \
+extern "C" __global__ void __launch_bounds__(256, 2) NAME(const bf16* x, const int* offs, const int* pairs, int np, Part P,   \
+                                                         Part E, int I, float gcap, float ucap, bf16* a) { pdl_start();   \
+    __shared__ MxSmemT<MT> sm;                                                                                         \
+    int e = blockIdx.y;                                                                                                \
+    int b = offs[e], cnt = offs[e + 1] - b;                                                                            \
+    if (cnt == 0) return;                                                                                              \
+    bool p = e < np;                                                                                                   \
+    int le = p ? e : e - np, bits = p ? 3 : 2;                                                                         \
+    const Part& Q = p ? P : E;                                                                                         \
+    long rb = (long)H / 8 * bits, sb = H / 64;                                                                         \
+    const u8* base = Q.w13 + (long)le * 2 * I * rb;                                                                    \
+    const bf16* sbase = Q.s13 + (long)le * 2 * I * sb;                                                                 \
+    int r0 = blockIdx.x * 64;                                                                                          \
+    if (p) moe_up_mx_body<3, MT>(x, b, cnt, base, sbase, rb, sb, I, r0, gcap, ucap, a, pairs, sm);                     \
+    else moe_up_mx_body<2, MT>(x, b, cnt, base, sbase, rb, sb, I, r0, gcap, ucap, a, pairs, sm);                       \
+}
+MOE_UP_MX(moe_up_mx, 4)
+
+// Down: 128 output rows per block. moe_down_mx: grid (H / 128, n experts), block 256.
+template <int BITS, int MT>
+__device__ __forceinline__ void moe_down_mx_body(const bf16* a, int b, int cnt, const u8* base, const bf16* sbase, long rb,
+                                                 long sb, int I, int r0, float* ypair, const int* pairs, MxSmemT<MT>& sm) {
+    int w = threadIdx.x / 32;
+    int col0 = r0 + 16 * w;
+    for (int c0 = 0; c0 < cnt; c0 += 16 * MT) {
+        float acc[MT][2][4] = {};
+        mx_gemm<BITS, 64, MT>(
+            I,
+            [&](int i) -> const bf16* { return c0 + i < cnt ? a + (long)pairs[b + c0 + i] * I : (const bf16*)0; },
+            [&](int j) -> const u8* { return base + (long)(col0 + j) * rb; },
+            [&](int j) -> const bf16* { return sbase + (long)(col0 + j) * sb; }, sm, acc);
+#pragma unroll
+        for (int hb = 0; hb < MT / 4; hb++) {
+            store_tile<4, TN2 + 4>(acc + 4 * hb, sm.Cs);
+            __syncthreads();
+            for (int q = threadIdx.x; q < 64 * TN2; q += blockDim.x) {
+                int m = q / TN2, n = q % TN2, row = c0 + 64 * hb + m;
+                if (row < cnt) ypair[(long)pairs[b + row] * H + r0 + n] = rbf(sm.Cs[m][n]);
+            }
+            __syncthreads();
+        }
+    }
+}
+#define MOE_DOWN_MX(NAME, MT)                                                                                            \
+extern "C" __global__ void __launch_bounds__(256, 2) NAME(const bf16* a, const int* offs, const int* pairs, int np, Part P,   \
+                                                         Part E, int I, float* ypair) { pdl_start();                       \
+    __shared__ MxSmemT<MT> sm;                                                                                         \
+    int e = blockIdx.y;                                                                                                \
+    int b = offs[e], cnt = offs[e + 1] - b;                                                                            \
+    if (cnt == 0) return;                                                                                              \
+    bool p = e < np;                                                                                                   \
+    int le = p ? e : e - np, bits = p ? 3 : 2;                                                                         \
+    const Part& Q = p ? P : E;                                                                                         \
+    long rb = (long)I / 8 * bits, sb = I / 64;                                                                         \
+    int r0 = blockIdx.x * TN2;                                                                                         \
+    const u8* base = Q.w2 + (long)le * H * rb;                                                                         \
+    const bf16* sbase = Q.s2 + (long)le * H * sb;                                                                      \
+    if (p) moe_down_mx_body<3, MT>(a, b, cnt, base, sbase, rb, sb, I, r0, ypair, pairs, sm);                           \
+    else moe_down_mx_body<2, MT>(a, b, cnt, base, sbase, rb, sb, I, r0, ypair, pairs, sm);                             \
+}
+MOE_DOWN_MX(moe_down_mx, 4)
+
+// Dense 4-bit matrices of a prompt, weights straight to registers (as q4seg_mma2 / q4mm2; group 32). Rows past n
+// read row n - 1 (results dropped). q4seg_mx: grid (sum over segments of ceil(n / 128), ceil(T / 64)), block 256.
+extern "C" __global__ void __launch_bounds__(256, 2) q4seg_mx(Segs S, int T) { pdl_start();
+    __shared__ MxSmem sm;
+    int b = blockIdx.x, i = 0;
+    while (i < S.count - 1 && b >= S.s[i].blocks) { b -= S.s[i].blocks; i++; }
+    const Seg& g = S.s[i];
+    int n0 = b * TN2, t0 = blockIdx.y * TM, col0 = n0 + 16 * (threadIdx.x / 32);
+    float acc[4][2][4] = {};
+    mx_gemm<4, 32, 4>(
+        H,
+        [&](int r) -> const bf16* { return t0 + r < T ? (const bf16*)g.x + (long)(t0 + r) * H : (const bf16*)0; },
+        [&](int j) -> const u8* { return g.codes + (long)min(col0 + j, g.n - 1) * (H / 2); },
+        [&](int j) -> const bf16* { return g.scale + (long)min(col0 + j, g.n - 1) * (H / 32); }, sm, acc);
+    store_tile<4, TN2 + 4>(acc, sm.Cs);
+    __syncthreads();
+    for (int e = threadIdx.x; e < TM * TN2; e += blockDim.x) {
+        int m = e / TN2, n = e % TN2;
+        if (t0 + m < T && n0 + n < g.n) g.y[(long)(t0 + m) * g.n + n0 + n] = rbf(sm.Cs[m][n]);
+    }
+}
+// q4mm_mx: grid (ceil(N / 128), ceil(T / 64)), block 256.
+extern "C" __global__ void __launch_bounds__(256, 2) q4mm_mx(const bf16* x, int ldx, const u8* codes, const bf16* scale, int N, int K,
+                                                            float* y, int ldy, int T) { pdl_start();
+    __shared__ MxSmem sm;
+    int n0 = blockIdx.x * TN2, t0 = blockIdx.y * TM, col0 = n0 + 16 * (threadIdx.x / 32);
+    float acc[4][2][4] = {};
+    mx_gemm<4, 32, 4>(
+        K,
+        [&](int r) -> const bf16* { return t0 + r < T ? x + (long)(t0 + r) * ldx : (const bf16*)0; },
+        [&](int j) -> const u8* { return codes + (long)min(col0 + j, N - 1) * (K / 2); },
+        [&](int j) -> const bf16* { return scale + (long)min(col0 + j, N - 1) * (K / 32); }, sm, acc);
+    store_tile<4, TN2 + 4>(acc, sm.Cs);
+    __syncthreads();
+    for (int e = threadIdx.x; e < TM * TN2; e += blockDim.x) {
+        int m = e / TN2, n = e % TN2;
+        if (t0 + m < T && n0 + n < N) y[(long)(t0 + m) * ldy + n0 + n] = rbf(sm.Cs[m][n]);
+    }
+}
