@@ -46,7 +46,9 @@ const NL: usize = 24;
 const LOOP0: usize = 6;
 const LOOP1: usize = 18;
 const PASSES: usize = 3;
-const NKVD: usize = 8 * 128;
+const NKV: usize = 8;
+const HD: usize = 128;
+const NKVD: usize = NKV * HD;
 const WIN: usize = 1024;
 const EOS: u32 = 200006;
 
@@ -103,15 +105,27 @@ struct Layer {
 }
 
 /// One attention layer pass's caches for every conversation slot, slot after slot: k/v caches (`ring`
-/// positions each, bf16) and the convolution states (k, v: 3 * NKVD floats; attention / experts: 3 * H floats).
+/// positions each; rows of `kv_row(kvb)` bytes: bf16, or rotated 8 / 4 bit on full-attention layers) and the convolution states (k, v: 3 * NKVD floats; attention / experts: 3 * H floats).
 struct Cache {
     kc: Ptr,
     vc: Ptr,
     ring: usize,
+    /// bits of a k/v value: 16, 8 or 4
+    kvb: usize,
     ck: Ptr,
     cv: Ptr,
     ca: Ptr,
     cm: Ptr,
+}
+
+/// Bytes of one cached k or v row (one position, one kv head): bf16 values, or an f32 scale and int8 / int4 codes
+/// (kernels.cu `kv_put`).
+fn kv_row(kvb: usize) -> usize {
+    match kvb {
+        4 => 4 + HD / 2,
+        8 => 4 + HD,
+        _ => 2 * HD,
+    }
 }
 
 /// One slot's caches.
@@ -126,13 +140,14 @@ struct SlotCache {
 }
 
 impl Cache {
-    fn kvs(&self) -> usize { self.ring * NKVD }
+    /// Bytes of one slot's k (or v) cache.
+    fn kvs(&self) -> usize { self.ring * NKV * kv_row(self.kvb) }
 
     fn slot(&self, i: usize) -> SlotCache {
         let i = i as u64;
         SlotCache {
-            kc: self.kc + i * (self.kvs() * 2) as u64,
-            vc: self.vc + i * (self.kvs() * 2) as u64,
+            kc: self.kc + i * self.kvs() as u64,
+            vc: self.vc + i * self.kvs() as u64,
             ck: self.ck + i * (KV_STATE * 4) as u64,
             cv: self.cv + i * (KV_STATE * 4) as u64,
             ca: self.ca + i * (H_STATE * 4) as u64,
@@ -242,7 +257,12 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).coll
 
 impl Model {
     /// `slots`: conversations held at once (0 = as many as fit, up to 32).
-    pub fn load(dir: &std::path::Path, gpu: &Gpu, max_ctx: usize, chunk: usize, slots: usize) -> crate::Result<Self> {
+    /// kv_bits: 16, 8 or 4 bits per cached k/v value of the full-attention layers (sliding layers stay bf16).
+    pub fn load(dir: &std::path::Path, gpu: &Gpu, max_ctx: usize, chunk: usize, slots: usize, kv_bits: usize)
+                -> crate::Result<Self> {
+        if ![16, 8, 4].contains(&kv_bits) {
+            return Err(format!("kv bits must be 16, 8 or 4, not {kv_bits}").into());
+        }
         let cfg = Config::load(dir)?;
         let ops = super::ops::open(gpu)?;
         let dev = gpu.device();
@@ -437,13 +457,14 @@ impl Model {
         let chunk = chunk.max(1);
         let ring = WIN + chunk;
         let n_caches = NL + (PASSES - 1) * (LOOP1 - LOOP0);
-        let rings: Vec<usize> = (0..n_caches)
+        let rings: Vec<(usize, usize)> = (0..n_caches)
             .map(|c| {
                 let l = if c < NL { c } else { LOOP0 + (c - NL) % (LOOP1 - LOOP0) };
-                if layers[l].sliding { ring } else { max_ctx + chunk }
+                if layers[l].sliding { (ring, 16) } else { (max_ctx + chunk, kv_bits) }
             })
             .collect();
-        let per_slot: usize = rings.iter().map(|r| 2 * r * NKVD * 2 + 2 * KV_STATE * 4 + 2 * H_STATE * 4).sum();
+        let per_slot: usize =
+            rings.iter().map(|&(r, b)| 2 * r * NKV * kv_row(b) + 2 * KV_STATE * 4 + 2 * H_STATE * 4).sum();
         let slots = if slots > 0 {
             slots
         } else {
@@ -453,11 +474,12 @@ impl Model {
             (spare.saturating_sub(chunk * 600_000 + vocab * 4 * 32) / per_slot).clamp(1, 32)
         };
         let mut caches = Vec::new();
-        for &r in &rings {
+        for &(r, kvb) in &rings {
             caches.push(Cache {
-                kc: gpu.alloc(slots * r * NKVD * 2)?,
-                vc: gpu.alloc(slots * r * NKVD * 2)?,
+                kc: gpu.alloc(slots * r * NKV * kv_row(kvb))?,
+                vc: gpu.alloc(slots * r * NKV * kv_row(kvb))?,
                 ring: r,
+                kvb,
                 ck: gpu.alloc(slots * KV_STATE * 4)?,
                 cv: gpu.alloc(slots * KV_STATE * 4)?,
                 ca: gpu.alloc(slots * H_STATE * 4)?,
@@ -645,17 +667,18 @@ impl Model {
             qraw: s.qraw, rraw: s.rraw, q_scale: ly.q_scale, r_scale: ly.r_scale,
             kraw: s.kraw, vraw: s.vraw, kw: ly.kconv, vw: ly.vconv, kdyn: kd, vdyn: vd,
             ck: sc.ck, cv: sc.cv, kc: sc.kc, vc: sc.vc, q: s.q, r: s.r, pos: s.pos,
-            ring: c.ring, full: !ly.sliding,
+            ring: c.ring, full: !ly.sliding, kvb: c.kvb,
         };
         match rows {
             Rows::Seq(_) => {
                 g.attn_prep(&ap, t)?;
-                g.attend(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, sc.kc, sc.vc, s.pos, c.ring, ly.sliding, s.att, t)?;
+                g.attend(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, sc.kc, sc.vc, s.pos, c.ring, ly.sliding, s.att, t,
+                         c.kvb)?;
             }
             Rows::Batch => {
                 g.attn_prep_b(&ap, s.slotb, s.posb, c.kvs(), KV_STATE, t)?;
                 g.attend_b(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, sc.kc, sc.vc, s.slotb, s.posb, c.kvs(), c.ring,
-                           ly.sliding, s.att, if few { atth } else { 0 }, t)?;
+                           ly.sliding, s.att, if few { atth } else { 0 }, t, c.kvb)?;
             }
         }
         // short convolution with this slot's (or each row's) state

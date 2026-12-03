@@ -164,10 +164,10 @@ fn sample(z: &[f32], p: &Params, rng: &mut impl Rng) -> u32 {
 
 impl Engine {
     /// `slots`: conversations held at once (0 = as many as fit in GPU memory).
-    pub fn load(dir: &std::path::Path, max_ctx: usize, chunk: usize, slots: usize) -> crate::Result<Self> {
+    pub fn load(dir: &std::path::Path, max_ctx: usize, chunk: usize, slots: usize, kv_bits: usize) -> crate::Result<Self> {
         let arch = crate::models::arch(dir)?;
         let gpu = crate::backend::open()?;
-        let model = (arch.load)(dir, &gpu, &Options { ctx: max_ctx, chunk, slots })?;
+        let model = (arch.load)(dir, &gpu, &Options { ctx: max_ctx, chunk, slots, kv_bits })?;
         let tok = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
         let slots = (0..model.slots()).map(|_| Slot::default()).collect();
         Ok(Self { model, format: arch.format, tok, image: arch.image, slots, clock: 0, rng: rand::rngs::StdRng::from_os_rng() })

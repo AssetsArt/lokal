@@ -98,6 +98,8 @@ pub struct Args(Vec<Box<[u8]>>);
 impl Args {
     pub fn p(mut self, v: Ptr) -> Self { self.0.push(Box::new(v.to_ne_bytes())); self }
     pub fn i(mut self, v: i64) -> Self { self.0.push(Box::new((v as i32).to_ne_bytes())); self }
+    /// A 64-bit integer (a `long` parameter).
+    pub fn l(mut self, v: i64) -> Self { self.0.push(Box::new(v.to_ne_bytes())); self }
     pub fn f(mut self, v: f32) -> Self { self.0.push(Box::new(v.to_ne_bytes())); self }
     /// A struct passed by value, as its bytes.
     pub fn raw(mut self, b: Vec<u8>) -> Self { self.0.push(b.into_boxed_slice()); self }

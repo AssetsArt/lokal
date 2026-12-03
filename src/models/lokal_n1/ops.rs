@@ -24,6 +24,8 @@ pub struct AttnPrep {
     pub kraw: Ptr, pub vraw: Ptr, pub kw: Ptr, pub vw: Ptr, pub kdyn: Ptr, pub vdyn: Ptr,
     pub ck: Ptr, pub cv: Ptr, pub kc: Ptr, pub vc: Ptr, pub q: Ptr, pub r: Ptr, pub pos: Ptr,
     pub ring: usize, pub full: bool,
+    /// bits of the full-attention k/v caches: 16 (bf16), 8 or 4 (rotated, see kernels.cu `kv_put`)
+    pub kvb: usize,
 }
 
 /// One message controller (h, msg, down, forget, gain, out) for [`Ops::gates`].
@@ -92,8 +94,9 @@ pub trait Ops: Send + Sync {
     fn sconv(&self, x: Ptr, w: Ptr, dyn_: Ptr, state: Ptr, out: Ptr, t: usize, c: usize, round: bool, add: Ptr, wt: Ptr)
              -> crate::Result<()>;
     fn kv_store(&self, k: Ptr, v: Ptr, kc: Ptr, vc: Ptr, pos: Ptr, ring: usize, t: usize) -> crate::Result<()>;
+    /// kvb: the caches' bits (16 on sliding layers); kvs below: bytes of one slot's cache.
     fn attend(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, pos: Ptr,
-              ring: usize, sliding: bool, out: Ptr, t: usize) -> crate::Result<()>;
+              ring: usize, sliding: bool, out: Ptr, t: usize, kvb: usize) -> crate::Result<()>;
     fn gate_mul(&self, o: Ptr, g: Ptr, n: usize) -> crate::Result<()>;
     fn add(&self, a: Ptr, b: Ptr, out: Ptr, n: usize, round: bool) -> crate::Result<()>;
     fn router(&self, x: Ptr, rw: Ptr, n: usize, scores: Ptr, t: usize) -> crate::Result<()>;
@@ -136,7 +139,8 @@ pub trait Ops: Send + Sync {
     // k/v caches (bf16 values) and of the convolution states (floats).
     fn attn_prep_b(&self, a: &AttnPrep, slots: Ptr, posb: Ptr, kvs: usize, sts: usize, rows: usize) -> crate::Result<()>;
     fn attend_b(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, slots: Ptr,
-                posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, rows: usize) -> crate::Result<()>;
+                posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, rows: usize, kvb: usize)
+                -> crate::Result<()>;
     /// sconv with static taps, one step per row.
     fn sconv_b(&self, x: Ptr, w: Ptr, state: Ptr, slots: Ptr, sts: usize, out: Ptr, rows: usize, c: usize, round: bool,
                add: Ptr, wt: Ptr) -> crate::Result<()>;

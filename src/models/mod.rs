@@ -58,6 +58,8 @@ pub struct Options {
     pub chunk: usize,
     /// conversations held at once (0 = as many as fit)
     pub slots: usize,
+    /// bits per cached key/value of the full-attention layers: 16, 8 or 4
+    pub kv_bits: usize,
 }
 
 /// A supported architecture.

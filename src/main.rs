@@ -26,7 +26,7 @@ const USAGE: &str = "lokal: run a model on your own GPU (supported: lokal-n1)
 Usage:
   lokal chat  -m MODEL [options]          chat in the terminal
   lokal serve -m MODEL [options]          OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/models)
-  lokal run   -m MODEL [options] -p TEXT  one reply to TEXT
+  lokal run   -m MODEL [options] -p TEXT  one reply to TEXT (-p -: TEXT from stdin)
   lokal bench -m MODEL [options]          prompt-reading and writing speed
 
   e.g. lokal serve -m assetsart/lokal-n1-18B-A3B
@@ -34,6 +34,8 @@ Usage:
 Options:
   -m, --model REPO|DIR   Hugging Face repo or local folder (required)
       --ctx N            context length in tokens [32768]
+      --kv-bits N        bits per cached key/value of the full-attention layers: 16, 8 or 4 [16]
+                         (4: about 1/4 of the memory per token, e.g. --ctx 1048576 in ~8 GB)
       --effort X         thinking effort: 0-0.99 or none|low|medium|high|max [0.7]
   -t, --temp X           temperature [1.0]  (0 = greedy)
       --top-p X          [1.0]
@@ -55,6 +57,7 @@ struct Args {
     cmd: String,
     model: String,
     ctx: usize,
+    kv_bits: usize,
     chunk: usize,
     parallel: usize,
     effort: String,
@@ -77,6 +80,7 @@ fn args() -> Result<Args> {
         cmd: String::new(),
         model: String::new(),
         ctx: 32768,
+        kv_bits: 16,
         chunk: 1024,
         parallel: 0,
         effort: "0.7".into(),
@@ -107,6 +111,7 @@ fn args() -> Result<Args> {
             }
             "-m" | "--model" => a.model = v()?,
             "--ctx" => a.ctx = v()?.parse()?,
+            "--kv-bits" => a.kv_bits = v()?.parse()?,
             "--chunk" => a.chunk = v()?.parse()?,
             "--parallel" => a.parallel = v()?.parse()?,
             "--effort" => a.effort = v()?,
@@ -150,7 +155,7 @@ fn load(a: &Args) -> Result<(Engine, chat::Template)> {
         "check" => a.parallel.max(4),
         _ => a.parallel.max(1),
     };
-    let e = Engine::load(&dir, a.ctx, a.chunk, slots)?;
+    let e = Engine::load(&dir, a.ctx, a.chunk, slots, a.kv_bits)?;
     let tpl = chat::Template::load(&dir, e.format)?;
     let (free, total) = e.model.device().free_memory();
     eprintln!(
@@ -306,7 +311,12 @@ fn chat_loop(a: Args) -> Result<()> {
 }
 
 fn run_once(a: Args) -> Result<()> {
-    let prompt = a.prompt.clone().ok_or("run needs -p TEXT")?;
+    let mut prompt = a.prompt.clone().ok_or("run needs -p TEXT")?;
+    if prompt == "-" {
+        // long prompts (over the shell's argument limit) come on stdin
+        prompt.clear();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt)?;
+    }
     let (mut e, tpl) = load(&a)?;
     let pics = a.images.iter().map(|p| media::open(p)).collect::<Result<Vec<_>>>()?;
     let text = if a.raw {
@@ -347,10 +357,16 @@ fn bench(a: Args) -> Result<()> {
     let mut p = a.params.clone();
     p.temperature = 0.0;
     p.max_tokens = if a.params.max_tokens == 8192 { 256 } else { a.params.max_tokens };
-    let filler = "The quick brown fox jumps over the lazy dog. ".repeat(400);
-    // LOKAL_BENCH_BATCH=1 with --parallel N: only the replies written together (for profiles)
-    let sizes: &[usize] = if std::env::var_os("LOKAL_BENCH_BATCH").is_some() { &[] } else { &[128, 1024, 4096] };
-    for &n in sizes {
+    // LOKAL_BENCH_BATCH=1 with --parallel N: only the replies written together (for profiles);
+    // LOKAL_BENCH_SIZES=1024,65536: other prompt lengths (each at most --ctx)
+    let sizes: Vec<usize> = match std::env::var("LOKAL_BENCH_SIZES") {
+        _ if std::env::var_os("LOKAL_BENCH_BATCH").is_some() => vec![],
+        Ok(v) => v.split(',').map(|x| x.trim().parse()).collect::<std::result::Result<_, _>>()?,
+        Err(_) => vec![128, 1024, 4096],
+    };
+    // about 10 tokens per sentence
+    let filler = "The quick brown fox jumps over the lazy dog. ".repeat(400 * sizes.iter().max().unwrap_or(&4096).div_ceil(4000));
+    for &n in &sizes {
         let ids: Vec<u32> = e.encode(&filler)?.into_iter().take(n).collect();
         e.reset();
         let t = Instant::now();
@@ -462,6 +478,36 @@ fn check(a: Args) -> Result<()> {
                 ids.len(), diffs.iter().map(|&d| d as f64).sum::<f64>() / n,
                 diffs.iter().cloned().fold(0.0, f32::max), diffs.len(), nll_me / n, nll_ref / n
             );
+            // the same targets after reading the prompt in chunks (the prompt-reading kernels): every 8th position
+            // from 16 on, the prefix read in one chunk, or two halves from 32 tokens on
+            if hid == 0 && ids.len() > 16 {
+                let (mut cd, mut ct) = (Vec::new(), 0);
+                for i in (16..ids.len()).step_by(8) {
+                    e.reset();
+                    e.model.reset(0)?;
+                    if i >= 32 {
+                        e.model.prefill(0, &ids[..i / 2], 0, &[])?;
+                        e.model.prefill(0, &ids[i / 2..i], i / 2, &[])?;
+                    } else {
+                        e.model.prefill(0, &ids[..i], 0, &[])?;
+                    }
+                    let z = e.model.logits(0)?;
+                    let m = z.iter().cloned().fold(f32::MIN, f32::max);
+                    let lse = m + z.iter().map(|x| (x - m).exp()).sum::<f32>().ln();
+                    let refe = &lp[i];
+                    let ref_lp = refe[ids[i].to_string()]["logprob"].as_f64().unwrap() as f32;
+                    let ref_top: u32 = refe.as_object().unwrap().iter()
+                        .min_by_key(|(_, v)| v["rank"].as_i64().unwrap()).unwrap().0.parse().unwrap();
+                    let my_top = z.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+                    cd.push((z[ids[i] as usize] - lse - ref_lp).abs());
+                    ct += (my_top == ref_top) as usize;
+                }
+                println!(
+                    "{name}: read in chunks, {} positions | mean |dlogprob| {:.4} max {:.3} | top-1 agree {ct}/{}",
+                    cd.len(), cd.iter().map(|&d| d as f64).sum::<f64>() / cd.len() as f64,
+                    cd.iter().cloned().fold(0.0, f32::max), cd.len()
+                );
+            }
             if !tdiffs.is_empty() {
                 println!(
                     "{name}: text targets (not image pads) {} | mean |dlogprob| {:.4} max {:.3} | top-1 agree {ttop1}/{}",

@@ -24,14 +24,17 @@ const SPLIT_BELOW: usize = 100;
 const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
-    "attn_prep_b", "attend_b", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
+    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "moe_up_mma2", "moe_down_mma2", "router_t", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8",
     "lb_scale", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
-const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "moe_up_few", "moe_down_few", "q4s_few",
+const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "attend_fa", "moe_up_few", "moe_down_few", "q4s_few",
                              "q4s_few16", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2"];
+
+/// Dynamic shared memory of attend_fa (kernels.cu).
+const FA_SMEM: u32 = 67328;
 
 pub struct Nvidia {
     gpu: Arc<Cuda>,
@@ -117,6 +120,7 @@ fn attn_prep_bytes(a: &AttnPrep) -> Vec<u8> {
     }
     b.extend_from_slice(&(a.ring as i32).to_ne_bytes());
     b.extend_from_slice(&(a.full as i32).to_ne_bytes());
+    b.extend_from_slice(&(a.kvb as i32).to_ne_bytes());
     for f in [C.qk_clip, C.rel_clip, C.log_alpha, C.log_floor] {
         b.extend_from_slice(&f.to_ne_bytes());
     }
@@ -171,6 +175,16 @@ fn segs_bytes(segs: &[Seg], tile: usize) -> (Vec<u8>, u32) {
     (b, total)
 }
 
+impl Nvidia {
+    /// After attention over rotated k/v caches (kvb < 16): rotate the outputs back and apply their gates.
+    fn kv_unrot(&self, out: Ptr, gatev: Ptr, outh: Ptr, kvb: usize, t: usize) -> crate::Result<()> {
+        if kvb >= 16 {
+            return Ok(());
+        }
+        self.go("kv_unrot", (24, t as u32, 1), 128, 0, Args::default().p(out).p(gatev).p(outh))
+    }
+}
+
 impl Ops for Nvidia {
     fn embed(&self, ids: Ptr, codes: Ptr, scale: Ptr, norm: Ptr, out: Ptr, t: usize) -> crate::Result<()> {
         self.go("embed", (t as u32, 1, 1), 256, 0, Args::default().p(ids).p(codes).p(scale).p(norm).p(out))
@@ -200,8 +214,13 @@ impl Ops for Nvidia {
         b.extend_from_slice(&z.to_ne_bytes());
         let rows = 256 / WARP as usize;
         let n = g.len() as u32;
-        self.go("gate_z", (div(64, rows), n, t as u32), 256, 0, Args::default().raw(b.clone()).i(t as i64))?;
         let h = C.hidden;
+        if t >= MMA_MIN && std::env::var_os("LOKAL_GATE_OLD").is_none() {
+            // a prompt: 64 tokens per block (kernels.cu gate_z_t, gate_out_t)
+            self.go("gate_z_mma", (1, n, div(t, 16)), 128, 0, Args::default().raw(b.clone()).i(t as i64))?;
+            return self.go("gate_out_t", (div(h, 64), n, div(t, 64)), 256, 0, Args::default().raw(b).i(t as i64));
+        }
+        self.go("gate_z", (div(64, rows), n, t as u32), 256, 0, Args::default().raw(b.clone()).i(t as i64))?;
         if t >= 4 && std::env::var_os("LOKAL_GATE_OLD").is_none() {
             return self.go("gate_out32", (div(h, 32), n, div(t, 8)), 256, 0, Args::default().raw(b).i(t as i64));
         }
@@ -246,11 +265,13 @@ impl Ops for Nvidia {
         let h = C.hidden;
         if t >= MMA_MIN {
             // the same segment table with blocks counted in 64-row tiles
+            // wide tiles of 128 rows (q4seg_mma2) unless LOKAL_DENSE_OLD
+            let wide = std::env::var_os("LOKAL_DENSE_OLD").is_none();
             let mut b2 = Vec::new();
             let mut total = 0u32;
             for i in 0..8 {
                 let sg = segs.get(i).copied().unwrap_or(Seg { codes: 0, scale: 0, x: 0, y: 0, n: 0 });
-                let blocks = div(sg.n, 64);
+                let blocks = div(sg.n, if wide { 128 } else { 64 });
                 total += blocks;
                 for v in [sg.codes, sg.scale, sg.x, sg.y] {
                     b2.extend_from_slice(&v.to_ne_bytes());
@@ -260,6 +281,9 @@ impl Ops for Nvidia {
             }
             b2.extend_from_slice(&(segs.len() as i32).to_ne_bytes());
             b2.extend_from_slice(&0i32.to_ne_bytes());
+            if wide {
+                return self.go("q4seg_mma2", (total, div(t, 64), 1), 256, 0, Args::default().raw(b2).i(t as i64));
+            }
             return self.go("q4seg_mma", (total, div(t, 64), 1), 128, 0, Args::default().raw(b2).i(t as i64));
         }
         self.go("q4seg", (total, div(t, 8), 1), 256, (if t == 1 { h * 2 } else { 8 * h * 2 }) as u32, Args::default().raw(b).i(t as i64).i(rpw as i64))
@@ -280,6 +304,10 @@ impl Ops for Nvidia {
         let rpw = if t == 1 { rows_per_warp(n) } else { 1 };
         let rows = rpw * 256 / WARP as usize;
         assert!(k % 32 == 0 && (group == 16 || group == 32));
+        if t >= MMA_MIN && group == 32 && mode == 0 && k % 64 == 0 && std::env::var_os("LOKAL_DENSE_OLD").is_none() {
+            return self.go("q4mm2", (div(n, 128), div(t, 64), 1), 256, 0,
+                Args::default().p(x).i(ldx as i64).p(codes).p(scale).i(n as i64).i(k as i64).p(y).i(ldy as i64).i(t as i64));
+        }
         if t >= MMA_MIN && group == 32 && mode == 0 && k % 64 == 0 {
             return self.go("q4mm", (div(n, 64), div(t, 64), 1), 128, 0,
                 Args::default().p(x).i(ldx as i64).p(codes).p(scale).i(n as i64).i(k as i64).p(y).i(ldy as i64).i(t as i64));
@@ -330,15 +358,22 @@ impl Ops for Nvidia {
     }
 
     fn attend(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, pos: Ptr,
-              ring: usize, sliding: bool, out: Ptr, t: usize) -> crate::Result<()> {
-        if t >= MMA_MIN {
-            return self.go("attend_tile", (24, div(t, 16), 1), 256, 36 * 1024,
+              ring: usize, sliding: bool, out: Ptr, t: usize, kvb: usize) -> crate::Result<()> {
+        if t >= MMA_MIN && std::env::var_os("LOKAL_ATTN_TILE").is_none() {
+            // tensor cores (kernels.cu attend_fa: 64 tokens of one kv head per block, 12 warps)
+            self.go("attend_fa", (8, div(t, 64), 1), 384, FA_SMEM,
                 Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(pos).i(ring as i64)
-                    .i(sliding as i64).p(out).i(t as i64));
+                    .i(sliding as i64).p(out).i(t as i64).i(kvb as i64))?;
+        } else if t >= MMA_MIN {
+            self.go("attend_tile", (24, div(t, 16), 1), 256, 36 * 1024,
+                Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(pos).i(ring as i64)
+                    .i(sliding as i64).p(out).i(t as i64).i(kvb as i64))?;
+        } else {
+            self.go("attend", (24, t as u32, 1), 1024, 0,
+                    Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(pos).i(ring as i64)
+                        .i(sliding as i64).p(out).i(kvb as i64))?;
         }
-        self.go("attend", (24, t as u32, 1), 1024, 0,
-                Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(pos).i(ring as i64)
-                    .i(sliding as i64).p(out))
+        self.kv_unrot(out, gatev, 0, kvb, t)
     }
 
     fn gate_mul(&self, o: Ptr, g: Ptr, n: usize) -> crate::Result<()> {
@@ -350,6 +385,10 @@ impl Ops for Nvidia {
     }
 
     fn router(&self, x: Ptr, rw: Ptr, n: usize, scores: Ptr, t: usize) -> crate::Result<()> {
+        if t >= MMA_MIN && std::env::var_os("LOKAL_ROUTER_OLD").is_none() {
+            return self.go("router_t", (div(n, 64), div(t, 64), 1), 256, 0,
+                           Args::default().p(x).p(rw).i(n as i64).p(scores).i(t as i64));
+        }
         self.go("router", (n as u32, t as u32, 1), 256, 0, Args::default().p(x).p(rw).i(n as i64).p(scores))
     }
 
@@ -386,6 +425,12 @@ impl Ops for Nvidia {
             self.go("moe_up_mma16", (div(c.inter, 32), n as u32, 1), 128, 0,
                     Args::default().p(x).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(a))?;
             self.go("moe_down_mma16", (div(c.hidden, 64), n as u32, 1), 128, 0,
+                    Args::default().p(a).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))?;
+        } else if t >= MMA_MIN && std::env::var_os("LOKAL_MOE_OLD").is_none() {
+            // a prompt: wide tiles (kernels.cu moe_up_mma2 / moe_down_mma2)
+            self.go("moe_up_mma2", (div(c.inter, 64), n as u32, 1), 256, 0,
+                    Args::default().p(x).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(a))?;
+            self.go("moe_down_mma2", (div(c.hidden, 128), n as u32, 1), 256, 0,
                     Args::default().p(a).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))?;
         } else if t >= MMA_MIN {
             self.go("moe_up_mma", (div(c.inter, 32), n as u32, 1), 128, 0,
@@ -528,21 +573,24 @@ impl Ops for Nvidia {
 
     fn attn_prep_b(&self, a: &AttnPrep, slots: Ptr, posb: Ptr, kvs: usize, sts: usize, rows: usize) -> crate::Result<()> {
         self.go("attn_prep_b", (24 + 16, rows as u32, 1), 128, 0,
-                Args::default().raw(attn_prep_bytes(a)).p(slots).p(posb).i(kvs as i64).i(sts as i64))
+                Args::default().raw(attn_prep_bytes(a)).p(slots).p(posb).l(kvs as i64).i(sts as i64))
     }
 
     fn attend_b(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, slots: Ptr,
-                posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, rows: usize) -> crate::Result<()> {
+                posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, rows: usize, kvb: usize)
+                -> crate::Result<()> {
         // several conversations: one block per key/value head and row (LOKAL_ATTN_OLD=1: per query head)
         if rows >= 16 && std::env::var_os("LOKAL_ATTN_OLD").is_none() {
-            return self.go("attend_g", (8, rows as u32, 1), 256, 0,
-                           Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(slots).p(posb)
-                               .i(kvs as i64).i(ring as i64).i(sliding as i64).p(out).p(outh));
+            self.go("attend_g", (8, rows as u32, 1), 256, 0,
+                    Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(slots).p(posb)
+                        .l(kvs as i64).i(ring as i64).i(sliding as i64).p(out).p(outh).i(kvb as i64))?;
+        } else {
+            let threads = if rows <= 4 { 1024 } else { 256 };
+            self.go("attend_b", (24, rows as u32, 1), threads, 0,
+                    Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(slots).p(posb).l(kvs as i64)
+                        .i(ring as i64).i(sliding as i64).p(out).p(outh).i(kvb as i64))?;
         }
-        let threads = if rows <= 4 { 1024 } else { 256 };
-        self.go("attend_b", (24, rows as u32, 1), threads, 0,
-                Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(slots).p(posb).i(kvs as i64)
-                    .i(ring as i64).i(sliding as i64).p(out).p(outh))
+        self.kv_unrot(out, gatev, outh, kvb, rows)
     }
 
     fn sconv_b(&self, x: Ptr, w: Ptr, state: Ptr, slots: Ptr, sts: usize, out: Ptr, rows: usize, c: usize, round: bool,
