@@ -1246,25 +1246,40 @@ impl Ops for Nvidia {
         let none = Part::default();
         let (ni, tt) = (c.inter as i64, t as u32);
         if t <= 2 && std::env::var_os("LOKAL_P4LB_GROUPED").is_none() {
-            // one reply: each token's 8 experts straight from idx (moe_up / moe_down8 skip the low-rank picks)
+            // one reply: each token's 8 experts straight from idx (moe_up / moe_down8 skip the low-rank picks); the
+            // P experts on the side stream beside the low-rank ones (they touch other rows of a and ypair; L4 lb3
+            // one reply 62.6 -> 64.5 tok/s)
+            let par = std::env::var_os("LOKAL_MOE_PAR_OFF").is_none();
+            if par {
+                self.gpu.side_begin()?;
+            }
             self.moe_up(x, idx, np, p, none, a, t)?;
+            self.moe_down8(a, idx, np, p, none, ypair, t)?;
+            if par {
+                self.gpu.side_end()?;
+            }
             self.go("lb_v8", (div(2 * lb.r13 as usize, rows), 8, tt), 256, 0,
                     Args::default().p(x).p(idx).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbt).i(ldt as i64))?;
             self.go("lb_u13_8", (div(c.inter, rows), 8, tt), 256, 0,
                     Args::default().p(lbt).i(ldt as i64).p(idx).i(np as i64).raw(lb_bytes(lb)).i(ni).f(c.gate_cap)
                         .f(c.up_cap).p(a))?;
-            self.moe_down8(a, idx, np, p, none, ypair, t)?;
             self.go("lb_v8", (div(2 * lb.r2 as usize, rows), 8, tt), 256, 0,
                     Args::default().p(a).p(idx).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbt).i(ldt as i64))?;
             self.go("lb_u2_8", (div(c.hidden, rows), 8, tt), 256, 0,
                     Args::default().p(lbt).i(ldt as i64).p(idx).i(np as i64).raw(lb_bytes(lb)).p(ypair))?;
+            self.gpu.join_side()?;
             return Ok(false);
         }
         self.go("moe_sort", (1, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(offs).p(pairs))?;
         // a prompt's P experts on Humming: their bf16 down rows, read by the weighted sum (moe_sum_mix) at the end
         let mut ph = None;
-        // P experts over the P experts only (grid y = np): as moe_batch when writing several replies, else the
-        // grouped tensor-core kernels
+        // P experts over the P experts only (grid y = np): as moe_batch when writing several replies (up to 8: on the
+        // side stream beside the low-rank experts, LOKAL_MOE_PAR_OFF: after; L4 lb3 +0.7% at 4 and 8, -2.5% at 32
+        // where the experts already fill the memory bandwidth), else the grouped tensor-core kernels
+        let par = batch.is_some() && np > 0 && t <= 8 && std::env::var_os("LOKAL_MOE_PAR_OFF").is_none();
+        if par {
+            self.gpu.side_begin()?;
+        }
         if let Some((xh, ah)) = batch {
             if np > 0 {
                 let x16 = xh + (t * c.hidden * 2) as u64;
@@ -1274,6 +1289,9 @@ impl Ops for Nvidia {
                             .f(c.up_cap).p(ah))?;
                 self.go("moe_down_few", (div(c.hidden, 64), np as u32, 1), 128 * moe_kh(), self.few_smem[4],
                         Args::default().p(ah).p(offs).p(pairs).i(np as i64).part(p).part(none).i(ni).p(ypair))?;
+            }
+            if par {
+                self.gpu.side_end()?;
             }
         } else if let Some(yh) = (np > 0 && t >= MMA_MIN).then(|| self.moe_humming(x, 0, np, np, p, none, offs, pairs, a, 0, 0, t, idx))
             .transpose()?.flatten()
@@ -1359,6 +1377,7 @@ impl Ops for Nvidia {
             }
             self.go(ku2, (div(c.hidden, wu2), n as u32, z), 256, 0,
                     Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair))?;
+            self.gpu.join_side()?;
             return self.p3lb_sum(ph, ypair, idx, np, wt, y, t);
         }
         // (LOKAL_LB_TILE=1: tile_gemm for a prompt, LOKAL_LB_NARROW=1: its 64-row kernels instead of the 128-row ones)
@@ -1384,6 +1403,7 @@ impl Ops for Nvidia {
                 Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbt).i(ldt as i64))?;
         self.go(ku2, (div(c.hidden, nb), n as u32, 1), th, 0,
                 Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair))?;
+        self.gpu.join_side()?;
         self.p3lb_sum(ph, ypair, idx, np, wt, y, t)
     }
 

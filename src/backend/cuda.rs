@@ -23,6 +23,12 @@ pub struct Cuda {
     ordinal: i32,
     /// virtual memory: pages mapped into reserved ranges on demand (`page` 0: not supported)
     vmm: Mutex<Vmm>,
+    /// a second stream for work beside `stream` (fork and join events); `side_pending`: launches on it not yet
+    /// joined back
+    side: (sys::CUstream, sys::CUevent, sys::CUevent),
+    side_pending: std::sync::atomic::AtomicBool,
+    /// between `side_begin` and `side_end`: launches go to the side stream
+    on_side: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -145,7 +151,14 @@ impl Cuda {
             }
         }
         let vmm = Mutex::new(Vmm { page, ..Default::default() });
-        Ok(Self { ctx, stream, allocs: Mutex::new(Vec::new()), graphs: Mutex::new(Vec::new()), name, cc, prof, pdl, ordinal, vmm })
+        let side = unsafe {
+            let st = result::stream::create(result::stream::StreamKind::NonBlocking)?;
+            let ev = || result::event::create(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING);
+            (st, ev()?, ev()?)
+        };
+        Ok(Self { ctx, stream, allocs: Mutex::new(Vec::new()), graphs: Mutex::new(Vec::new()), name, cc, prof, pdl, ordinal, vmm,
+                  side, side_pending: std::sync::atomic::AtomicBool::new(false),
+                  on_side: std::sync::atomic::AtomicBool::new(false) })
     }
 
     fn page_prop(ordinal: i32) -> sys::CUmemAllocationProp {
@@ -283,10 +296,11 @@ impl Cuda {
     pub fn launch_with(&self, ks: &Kernels, k: &'static str, grid: (u32, u32, u32), block: u32, smem: u32, args: Args,
                        pdl: bool) -> crate::Result<()> {
         let mut ptrs: Vec<*mut c_void> = args.0.iter().map(|b| b.as_ptr() as *mut c_void).collect();
+        let st = if self.on_side.load(std::sync::atomic::Ordering::Relaxed) { self.side.0 } else { self.stream.cu_stream() };
         let ev = self.prof.as_ref().map(|_| unsafe {
             let a = result::event::create(sys::CUevent_flags::CU_EVENT_DEFAULT).unwrap();
             let b = result::event::create(sys::CUevent_flags::CU_EVENT_DEFAULT).unwrap();
-            result::event::record(a, self.stream.cu_stream()).unwrap();
+            result::event::record(a, st).unwrap();
             (a, b)
         });
         unsafe {
@@ -296,20 +310,47 @@ impl Cuda {
                 attr.value.programmaticStreamSerializationAllowed = 1;
                 let cfg = sys::CUlaunchConfig {
                     gridDimX: grid.0, gridDimY: grid.1, gridDimZ: grid.2, blockDimX: block, blockDimY: 1, blockDimZ: 1,
-                    sharedMemBytes: smem, hStream: self.stream.cu_stream(), attrs: &mut attr, numAttrs: 1,
+                    sharedMemBytes: smem, hStream: st, attrs: &mut attr, numAttrs: 1,
                 };
                 sys::cuLaunchKernelEx(&cfg, ks.0[k], ptrs.as_mut_ptr(), std::ptr::null_mut()).result()?;
             } else {
-                result::launch_kernel(ks.0[k], grid, (block, 1, 1), smem, self.stream.cu_stream(), &mut ptrs)?;
+                result::launch_kernel(ks.0[k], grid, (block, 1, 1), smem, st, &mut ptrs)?;
             }
         }
         if let (Some(p), Some((a, b))) = (&self.prof, ev) {
-            unsafe { result::event::record(b, self.stream.cu_stream())? };
+            unsafe { result::event::record(b, st)? };
             let mut m = p.lock().unwrap();
             m.pending.push((k, a, b));
             if m.pending.len() >= 4096 {
                 Self::drain(&mut m);
             }
+        }
+        Ok(())
+    }
+
+    /// Launches from here to `side_end` go to the side stream, after everything launched so far on the stream.
+    pub fn side_begin(&self) -> crate::Result<()> {
+        let (st, fork, _) = self.side;
+        unsafe {
+            result::event::record(fork, self.stream.cu_stream())?;
+            sys::cuStreamWaitEvent(st, fork, 0).result()?;
+        }
+        self.on_side.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Launches go to the stream again; `join_side` makes it wait for the side stream's.
+    pub fn side_end(&self) -> crate::Result<()> {
+        self.on_side.store(false, std::sync::atomic::Ordering::Relaxed);
+        unsafe { result::event::record(self.side.2, self.side.0)? };
+        self.side_pending.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The stream waits for the side stream's launches.
+    pub fn join_side(&self) -> crate::Result<()> {
+        if self.side_pending.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            unsafe { sys::cuStreamWaitEvent(self.stream.cu_stream(), self.side.2, 0).result()? };
         }
         Ok(())
     }
