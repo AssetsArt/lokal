@@ -84,6 +84,9 @@ pub trait Ops: Send + Sync {
     /// Frees those copies and makes no more (prompts then run on the backend's own kernels): when the caches need
     /// the memory. True when anything was given up.
     fn drop_copies(&self) -> crate::Result<bool> { Ok(false) }
+    /// Whether a prompt's dense outputs may stay in the backend's own form (bf16 views the prompt kernels read);
+    /// off for rows of several conversations, whose kernels read the f32 outputs.
+    fn dense_views(&self, _on: bool) {}
     fn embed(&self, ids: Ptr, codes: Ptr, scale: Ptr, norm: Ptr, out: Ptr, t: usize) -> crate::Result<()>;
     fn rms_w(&self, x: Ptr, w: Ptr, out: Ptr, t: usize, c: usize) -> crate::Result<()>;
     /// `norm` != 0 (m == 1): the output is RMS-normed with that weight and rounded to bf16.
@@ -164,15 +167,19 @@ pub trait Ops: Send + Sync {
 
     // Writing for several conversations at once: row t is one token of the conversation whose caches are
     // slot slots[t] (device ints) of the caches given, at position posb[t]. kvs / sts: one slot's size of the
-    // k/v caches (bf16 values) and of the convolution states (floats).
-    fn attn_prep_b(&self, a: &AttnPrep, slots: Ptr, posb: Ptr, kvs: usize, sts: usize, rows: usize) -> crate::Result<()>;
+    // k/v caches (bf16 values) and of the convolution states (floats). seg != 0: some conversations have several
+    // rows (a prompt read along with the replies); seg (device ints) holds nseg + 1 offsets into the row list that
+    // follows them, one segment per conversation with its rows in position order (the convolutions walk them).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_prep_b(&self, a: &AttnPrep, slots: Ptr, posb: Ptr, kvs: usize, sts: usize, rows: usize, seg: Ptr, nseg: usize)
+                   -> crate::Result<()>;
     fn attend_b(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, slots: Ptr,
                 posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, rows: usize, kvb: usize)
                 -> crate::Result<()>;
     /// sconv with static taps, one step per row.
     #[allow(clippy::too_many_arguments)]
     fn sconv_b(&self, x: Ptr, w: Ptr, state: Ptr, slots: Ptr, sts: usize, out: Ptr, rows: usize, c: usize, round: bool,
-               add: Ptr, wt: Ptr, fmt: u32) -> crate::Result<()>;
+               add: Ptr, wt: Ptr, fmt: u32, seg: Ptr, nseg: usize) -> crate::Result<()>;
 
     // The image encoder (vision.rs): t rows of one image (a CLS row, then its 20x20-pixel patches), f32 buffers
     // holding bf16 values; width 1024, 16 heads of 64. Its matrices run on q4mv (4-bit) and bmv (bf16).

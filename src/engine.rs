@@ -405,22 +405,46 @@ impl Engine {
         (grew, finish)
     }
 
-    /// Writes one token for each reply (their taken tokens) and samples the next ones.
+    /// Writes one token for each reply (their taken tokens) and samples the next ones. A reply still reading its
+    /// prompt gives its next prompt tokens: as many as the model takes in one step (`max_rows`, shared by the
+    /// prompts in order), else one.
     pub fn step(&mut self, qs: &mut [&mut Seq]) -> crate::Result<()> {
-        // a reply still reading its prompt gives its next prompt token
-        let tok = |q: &Seq| if q.ready() { q.next } else { q.pending[q.fed] };
-        let rows: Vec<(usize, u32, usize)> = qs.iter().map(|q| (q.slot, tok(q), self.slots[q.slot].ids.len())).collect();
+        let mut spare = self.model.max_rows().saturating_sub(qs.len());
+        let each = self.model.max_rows_each().max(1);
+        // rows: the prompts' earlier tokens first, then one row per reply (its logits row)
+        let mut extra: Vec<(usize, u32, usize)> = Vec::new();
+        let mut main: Vec<(usize, u32, usize)> = Vec::with_capacity(qs.len());
+        let mut feed: Vec<usize> = Vec::with_capacity(qs.len());
+        for q in qs.iter() {
+            let pos = self.slots[q.slot].ids.len();
+            if q.ready() {
+                main.push((q.slot, q.next, pos));
+                feed.push(0);
+                continue;
+            }
+            let k = (q.pending.len() - q.fed).min(1 + spare).min(each);
+            spare -= k - 1;
+            for j in 0..k - 1 {
+                extra.push((q.slot, q.pending[q.fed + j], pos + j));
+            }
+            main.push((q.slot, q.pending[q.fed + k - 1], pos + k - 1));
+            feed.push(k);
+        }
+        let n_out = main.len();
+        let rows: Vec<(usize, u32, usize)> = extra.into_iter().chain(main).collect();
         let busy: Vec<usize> = rows.iter().map(|r| r.0).collect();
-        self.with_room(&busy, |e| e.model.step(&rows))?;
-        for q in qs.iter_mut() {
-            let t = tok(q);
-            self.slots[q.slot].ids.push(t);
-            if !q.ready() {
-                q.fed += 1;
-                if q.ready() {
-                    q.stats.prefill_s = q.t0.elapsed().as_secs_f64();
-                    q.started = Instant::now();
-                }
+        self.with_room(&busy, |e| e.model.step_rows(&rows, n_out))?;
+        for (q, &k) in qs.iter_mut().zip(&feed) {
+            if k == 0 {
+                self.slots[q.slot].ids.push(q.next);
+                continue;
+            }
+            let ids = &q.pending[q.fed..q.fed + k];
+            self.slots[q.slot].ids.extend_from_slice(ids);
+            q.fed += k;
+            if q.ready() {
+                q.stats.prefill_s = q.t0.elapsed().as_secs_f64();
+                q.started = Instant::now();
             }
         }
         let greedy = if qs.iter().any(|q| q.ready() && q.params.temperature <= 0.0) { self.model.argmax(qs.len())? } else { Vec::new() };

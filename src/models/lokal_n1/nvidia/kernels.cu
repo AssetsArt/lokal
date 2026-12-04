@@ -964,14 +964,39 @@ extern "C" __global__ void attn_prep(AttnPrep A, int T) { pdl_start();
 // Writing for several conversations at once (one token per row): attn_prep for row t = blockIdx.y of the
 // conversation in cache slot slots[t] at position posb[t]; its k/v caches at A.kc / A.vc + slots[t] * kvs and
 // its convolution states at A.ck / A.cv + slots[t] * sts. grid (NH + 2 * NKV, rows), block HD.
-extern "C" __global__ void attn_prep_b(AttnPrep A, const int* slots, const int* posb, long kvs, int sts) { pdl_start();
+// seg != 0: a conversation may have several rows (a prompt read along with the replies): seg[0..nseg] are offsets
+// into the row list seg[nseg + 1..], one segment per conversation with its rows in position order; the k/v blocks
+// (blockIdx.y = segment) run the convolution over their segment's rows in order. grid (NH + 2 * NKV, max(T, nseg)).
+__device__ __forceinline__ void kv_conv_row(const AttnPrep& A, int isv, int h, int d, int c, int t, int pos,
+                                            float* p, float* red, float* hs, u8* cache, int kvb) {
+    const int C = NKV * HD;
+    const float* x = isv ? A.vraw : A.kraw;
+    const bf16* w = isv ? A.vw : A.kw;
+    const float* dyn = isv ? A.vdyn : A.kdyn;
+    float xc = x[(long)t * C + c];
+    float y;
+    if (dyn) {
+        const float* dd = dyn + (long)t * NKV * 4 + h * 4;
+        y = xc * (bf(w[c]) + dd[0]) + p[2] * (bf(w[C + c]) + dd[1]) + p[1] * (bf(w[2 * C + c]) + dd[2]) +
+            p[0] * (bf(w[3 * C + c]) + dd[3]);
+    } else {
+        y = p[0] * bf(w[c * 4]) + p[1] * bf(w[c * 4 + 1]) + p[2] * bf(w[c * 4 + 2]) + xc * bf(w[c * 4 + 3]);
+    }
+    float o = (y + xc) * (dyn ? rsqrtf(9.f) : rsqrtf(5.f));
+    float ss = block_sum(o * o, red);
+    float f = isv ? rsqrtf(ss / HD + EPS) : fminf(A.qclip / (sqrtf(ss) + 1e-6f), 1.f);
+    kv_put(cache + ((long)(pos % A.ring) * NKV + h) * kv_rb(kvb), o * f, d, kvb, hs, red);
+    p[0] = p[1]; p[1] = p[2]; p[2] = xc;
+}
+extern "C" __global__ void attn_prep_b(AttnPrep A, const int* slots, const int* posb, long kvs, int sts,
+                                       const int* seg, int nseg, int T) { pdl_start();
     __shared__ float red[32];
     __shared__ float hs[HD];
     int b = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
-    int pos = posb[t];
-    long sl = slots[t];
     int kvb = A.full ? A.kvb : 16;
     if (b < NH) {
+        if (seg && t >= T) return;
+        int pos = posb[t];
         int h = b;
         float ls = 1.f;
         if (A.full) ls = 1.f + A.log_alpha * logf(fmaxf((float)(pos + 1) / A.log_floor, 1.f));
@@ -987,50 +1012,57 @@ extern "C" __global__ void attn_prep_b(AttnPrep A, const int* slots, const int* 
     int isv = (b - NH) / NKV, h = (b - NH) % NKV;
     int c = h * HD + d;
     const int C = NKV * HD;
-    const float* x = isv ? A.vraw : A.kraw;
-    const bf16* w = isv ? A.vw : A.kw;
-    const float* dyn = isv ? A.vdyn : A.kdyn;
+    int r0 = t, r1 = t + 1;
+    const int* rl = nullptr;
+    if (seg) {
+        if (t >= nseg) return;
+        r0 = seg[t]; r1 = seg[t + 1]; rl = seg + nseg + 1;
+    }
+    long sl = slots[rl ? rl[r0] : t];
     float* st = (isv ? A.cv : A.ck) + sl * sts;
     u8* cache = (isv ? A.vc : A.kc) + sl * kvs;
-    float p0 = st[c], p1 = st[C + c], p2 = st[2 * C + c];
-    float xc = x[(long)t * C + c];
-    float y;
-    if (dyn) {
-        const float* dd = dyn + (long)t * NKV * 4 + h * 4;
-        y = xc * (bf(w[c]) + dd[0]) + p2 * (bf(w[C + c]) + dd[1]) + p1 * (bf(w[2 * C + c]) + dd[2]) +
-            p0 * (bf(w[3 * C + c]) + dd[3]);
-    } else {
-        y = p0 * bf(w[c * 4]) + p1 * bf(w[c * 4 + 1]) + p2 * bf(w[c * 4 + 2]) + xc * bf(w[c * 4 + 3]);
+    float p[3] = {st[c], st[C + c], st[2 * C + c]};
+    for (int i = r0; i < r1; i++) {
+        int row = rl ? rl[i] : i;
+        kv_conv_row(A, isv, h, d, c, row, posb[row], p, red, hs, cache, kvb);
     }
-    float o = (y + xc) * (dyn ? rsqrtf(9.f) : rsqrtf(5.f));
-    float ss = block_sum(o * o, red);
-    float f = isv ? rsqrtf(ss / HD + EPS) : fminf(A.qclip / (sqrtf(ss) + 1e-6f), 1.f);
-    kv_put(cache + ((long)(pos % A.ring) * NKV + h) * kv_rb(kvb), o * f, d, kvb, hs, red);
-    st[c] = p1; st[C + c] = p2; st[2 * C + c] = xc;
+    st[c] = p[0]; st[C + c] = p[1]; st[2 * C + c] = p[2];
 }
 
 // sconv (static taps) for several conversations at once: row t's state at state + slots[t] * sts.
-// grid (ceil(C/128), rows), block 128.
+// grid (ceil(C/128), rows), block 128. seg != 0 (as attn_prep_b): blockIdx.y is a segment, its rows in order;
+// grid (ceil(C/128), nseg).
 extern "C" __global__ void sconv_b(const float* x, const bf16* w, float* state, const int* slots, int sts, void* out,
-                                   int C, int out_mode, const void* add, const float* wt, int fmt) { pdl_start();
+                                   int C, int out_mode, const void* add, const float* wt, int fmt,
+                                   const int* seg, int nseg) { pdl_start();
     int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (c >= C) return;
-    float* st = state + (long)slots[t] * sts;
-    float p0 = st[c], p1 = st[C + c], p2 = st[2 * C + c];
-    float xc;
-    if (wt) {
-        float acc = 0.f;
-#pragma unroll
-        for (int k = 0; k < 8; k++) acc += x[((long)t * 8 + k) * C + c] * wt[t * 8 + k];
-        xc = rbf(acc);
-    } else {
-        xc = x[(long)t * C + c];
+    int r0 = t, r1 = t + 1;
+    const int* rl = nullptr;
+    if (seg) {
+        if (t >= nseg) return;
+        r0 = seg[t]; r1 = seg[t + 1]; rl = seg + nseg + 1;
     }
-    float y = p0 * bf(w[c * 4]) + p1 * bf(w[c * 4 + 1]) + p2 * bf(w[c * 4 + 2]) + xc * bf(w[c * 4 + 3]);
-    float o = (y + xc) * rsqrtf(5.f);
-    if (add) o = sv(add, !(fmt & 1), (long)t * C + c) + rbf(o);
-    sv_put(out, fmt & 2, (long)t * C + c, out_mode ? rbf(o) : o);
-    st[c] = p1; st[C + c] = p2; st[2 * C + c] = xc;
+    float* st = state + (long)slots[rl ? rl[r0] : t] * sts;
+    float p0 = st[c], p1 = st[C + c], p2 = st[2 * C + c];
+    for (int i = r0; i < r1; i++) {
+        int row = rl ? rl[i] : i;
+        float xc;
+        if (wt) {
+            float acc = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; k++) acc += x[((long)row * 8 + k) * C + c] * wt[row * 8 + k];
+            xc = rbf(acc);
+        } else {
+            xc = x[(long)row * C + c];
+        }
+        float y = p0 * bf(w[c * 4]) + p1 * bf(w[c * 4 + 1]) + p2 * bf(w[c * 4 + 2]) + xc * bf(w[c * 4 + 3]);
+        float o = (y + xc) * rsqrtf(5.f);
+        if (add) o = sv(add, !(fmt & 1), (long)row * C + c) + rbf(o);
+        sv_put(out, fmt & 2, (long)row * C + c, out_mode ? rbf(o) : o);
+        p0 = p1; p1 = p2; p2 = xc;
+    }
+    st[c] = p0; st[C + c] = p1; st[2 * C + c] = p2;
 }
 
 // ---------------------------------------------------------------------------

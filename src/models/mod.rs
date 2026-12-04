@@ -30,6 +30,19 @@ pub trait Model: Send {
     }
     /// One token for each of several conversations, `(slot, token, position)`; their logits become rows 0...
     fn step(&mut self, rows: &[(usize, u32, usize)]) -> crate::Result<()>;
+    /// Most rows `step_rows` takes (0: one row per conversation only), and most rows of one conversation.
+    fn max_rows(&self) -> usize { 0 }
+    fn max_rows_each(&self) -> usize { 1 }
+    /// As `step`, where a conversation may have several rows (a prompt read along with the replies): the last
+    /// `n_out` rows are one per conversation (each its last position), the rows before them earlier positions of
+    /// the same conversations, each conversation's rows in position order. Logits of the last n_out rows become
+    /// rows 0..n_out.
+    fn step_rows(&mut self, rows: &[(usize, u32, usize)], n_out: usize) -> crate::Result<()> {
+        if rows.len() != n_out {
+            return Err("this model writes one row per conversation".into());
+        }
+        self.step(rows)
+    }
     /// One row of logits.
     fn logits(&self, row: usize) -> crate::Result<Vec<f32>>;
     /// The largest logit's index of rows 0..rows.

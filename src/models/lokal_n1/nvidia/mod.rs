@@ -84,6 +84,8 @@ pub struct Nvidia {
     hum_off: std::sync::atomic::AtomicBool,
     /// the copies above were given up for cache memory (Ops::drop_copies): none are made again
     copies_off: std::sync::atomic::AtomicBool,
+    /// dense outputs as f32 only (no Humming bf16 views): rows of several conversations (ops.rs dense_views)
+    views_off: std::sync::atomic::AtomicBool,
     /// dense matrices sharing an input, concatenated in Humming's layout (codes, scales, padded rows), by their codes
     hum_d: std::sync::Mutex<std::collections::HashMap<Vec<Ptr>, (Ptr, Ptr, usize)>>,
     /// bf16 outputs of the last prompt's dense matrices on Humming (grow-only buffer)
@@ -119,6 +121,7 @@ impl Nvidia {
                   hum_w: std::sync::Mutex::new(std::collections::HashMap::new()),
                   hum_off: std::sync::atomic::AtomicBool::new(false),
                   copies_off: std::sync::atomic::AtomicBool::new(false),
+                  views_off: std::sync::atomic::AtomicBool::new(false),
                   hum_d: std::sync::Mutex::new(std::collections::HashMap::new()),
                   hum_out: std::sync::Mutex::new((0, 0)),
                   hum_out2: std::sync::Mutex::new((0, 0)),
@@ -474,6 +477,7 @@ impl Nvidia {
         use crate::backend::Device;
         let Some(h) = self.hum.as_ref() else { return Ok(None) };
         if self.hum_off.load(std::sync::atomic::Ordering::Relaxed) || std::env::var_os("LOKAL_HUMMING_OFF").is_some()
+            || self.views_off.load(std::sync::atomic::Ordering::Relaxed)
             || std::env::var_os("LOKAL_HUMMING_DENSE_OFF").is_some() || std::env::var_os("LOKAL_ATTN_FA1").is_some()
             || std::env::var_os("LOKAL_ATTN_TILE").is_some() {
             return Ok(None);
@@ -541,6 +545,7 @@ impl Nvidia {
         use crate::backend::Device;
         let Some(h) = self.hum.as_ref() else { return Ok(false) };
         if self.hum_off.load(std::sync::atomic::Ordering::Relaxed) || std::env::var_os("LOKAL_HUMMING_OFF").is_some()
+            || self.views_off.load(std::sync::atomic::Ordering::Relaxed)
             || std::env::var_os("LOKAL_HUMMING_DENSE_OFF").is_some() {
             return Ok(false);
         }
@@ -688,6 +693,13 @@ impl Nvidia {
 }
 
 impl Ops for Nvidia {
+    fn dense_views(&self, on: bool) {
+        self.views_off.store(!on, std::sync::atomic::Ordering::Relaxed);
+        if !on {
+            self.hview.lock().unwrap().clear();
+        }
+    }
+
     fn hint_keys(&self, keys: usize) {
         self.keys.store(keys, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1430,9 +1442,12 @@ impl Ops for Nvidia {
                 Args::default().p(ah).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))
     }
 
-    fn attn_prep_b(&self, a: &AttnPrep, slots: Ptr, posb: Ptr, kvs: usize, sts: usize, rows: usize) -> crate::Result<()> {
-        self.go("attn_prep_b", (24 + 16, rows as u32, 1), 128, 0,
-                Args::default().raw(attn_prep_bytes(a)).p(slots).p(posb).l(kvs as i64).i(sts as i64))
+    fn attn_prep_b(&self, a: &AttnPrep, slots: Ptr, posb: Ptr, kvs: usize, sts: usize, rows: usize, seg: Ptr, nseg: usize)
+                   -> crate::Result<()> {
+        let y = if seg != 0 { rows.max(nseg) } else { rows };
+        self.go("attn_prep_b", (24 + 16, y as u32, 1), 128, 0,
+                Args::default().raw(attn_prep_bytes(a)).p(slots).p(posb).l(kvs as i64).i(sts as i64).p(seg).i(nseg as i64)
+                    .i(rows as i64))
     }
 
     fn attend_b(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, slots: Ptr,
@@ -1456,9 +1471,11 @@ impl Ops for Nvidia {
     }
 
     fn sconv_b(&self, x: Ptr, w: Ptr, state: Ptr, slots: Ptr, sts: usize, out: Ptr, rows: usize, c: usize, round: bool,
-               add: Ptr, wt: Ptr, fmt: u32) -> crate::Result<()> {
-        self.go("sconv_b", (div(c, 128), rows as u32, 1), 128, 0,
-                Args::default().p(x).p(w).p(state).p(slots).i(sts as i64).p(out).i(c as i64).i(round as i64).p(add).p(wt).i(fmt as i64))
+               add: Ptr, wt: Ptr, fmt: u32, seg: Ptr, nseg: usize) -> crate::Result<()> {
+        let y = if seg != 0 { nseg } else { rows };
+        self.go("sconv_b", (div(c, 128), y as u32, 1), 128, 0,
+                Args::default().p(x).p(w).p(state).p(slots).i(sts as i64).p(out).i(c as i64).i(round as i64).p(add).p(wt).i(fmt as i64)
+                    .p(seg).i(nseg as i64))
     }
 
     fn layer_norm(&self, x: Ptr, w: Ptr, b: Ptr, out: Ptr, t: usize, c: usize, eps: f32) -> crate::Result<()> {

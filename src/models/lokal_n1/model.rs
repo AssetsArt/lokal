@@ -175,11 +175,14 @@ const FEW_MIN: usize = 4;
 const H_STATE: usize = 3 * H;
 
 /// Whose tokens a forward pass runs: t tokens of the conversation in one slot (prompt reading, at s.pos), or
-/// one token for each of t conversations (writing; slots in s.slotb, positions in s.posb).
+/// one token for each of t conversations (writing; slots in s.slotb, positions in s.posb), or (Multi(n)) rows
+/// of n conversations where some have several (prompts read along with the replies; segments in s.seg, the
+/// last n rows one per conversation, whose logits are made).
 #[derive(Clone, Copy)]
 enum Rows {
     Seq(usize),
     Batch,
+    Multi(usize),
 }
 
 struct Scratch {
@@ -194,6 +197,8 @@ struct Scratch {
     hh: Ptr,
     slotb: Ptr,
     posb: Ptr,
+    /// Multi rows: the conversations' segments (ops.rs attn_prep_b)
+    seg: Ptr,
     h: [Ptr; 2],
     pre_h: Ptr,
     pass_h: [Ptr; 2],
@@ -598,8 +603,9 @@ impl Model {
             xh: f(slots * H)?,
             ah: f(slots * 4 * C.inter)?,
             hh: f(slots * 3 * H)?,
-            slotb: f(slots)?,
-            posb: f(slots)?,
+            slotb: f(t)?,
+            posb: f(t)?,
+            seg: f(t + slots + 1)?,
             h: [f(t * H)?, f(t * H)?],
             pre_h: f(t * H)?,
             pass_h: [f(t * H)?, f(t * H)?],
@@ -837,7 +843,11 @@ impl Model {
         // the slot's caches (Seq), or every slot's from their bases (Batch)
         let mut sc = match rows {
             Rows::Seq(slot) => c.slot(slot),
-            Rows::Batch => c.slot(0),
+            Rows::Batch | Rows::Multi(_) => c.slot(0),
+        };
+        let (segs_b, nseg) = match rows {
+            Rows::Multi(n) => (s.seg, n),
+            _ => (0, 0),
         };
         // a long prompt chunk of a sliding layer: the shared prompt ring (prefill copies the window in and out)
         let ring = if matches!(rows, Rows::Seq(_)) && t > SEQ_DIRECT && c.pring > 0 {
@@ -858,8 +868,8 @@ impl Model {
                 g.attend(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, sc.kc, sc.vc, s.pos, ring, ly.sliding, s.att, t,
                          c.kvb)?;
             }
-            Rows::Batch => {
-                g.attn_prep_b(&ap, s.slotb, s.posb, c.kvs(), KV_STATE, t)?;
+            Rows::Batch | Rows::Multi(_) => {
+                g.attn_prep_b(&ap, s.slotb, s.posb, c.kvs(), KV_STATE, t, segs_b, nseg)?;
                 g.attend_b(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, sc.kc, sc.vc, s.slotb, s.posb, c.kvs(), c.ring,
                            ly.sliding, s.att, if few { atth } else { 0 }, t, c.kvb)?;
             }
@@ -869,7 +879,7 @@ impl Model {
         let conv = |x: Ptr, w: Ptr, state: Ptr, out: Ptr, round: bool, add: Ptr, wt: Ptr, fmt: u32| -> crate::Result<()> {
             match rows {
                 Rows::Seq(_) => g.sconv(x, w, 0, state, out, t, H, round, add, wt, fmt),
-                Rows::Batch => g.sconv_b(x, w, state, s.slotb, H_STATE, out, t, H, round, add, wt, fmt),
+                Rows::Batch | Rows::Multi(_) => g.sconv_b(x, w, state, s.slotb, H_STATE, out, t, H, round, add, wt, fmt, segs_b, nseg),
             }
         };
         if few && ly.wo.group == 32 {
@@ -994,6 +1004,7 @@ impl Model {
         let (skip, n_out) = match rows {
             Rows::Seq(_) => (t - 1, 1),
             Rows::Batch => (0, t),
+            Rows::Multi(n) => (t - n, n),
         };
         let first = |p: Ptr| p + (skip * H * 2) as u64;
         let mut stack: Vec<Ptr> = blocks.iter().map(|&b| first(b)).collect();
@@ -1147,6 +1158,67 @@ impl crate::models::Model for Model {
                 self.dev.replay(gid)
             }
         }
+    }
+
+    fn max_rows(&self) -> usize {
+        // a step with prompts read along: at most this many rows (LOKAL_JOIN_ROWS, 0 = one row per conversation)
+        let cap = std::env::var("LOKAL_JOIN_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(512usize);
+        cap.min(self.chunk.max(self.slots))
+    }
+
+    // a sliding layer's ring keeps WIN + SEQ_DIRECT positions: rows of one conversation written in one step may
+    // not overwrite keys its earlier rows still see
+    fn max_rows_each(&self) -> usize { SEQ_DIRECT }
+
+    fn step_rows(&mut self, rows: &[(usize, u32, usize)], n_out: usize) -> crate::Result<()> {
+        let n = rows.len();
+        if n == n_out {
+            return self.step(rows);
+        }
+        if n_out == 0 || n > self.max_rows().max(n_out) {
+            return Err(format!("step_rows: {n} rows for {n_out} conversations").into());
+        }
+        // segments: per conversation (the last n_out rows, in order) its rows in position order
+        let outs = &rows[n - n_out..];
+        let mut seg: Vec<Vec<usize>> = vec![Vec::new(); n_out];
+        for (i, r) in rows.iter().enumerate() {
+            let k = outs.iter().position(|o| o.0 == r.0).ok_or("step_rows: a row of no conversation")?;
+            if let Some(&prev) = seg[k].last() {
+                if rows[prev].2 + 1 != r.2 {
+                    return Err("step_rows: a conversation's rows are not in position order".into());
+                }
+            }
+            seg[k].push(i);
+        }
+        if seg.iter().any(|v| v.len() > SEQ_DIRECT) {
+            return Err(format!("step_rows: more than {SEQ_DIRECT} rows of one conversation").into());
+        }
+        if seg.iter().zip(0..n_out).any(|(v, k)| v.last() != Some(&(n - n_out + k))) {
+            return Err("step_rows: conversations repeated among the last rows".into());
+        }
+        if let Some(r) = rows.iter().find(|r| r.2 + 1 > self.max_ctx) {
+            return Err(format!("context full: {} tokens", r.2).into());
+        }
+        for o in outs {
+            self.ensure(o.0, o.2 + 1)?;
+        }
+        let mut sv: Vec<usize> = Vec::with_capacity(n + n_out + 1);
+        let mut off = 0;
+        for v in &seg {
+            sv.push(off);
+            off += v.len();
+        }
+        sv.push(off);
+        sv.extend(seg.iter().flatten());
+        self.write_ints(self.s.ids, &rows.iter().map(|r| r.1 as usize).collect::<Vec<_>>())?;
+        self.write_ints(self.s.slotb, &rows.iter().map(|r| r.0).collect::<Vec<_>>())?;
+        self.write_ints(self.s.posb, &rows.iter().map(|r| r.2).collect::<Vec<_>>())?;
+        self.write_ints(self.s.seg, &sv)?;
+        // not recorded: the mix of rows changes from step to step
+        self.ops.dense_views(false);
+        let r = self.forward_t(n, Rows::Multi(n_out), &[]);
+        self.ops.dense_views(true);
+        r
     }
 
     fn logits(&self, row: usize) -> crate::Result<Vec<f32>> {
