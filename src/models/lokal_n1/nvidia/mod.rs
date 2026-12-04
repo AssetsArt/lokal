@@ -41,7 +41,7 @@ const SPLIT_BELOW: usize = 100;
 const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
-    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "gate_z_mma8", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "gate_rms", "sink_lg", "mix_w", "widen", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4", "router_b", "gate_outb", "lb_v2_mx", "lb_v_mx_s", "lb_v2_mx_s", "lb_u13_mx2_s", "lb_u2_mx2_s", "lb_v_mx_m", "lb_v2_mx_m", "lb_u13_mx2_m", "lb_u2_mx2_m",
+    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "gate_z_mma8", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "sconv_ws", "conv_state_ws", "gate_rms", "sink_lg", "mix_w", "widen", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4", "router_b", "gate_outb", "lb_v2_mx", "lb_v_mx_s", "lb_v2_mx_s", "lb_u13_mx2_s", "lb_u2_mx2_s", "lb_v_mx_m", "lb_v2_mx_m", "lb_u13_mx2_m", "lb_u2_mx2_m",
     "lb_v_swf1", "lb_v2_swf1", "lb_v_sw1", "lb_v2_sw1", "lb_u13_sw1", "lb_u2_sw1", "lb_v_sw2", "lb_v2_sw2", "lb_u13_sw2", "lb_u2_sw2", "lb_v_sw4", "lb_v2_sw4", "lb_u13_sw4", "lb_u2_sw4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8", "lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16",
@@ -86,6 +86,8 @@ pub struct Nvidia {
     copies_off: std::sync::atomic::AtomicBool,
     /// dense outputs as f32 only (no Humming bf16 views): rows of several conversations (ops.rs dense_views)
     views_off: std::sync::atomic::AtomicBool,
+    /// a prompt's experts summed later, in the convolution that reads them (y, bf16 rows yh, wt, tokens): sconv_ws
+    wsum: std::sync::Mutex<Option<(Ptr, Ptr, Ptr, usize)>>,
     /// dense matrices sharing an input, concatenated in Humming's layout (codes, scales, padded rows), by their codes
     hum_d: std::sync::Mutex<std::collections::HashMap<Vec<Ptr>, (Ptr, Ptr, usize)>>,
     /// bf16 outputs of the last prompt's dense matrices on Humming (grow-only buffer)
@@ -122,6 +124,7 @@ impl Nvidia {
                   hum_off: std::sync::atomic::AtomicBool::new(false),
                   copies_off: std::sync::atomic::AtomicBool::new(false),
                   views_off: std::sync::atomic::AtomicBool::new(false),
+                  wsum: std::sync::Mutex::new(None),
                   hum_d: std::sync::Mutex::new(std::collections::HashMap::new()),
                   hum_out: std::sync::Mutex::new((0, 0)),
                   hum_out2: std::sync::Mutex::new((0, 0)),
@@ -945,6 +948,17 @@ impl Ops for Nvidia {
 
     fn sconv(&self, x: Ptr, w: Ptr, dyn_: Ptr, state: Ptr, out: Ptr, t: usize, c: usize, round: bool, add: Ptr,
              wt: Ptr, fmt: u32) -> crate::Result<()> {
+        let pending = self.wsum.lock().unwrap().take();
+        if let Some((py, yh, pwt, pt)) = pending {
+            if py == x && pt == t && wt == 0 && dyn_ == 0 && c == C.hidden {
+                self.go("sconv_ws", (div(c, 128), div(t, 32), 1), 128, 0,
+                        Args::default().p(yh).p(pwt).p(w).p(state).p(out).i(t as i64).i(c as i64).i(round as i64).p(add).i(fmt as i64))?;
+                return self.go("conv_state_ws", (div(c, 128), 1, 1), 128, 0,
+                               Args::default().p(yh).p(pwt).p(state).i(t as i64).i(c as i64));
+            }
+            // not the convolution it was meant for: sum now
+            self.go("moe_sum_h", (pt as u32, 1, 1), (C.hidden / 8) as u32, 0, Args::default().p(yh).p(pwt).p(py))?;
+        }
         if t >= MMA_MIN && wt != 0 && c == C.hidden {
             // a prompt's experts (y8 [t, 8, H]): their weighted sum first (in parallel), then as below
             let y = self.stage(t * c * 4)?;
@@ -1335,7 +1349,12 @@ impl Ops for Nvidia {
             if let Some(yh) = ph.filter(|_| ku2 == "lb_u2_mx2" && std::env::var_os("LOKAL_LB_YH_OFF").is_none()) {
                 self.go("lb_u2_mx2h", (div(c.hidden, wu2), n as u32, z), 256, 0,
                         Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(yh))?;
-                self.go("moe_sum_h", (t as u32, 1, 1), (c.hidden / 8) as u32, 0, Args::default().p(yh).p(wt).p(y))?;
+                if self.views_off.load(std::sync::atomic::Ordering::Relaxed) || std::env::var_os("LOKAL_WSUM_OFF").is_some() {
+                    self.go("moe_sum_h", (t as u32, 1, 1), (c.hidden / 8) as u32, 0, Args::default().p(yh).p(wt).p(y))?;
+                } else {
+                    // the sum happens in the convolution that reads y next (sconv -> sconv_ws)
+                    *self.wsum.lock().unwrap() = Some((y, yh, wt, t));
+                }
                 return Ok(true);
             }
             self.go(ku2, (div(c.hidden, wu2), n as u32, z), 256, 0,

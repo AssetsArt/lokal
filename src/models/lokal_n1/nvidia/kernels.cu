@@ -1109,6 +1109,48 @@ extern "C" __global__ void sconv_par(const float* x, const bf16* w, const float*
     sv_put(out, fmt & 2, (long)t * C + c, out_mode ? rbf(o) : o);
 }
 
+// sconv_par (static taps) whose input is the experts' weighted sum, made here: x[t] = bf16(sum_k yh[8t + k] wt[8t + k])
+// (moe_sum_h's sums in its order) from bf16 rows yh [8T, C]; each thread a channel and 32 tokens (3 before them again).
+// grid (ceil(C/128), ceil(T/32)), block 128.
+__device__ __forceinline__ float wsum_in(const bf16* yh, const float* wt, int t, int c, int C) {
+    float acc = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; k++) acc += bf(yh[((long)t * 8 + k) * C + c]) * wt[t * 8 + k];
+    return rbf(acc);
+}
+extern "C" __global__ void sconv_ws(const bf16* yh, const float* wt, const bf16* w, const float* state, void* out,
+                                    int T, int C, int out_mode, const void* add, int fmt) { pdl_start();
+    int c = blockIdx.x * blockDim.x + threadIdx.x, t0 = blockIdx.y * 32;
+    if (c >= C) return;
+    float pv[3];
+#pragma unroll
+    for (int j = 0; j < 3; j++) {
+        int u = t0 - 3 + j;
+        pv[j] = u >= 0 ? wsum_in(yh, wt, u, c, C) : state[(3 + u) * C + c];
+    }
+    float p0 = pv[0], p1 = pv[1], p2 = pv[2];
+    float w0 = bf(w[c * 4]), w1 = bf(w[c * 4 + 1]), w2 = bf(w[c * 4 + 2]), w3 = bf(w[c * 4 + 3]);
+    for (int t = t0; t < min(t0 + 32, T); t++) {
+        float xc = wsum_in(yh, wt, t, c, C);
+        float y = p0 * w0 + p1 * w1 + p2 * w2 + xc * w3;
+        float o = (y + xc) * rsqrtf(5.f);
+        if (add) o = sv(add, !(fmt & 1), (long)t * C + c) + rbf(o);
+        sv_put(out, fmt & 2, (long)t * C + c, out_mode ? rbf(o) : o);
+        p0 = p1; p1 = p2; p2 = xc;
+    }
+}
+// conv_state for sconv_ws's input. grid ceil(C/128), block 128.
+extern "C" __global__ void conv_state_ws(const bf16* yh, const float* wt, float* state, int T, int C) { pdl_start();
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float v[3];
+    for (int j = 0; j < 3; j++) {
+        int u = T - (3 - j);
+        v[j] = u >= 0 ? wsum_in(yh, wt, u, c, C) : state[(3 + u) * C + c];
+    }
+    for (int j = 0; j < 3; j++) state[j * C + c] = v[j];
+}
+
 // state <- the last 3 inputs of [state, x_0..x_{T-1}]. grid ceil(C/128), block 128.
 extern "C" __global__ void conv_state(const float* x, float* state, int T, int C) { pdl_start();
     int c = blockIdx.x * blockDim.x + threadIdx.x;
