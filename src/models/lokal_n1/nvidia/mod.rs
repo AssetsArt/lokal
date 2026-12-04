@@ -1205,9 +1205,9 @@ impl Ops for Nvidia {
         }
         // LB experts grouped by expert on tensor cores (each expert's weights read once), the low-rank inputs scaled
         // per column first: 64-token tiles for a prompt, 16 when an expert has few of the step's tokens
-        if batch.is_none() && t >= MMA_MIN && std::env::var_os("LOKAL_LB_TILE").is_none() {
-            // a prompt: weights straight to registers (kernels.cu lb_v_mx, then lb_u13_mx2 / lb_u2_mx2 with warps of 32
-            // columns), bf16 inputs in the P32 order
+        if std::env::var_os("LOKAL_LB_TILE").is_none() {
+            // weights straight to registers (kernels.cu lb_v_mx, then lb_u13_mx2 / lb_u2_mx2 with warps of 32 columns;
+            // m tiles without tokens skipped), bf16 inputs in the P32 order
             let (kv, ku13, ku2, wv, wu13, wu2) = ("lb_v_mx", "lb_u13_mx2", "lb_u2_mx2", 128, 128, 256);
             let t8 = (8 * t) as u32;
             self.go("lb_scale_h", (div(c.hidden, 512), t8, 1), 256, 0,

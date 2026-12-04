@@ -4541,7 +4541,8 @@ __device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1
 // GROUP). Inputs arrive by cp.async, three stages; the 16 B words of a k step are decoded first, then two m tiles at a
 // time run their 4 k steps (4 independent mma chains) and are scaled.
 template <int BITS, int GROUP, int MT, typename XR, typename WR, typename SR>
-__device__ __forceinline__ void mx_gemm(int K, XR xrow, WR wrow, SR srow, MxSmemT<MT>& sm, float acc[MT][2][4]) {
+__device__ __forceinline__ void mx_gemm(int K, XR xrow, WR wrow, SR srow, MxSmemT<MT>& sm, float acc[MT][2][4],
+                                        int mlim = MT) {
     constexpr int NG = 64 / GROUP;          // scale groups per k step (1 or 2)
     constexpr int CPT = MT / 2;             // 16-byte input chunks per thread per k step (16 MT rows x 8 / 256)
     const int tid = threadIdx.x, lane = tid % 32, g = lane / 4, t = lane % 4;
@@ -4596,6 +4597,7 @@ __device__ __forceinline__ void mx_gemm(int K, XR xrow, WR wrow, SR srow, MxSmem
         if (k0 + TK < K) fetch(k0 + TK);
 #pragma unroll
         for (int m2 = 0; m2 < MT; m2 += 2) {
+            if (m2 >= mlim) break;      // m tiles without tokens
 #pragma unroll
             for (int q = 0; q < NG; q++) {
                 float part[2][2][4];
@@ -4676,7 +4678,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) lb_v_mx(const bf16* xg, con
             K,
             [&](int i) -> const bf16* { return c0 + i < cnt ? xg + ((long)pairs[b + c0 + i] * 2 + p) * K : (const bf16*)0; },
             [&](int j) -> const u8* { return V + (long)min(j0 + 16 * w + j, r - 1) * (K / 8); },
-            [&](int) -> OneScale { return OneScale{}; }, sm, acc);
+            [&](int) -> OneScale { return OneScale{}; }, sm, acc, min(4, (cnt - c0 + 15) / 16));
         store_tile<4, TN2 + 4>(acc, sm.Cs);
         __syncthreads();
         for (int q = threadIdx.x; q < 64 * TN2; q += blockDim.x) {
