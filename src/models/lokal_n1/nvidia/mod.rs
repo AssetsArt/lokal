@@ -44,7 +44,7 @@ const KERNELS: &[&str] = &[
     "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "gate_rms", "sink_lg", "mix_w", "widen", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8", "lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16",
-    "lb_scale", "moe_sum_mix", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "lb_v_mx", "lb_u13_mx2", "lb_u2_mx2",
+    "lb_scale", "moe_sum_mix", "kv_ring_copy", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "lb_v_mx", "lb_u13_mx2", "lb_u2_mx2",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
 const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "attend_fa", "attend_fa2", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "moe_up_few", "moe_down_few", "q4s_few",
@@ -675,6 +675,8 @@ impl Ops for Nvidia {
         self.keys.store(keys, std::sync::atomic::Ordering::Relaxed);
     }
 
+    fn copies_for_prompts(&self) -> bool { self.hum_live() }
+
     fn embed(&self, ids: Ptr, codes: Ptr, scale: Ptr, norm: Ptr, out: Ptr, t: usize) -> crate::Result<()> {
         self.go("embed", (t as u32, 1, 1), 256, 0, Args::default().p(ids).p(codes).p(scale).p(norm).p(out))
     }
@@ -1247,6 +1249,15 @@ impl Ops for Nvidia {
         self.go(ku2, (div(c.hidden, nb), n as u32, 1), th, 0,
                 Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair))?;
         self.p3lb_sum(ph, ypair, idx, np, wt, y, t)
+    }
+
+    fn kv_copy(&self, sk: Ptr, sv: Ptr, sring: usize, dk: Ptr, dv: Ptr, dring: usize, p0: usize, n: usize, rb: usize)
+               -> crate::Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        self.go("kv_ring_copy", (n as u32, 2, 1), 256, 0,
+                Args::default().p(sk).p(sv).i(sring as i64).p(dk).p(dv).i(dring as i64).i(p0 as i64).i(rb as i64))
     }
 
     fn argmax(&self, z: Ptr, n: usize, out: Ptr, rows: usize) -> crate::Result<()> {

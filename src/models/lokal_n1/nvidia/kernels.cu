@@ -5574,6 +5574,14 @@ extern "C" __global__ void moe_sum_mix(const float* ypair, const bf16* yh, const
     }
     out[(long)t * H + i] = rbf(acc);
 }
+// Position p0 + blockIdx.x of a k (y = 0) or v (y = 1) cache from one ring to another (NKV rows of rb bytes per
+// position, position p at p % ring). grid (n, 2), block 256.
+extern "C" __global__ void kv_ring_copy(const u8* sk, const u8* sv, int sring, u8* dk, u8* dv, int dring, int p0, int rb) { pdl_start();
+    long p = p0 + blockIdx.x;
+    const uint4* src = (const uint4*)((blockIdx.y ? sv : sk) + (p % sring) * NKV * rb);
+    uint4* dst = (uint4*)((blockIdx.y ? dv : dk) + (p % dring) * NKV * rb);
+    for (int i = threadIdx.x; i < NKV * rb / 16; i += blockDim.x) dst[i] = src[i];
+}
 extern "C" __global__ void moe_sum_h(const bf16* ypair, const float* wt, float* out) { pdl_start();
     int t = blockIdx.x, i = threadIdx.x * 8;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};

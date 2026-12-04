@@ -76,6 +76,8 @@ pub trait Ops: Send + Sync {
     /// Prompt reading: the keys the next chunk's attention will see at most (position + chunk), so a backend can
     /// size its work (only a hint; the default ignores it).
     fn hint_keys(&self, _keys: usize) {}
+    /// Whether prompts copy the matrices into another layout on first use (memory to keep free when sizing caches).
+    fn copies_for_prompts(&self) -> bool { false }
     fn embed(&self, ids: Ptr, codes: Ptr, scale: Ptr, norm: Ptr, out: Ptr, t: usize) -> crate::Result<()>;
     fn rms_w(&self, x: Ptr, w: Ptr, out: Ptr, t: usize, c: usize) -> crate::Result<()>;
     /// `norm` != 0 (m == 1): the output is RMS-normed with that weight and rounded to bf16.
@@ -130,6 +132,10 @@ pub trait Ops: Send + Sync {
     /// as for moe_batch). True: the experts' weighted sum (weights wt [t, 8]) is in y [t, H] instead.
     fn moe_p3lb(&self, x: Ptr, idx: Ptr, n: usize, np: usize, p: Part, lb: Lb, offs: Ptr, pairs: Ptr, a: Ptr, lbt: Ptr,
                 lbx: Ptr, ypair: Ptr, t: usize, batch: Option<(Ptr, Ptr)>, wt: Ptr, y: Ptr) -> crate::Result<bool>;
+    /// Copies n positions p0.. of k/v caches (rows of rb bytes per kv head, position p at p % ring) between rings.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_copy(&self, sk: Ptr, sv: Ptr, sring: usize, dk: Ptr, dv: Ptr, dring: usize, p0: usize, n: usize, rb: usize)
+               -> crate::Result<()>;
     /// The index of the largest value of each of `rows` rows of z [rows, n] into out [rows].
     fn argmax(&self, z: Ptr, n: usize, out: Ptr, rows: usize) -> crate::Result<()>;
 

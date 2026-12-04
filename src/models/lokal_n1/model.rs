@@ -50,6 +50,9 @@ const NKV: usize = 8;
 const HD: usize = 128;
 const NKVD: usize = NKV * HD;
 const WIN: usize = 1024;
+/// Rows a slot's sliding cache holds beyond the window: chunks of up to this many tokens go straight into it; longer
+/// prompt chunks use the cache's shared prompt ring (WIN + chunk), copied in and out around each chunk.
+const SEQ_DIRECT: usize = 64;
 const EOS: u32 = 200006;
 
 #[derive(Clone, Copy)]
@@ -112,6 +115,10 @@ struct Cache {
     kc: Ptr,
     vc: Ptr,
     ring: usize,
+    /// sliding layers: the prompt ring shared by the slots (pring rows, bf16; 0 when chunks fit the slot's ring)
+    pk: Ptr,
+    pv: Ptr,
+    pring: usize,
     /// bits of a k/v value: 16, 8 or 4
     kvb: usize,
     ck: Ptr,
@@ -271,7 +278,16 @@ impl Model {
         let w = Weights::open(dir)?;
         let gpu = &*dev;
         let up = |name: &str| -> crate::Result<Ptr> { gpu.upload(w.bytes(name)?) };
+        // bytes of the matrices a backend may copy into its own layout for prompts (Humming), later
+        let copied = std::cell::Cell::new(0usize);
+        let count = |names: &[String]| -> crate::Result<()> {
+            for n in names {
+                copied.set(copied.get() + w.bytes(n)?.len());
+            }
+            Ok(())
+        };
         let q4 = |name: &str| -> crate::Result<Q4> {
+            count(&[format!("{name}.codes4"), format!("{name}.scale")])?;
             let (cs, ss) = (w.shape(&format!("{name}.codes4"))?, w.shape(&format!("{name}.scale"))?);
             let k = cs[1] * 2;
             Ok(Q4 { codes: up(&format!("{name}.codes4"))?, scale: up(&format!("{name}.scale"))?, n: cs[0], k, group: k / ss[1] })
@@ -324,6 +340,7 @@ impl Model {
                 if lowrank && !(p3 && x == "p") {
                     return Ok(Part::default());
                 }
+                count(&["w13.codes", "w13.scale", "w2.codes", "w2.scale"].map(|y| format!("{lp}{x}.{y}")))?;
                 Ok(Part {
                     w13: up(&format!("{lp}{x}.w13.codes"))?,
                     s13: up(&format!("{lp}{x}.w13.scale"))?,
@@ -477,12 +494,12 @@ impl Model {
         };
 
         let chunk = chunk.max(1);
-        let ring = WIN + chunk;
+        let pring = if chunk > SEQ_DIRECT { WIN + chunk } else { 0 };
         let n_caches = NL + (PASSES - 1) * (LOOP1 - LOOP0);
         let rings: Vec<(usize, usize)> = (0..n_caches)
             .map(|c| {
                 let l = if c < NL { c } else { LOOP0 + (c - NL) % (LOOP1 - LOOP0) };
-                if layers[l].sliding { (ring, 16) } else { (max_ctx + chunk, kv_bits) }
+                if layers[l].sliding { (WIN + SEQ_DIRECT, 16) } else { (max_ctx + chunk, kv_bits) }
             })
             .collect();
         let per_slot: usize =
@@ -493,14 +510,27 @@ impl Model {
             // the scratch below is about 0.6 GB at chunk 1024; keep 10% of the memory free
             let (free, _) = gpu.free_memory();
             let spare = (free as f64 * 0.9) as usize;
-            (spare.saturating_sub(chunk * 600_000 + vocab * 4 * 32) / per_slot).clamp(1, 32)
+            // and the sliding layers' shared prompt rings
+            let prompt_rings = rings.iter().filter(|r| r.1 == 16 && r.0 == WIN + SEQ_DIRECT).count() * 2 * pring * NKV * kv_row(16);
+            // and the backend's later copies of the matrices for prompts, with its staging buffer (power of two)
+            let later = if ops.copies_for_prompts() {
+                copied.get() + (chunk * H * 2 + 8 * chunk * (2 * C.inter + H) * 2).next_power_of_two()
+            } else {
+                0
+            };
+            (spare.saturating_sub(chunk * 600_000 + vocab * 4 * 32 + prompt_rings + later) / per_slot).clamp(1, 32)
         };
         let mut caches = Vec::new();
-        for &(r, kvb) in &rings {
+        for (c, &(r, kvb)) in rings.iter().enumerate() {
+            let l = if c < NL { c } else { LOOP0 + (c - NL) % (LOOP1 - LOOP0) };
+            let pr = if layers[l].sliding { pring } else { 0 };
             caches.push(Cache {
                 kc: gpu.alloc(slots * r * NKV * kv_row(kvb))?,
                 vc: gpu.alloc(slots * r * NKV * kv_row(kvb))?,
                 ring: r,
+                pk: if pr > 0 { gpu.alloc(pr * NKV * kv_row(16))? } else { 0 },
+                pv: if pr > 0 { gpu.alloc(pr * NKV * kv_row(16))? } else { 0 },
+                pring: pr,
                 kvb,
                 ck: gpu.alloc(slots * KV_STATE * 4)?,
                 cv: gpu.alloc(slots * KV_STATE * 4)?,
@@ -692,20 +722,27 @@ impl Model {
             g.q4seg(&segs, t)?;
         }
         // the slot's caches (Seq), or every slot's from their bases (Batch)
-        let sc = match rows {
+        let mut sc = match rows {
             Rows::Seq(slot) => c.slot(slot),
             Rows::Batch => c.slot(0),
+        };
+        // a long prompt chunk of a sliding layer: the shared prompt ring (prefill copies the window in and out)
+        let ring = if matches!(rows, Rows::Seq(_)) && t > SEQ_DIRECT && c.pring > 0 {
+            (sc.kc, sc.vc) = (c.pk, c.pv);
+            c.pring
+        } else {
+            c.ring
         };
         let ap = AttnPrep {
             qraw: s.qraw, rraw: s.rraw, q_scale: ly.q_scale, r_scale: ly.r_scale,
             kraw: s.kraw, vraw: s.vraw, kw: ly.kconv, vw: ly.vconv, kdyn: kd, vdyn: vd,
             ck: sc.ck, cv: sc.cv, kc: sc.kc, vc: sc.vc, q: s.q, r: s.r, pos: s.pos,
-            ring: c.ring, full: !ly.sliding, kvb: c.kvb,
+            ring, full: !ly.sliding, kvb: c.kvb,
         };
         match rows {
             Rows::Seq(_) => {
                 g.attn_prep(&ap, t)?;
-                g.attend(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, sc.kc, sc.vc, s.pos, c.ring, ly.sliding, s.att, t,
+                g.attend(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, sc.kc, sc.vc, s.pos, ring, ly.sliding, s.att, t,
                          c.kvb)?;
             }
             Rows::Batch => {
@@ -896,7 +933,24 @@ impl crate::models::Model for Model {
             self.write_ints(self.s.ids, &ch.iter().map(|&x| x as usize).collect::<Vec<_>>())?;
             self.write_ints(self.s.pos, &[pos + c0])?;
             self.ops.hint_keys(pos + c0 + ch.len());
+            let long = ch.len() > SEQ_DIRECT;
+            if long {
+                // the window before the chunk into the shared prompt rings
+                let (a, b) = ((pos + c0).saturating_sub(WIN), pos + c0);
+                for c in self.caches.iter().filter(|c| c.pring > 0 && b > a) {
+                    let sc = c.slot(slot);
+                    self.ops.kv_copy(sc.kc, sc.vc, c.ring, c.pk, c.pv, c.pring, a, b - a, kv_row(16))?;
+                }
+            }
             self.forward_t(ch.len(), Rows::Seq(slot), &inject)?;
+            if long {
+                // and the window after it back into the slot's rings
+                let (a, b) = ((pos + c1).saturating_sub(WIN), pos + c1);
+                for c in self.caches.iter().filter(|c| c.pring > 0) {
+                    let sc = c.slot(slot);
+                    self.ops.kv_copy(c.pk, c.pv, c.pring, sc.kc, sc.vc, c.ring, a, b - a, kv_row(16))?;
+                }
+            }
         }
         Ok(())
     }
