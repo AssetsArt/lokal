@@ -1296,8 +1296,9 @@ impl Ops for Nvidia {
         assert!(!segs.is_empty() && segs.len() <= 8);
         let (b, tiles) = segs_bytes(segs, 64);
         // bf16 inputs: 32 tokens per block when there are more than 16
-        // measured: 16 tokens per block (more blocks) beats 32 at 16-32 replies; LOKAL_MT2=1 for 32
-        let two = t > 16 && std::env::var_os("LOKAL_MT2").is_some();
+        // (L4, lb3, power-capped: decoding each weight once for 32 tokens beats two 16-token blocks by ~2% at 32
+        // replies; LOKAL_MT1=1 keeps 16)
+        let two = t > 16 && std::env::var_os("LOKAL_MT1").is_none();
         let (kernel, per) = if !xh { (few_dense(), 16) } else if two { ("q4s_fewh2", 32) } else { ("q4s_fewh", 16) };
         let blocks = tiles as usize * div(t, per) as usize;
         let splits = splits(k, blocks);
