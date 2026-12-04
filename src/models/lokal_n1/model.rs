@@ -369,9 +369,30 @@ impl Model {
                     P4 { w13: q("w13.codes")?, s13: q("w13.scale")?, f13: q("w13.factor")?, w2: q("w2.codes")?,
                          s2: q("w2.scale")?, f2: q("w2.factor")? }
                 };
+                // g (bf16 rows of K) rearranged for the first products' 1-bit weights (kernels.cu Lb::g13p): per 32
+                // values, lane t's words k = 0..3 hold the pair (4k + t, 4k + t + 16), negated
+                let gfold = |x: &str| -> crate::Result<Ptr> {
+                    let name = format!("{lp}lb.{x}");
+                    let k = *w.shape(&name)?.last().ok_or("lb g shape")?;
+                    let src = w.bytes(&name)?;
+                    let g = |i: usize| u16::from_le_bytes([src[2 * i], src[2 * i + 1]]) as u32;
+                    let mut out = Vec::with_capacity(src.len());
+                    for row in 0..src.len() / 2 / k {
+                        for blk in 0..k / 32 {
+                            let base = row * k + blk * 32;
+                            for t in 0..4 {
+                                for kk in 0..4 {
+                                    let wv = (g(base + 4 * kk + t) | (g(base + 4 * kk + t + 16) << 16)) ^ 0x8000_8000;
+                                    out.extend_from_slice(&wv.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                    gpu.upload(&out)
+                };
                 let lb = Lb { u13: b("w13.u")?, v13: b("w13.v")?, h13: b("w13.h")?, g13: b("w13.g")?, l13: b("w13.l")?,
                               u2: b("w2.u")?, v2: b("w2.v")?, h2: b("w2.h")?, g2: b("w2.g")?, l2: b("w2.l")?,
-                              r13: rank("w13")?, r2: rank("w2")? };
+                              g13p: gfold("w13.g")?, g2p: gfold("w2.g")?, r13: rank("w13")?, r2: rank("w2")? };
                 if lb.r13 % 64 != 0 || lb.r2 % 64 != 0 || 2 * lb.r13.max(lb.r2) as usize > H {
                     return Err(format!("layer {l}: low-rank ranks {} / {} not supported", lb.r13, lb.r2).into());
                 }

@@ -67,6 +67,9 @@ pub struct Lb {
     pub h2: Ptr,
     pub g2: Ptr,
     pub l2: Ptr,
+    /// g13 / g2 rearranged for the first products' weights (negated pairs per lane; 0: none, lb_scale_h then)
+    pub g13p: Ptr,
+    pub g2p: Ptr,
     pub r13: i64,
     pub r2: i64,
 }

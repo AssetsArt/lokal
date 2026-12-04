@@ -42,10 +42,10 @@ const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
     "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "gate_rms", "sink_lg", "mix_w", "widen", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4", "router_b", "gate_outb", "lb_v2_mx", "lb_v_mx_s", "lb_v2_mx_s", "lb_u13_mx2_s", "lb_u2_mx2_s", "lb_v_mx_m", "lb_v2_mx_m", "lb_u13_mx2_m", "lb_u2_mx2_m",
-    "lb_v_sw1", "lb_v2_sw1", "lb_u13_sw1", "lb_u2_sw1", "lb_v_sw2", "lb_v2_sw2", "lb_u13_sw2", "lb_u2_sw2", "lb_v_sw4", "lb_v2_sw4", "lb_u13_sw4", "lb_u2_sw4",
+    "lb_v_swf1", "lb_v2_swf1", "lb_v_sw1", "lb_v2_sw1", "lb_u13_sw1", "lb_u2_sw1", "lb_v_sw2", "lb_v2_sw2", "lb_u13_sw2", "lb_u2_sw2", "lb_v_sw4", "lb_v2_sw4", "lb_u13_sw4", "lb_u2_sw4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8", "lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16",
-    "lb_scale", "moe_sum_mix", "kv_ring_copy", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "lb_v_mx", "lb_u13_mx2", "lb_u2_mx2",
+    "lb_scale", "moe_sum_mix", "kv_ring_copy", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "to_p32", "lb_v_mx", "lb_u13_mx2", "lb_u2_mx2",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
 const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "attend_fa", "attend_fa2", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "moe_up_few", "moe_down_few", "q4s_few",
@@ -159,7 +159,7 @@ fn p4_bytes(v: P4) -> Vec<u8> {
 }
 
 fn lb_bytes(v: Lb) -> Vec<u8> {
-    let mut b: Vec<u8> = [v.u13, v.v13, v.h13, v.g13, v.l13, v.u2, v.v2, v.h2, v.g2, v.l2]
+    let mut b: Vec<u8> = [v.u13, v.v13, v.h13, v.g13, v.l13, v.u2, v.v2, v.h2, v.g2, v.l2, v.g13p, v.g2p]
         .iter()
         .flat_map(|x| x.to_ne_bytes())
         .collect();
@@ -1273,17 +1273,33 @@ impl Ops for Nvidia {
                 ("lb_v_mx", "lb_v2_mx", "lb_u13_mx2", "lb_u2_mx2", 128, 128, 256)
             };
             let t8 = (8 * t) as u32;
-            self.go("lb_scale_h", (div(c.hidden, 512), t8, 1), 256, 0,
-                    Args::default().p(x).p(idx).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbx))?;
+            // the input scales g folded into the first products' weights (each token's row read by all its experts)
+            // unless LOKAL_LB_FOLD_OFF: then lb_scale_h writes x * g per pair and path. Only for prompts and steps of
+            // at most 8 tokens, on their own kernels (L4: prompts +3-4%, 8 replies +1.7%; with the g words lb_v_sw2 /
+            // sw4 were 0.5-2% slower at 16-32 replies)
+            let fold = lb.g13p != 0 && lb.g2p != 0 && std::env::var_os("LOKAL_LB_FOLD_OFF").is_none()
+                && ((t <= 8 && kv == "lb_v_sw1") || kv == "lb_v_mx");
+            let (kv, kv2) = if fold && kv == "lb_v_sw1" { ("lb_v_swf1", "lb_v2_swf1") } else { (kv, kv2) };
+            let fw = if fold { 2 } else { 0 };
+            if fold {
+                self.go("to_p32", (div(c.hidden, 512), tt, 1), 256, 0, Args::default().p(x).i(c.hidden as i64).p(lbx))?;
+            } else {
+                self.go("lb_scale_h", (div(c.hidden, 512), t8, 1), 256, 0,
+                        Args::default().p(x).p(idx).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbx))?;
+            }
             self.go(kv, (2 * div(lb.r13 as usize, wv), n as u32, 1), 256, 0,
-                    Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbt).i(ldt as i64))?;
+                    Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(fw).i(ni).p(lbt).i(ldt as i64))?;
             self.go(ku13, (div(c.inter, wu13), n as u32, 1), 256, 0,
                     Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(ni)
                         .f(c.gate_cap).f(c.up_cap).p(a))?;
-            self.go("lb_scale_h", (div(c.inter, 512), t8, 1), 256, 0,
-                    Args::default().p(a).p(idx).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbx))?;
+            if fold {
+                self.go("to_p32", (div(c.inter, 512), t8, 1), 256, 0, Args::default().p(a).i(c.inter as i64).p(lbx))?;
+            } else {
+                self.go("lb_scale_h", (div(c.inter, 512), t8, 1), 256, 0,
+                        Args::default().p(a).p(idx).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbx))?;
+            }
             self.go(kv2, (2 * div(lb.r2 as usize, wv), n as u32, 1), 256, 0,
-                    Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbt).i(ldt as i64))?;
+                    Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(1 | fw).i(ni).p(lbt).i(ldt as i64))?;
             self.go(ku2, (div(c.hidden, wu2), n as u32, 1), 256, 0,
                     Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair))?;
             return self.p3lb_sum(ph, ypair, idx, np, wt, y, t);

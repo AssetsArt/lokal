@@ -2111,6 +2111,8 @@ struct P4 {
 struct Lb {
     const u8* u13; const u8* v13; const bf16* h13; const bf16* g13; const bf16* l13;
     const u8* u2; const u8* v2; const bf16* h2; const bf16* g2; const bf16* l2;
+    // g13 / g2 for the first products' weights (lb_gfold): per 32 values, lane t's 4 words (pairs 4k + t, 4k + t + 16), negated
+    const unsigned* g13p; const unsigned* g2p;
     long long r13, r2;
 };
 
@@ -4581,6 +4583,11 @@ __device__ __forceinline__ void bq_words(const unsigned raw[4], int t, unsigned 
         }
     }
 }
+// bq_words<1> with an input scale folded in: +-g instead of +-1 (exact in bf16), gw: the words' g pairs negated.
+__device__ __forceinline__ void bq_words1g(const unsigned raw[4], int t, const unsigned gw[4], unsigned w[4]) {
+#pragma unroll
+    for (int k = 0; k < 4; k++) w[k] = ((raw[0] << (15 - t - 4 * k)) & 0x80008000u) ^ gw[k];
+}
 // 16 inputs (from k = 16 q of a 64 step, q = 0..3) in the permuted order of pack_x32: words 8 q .. 8 q + 7 of the row.
 template <int BITS>
 __device__ __forceinline__ void pack_x16(const float* x, int q, unsigned* d) {
@@ -4614,7 +4621,7 @@ __device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1
 // time run their 4 k steps (4 independent mma chains) and are scaled.
 template <int BITS, int GROUP, int MT, typename XR, typename WR, typename SR, typename SMT>
 __device__ __forceinline__ void mx_gemm(int K, XR xrow, WR wrow, SR srow, SMT& sm, float acc[MT][2][4],
-                                        int mlim = MT) {
+                                        int mlim = MT, const unsigned* gq = nullptr) {
     constexpr int NG = 64 / GROUP;          // scale groups per k step (1 or 2)
     constexpr int NX = 16 * MT * 8;         // 16-byte input chunks per k step (16 MT rows x 8)
     constexpr int CPT = (NX + 255) / 256;   // per thread
@@ -4637,9 +4644,17 @@ __device__ __forceinline__ void mx_gemm(int K, XR xrow, WR wrow, SR srow, SMT& s
     };
     unsigned rn[2][2][4];
     float sn[NG][4];
+    unsigned gn[2][4];  // 1-bit rows with a folded input scale (gq): its words of this k step
     auto fetch = [&](int k0) {
 #pragma unroll
         for (int h = 0; h < 2; h++) { bq_load<BITS>(wr0, k0 + 32 * h, rn[0][h]); bq_load<BITS>(wr1, k0 + 32 * h, rn[1][h]); }
+        if (BITS == 1 && gq) {
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                uint4 v = *(const uint4*)(gq + (k0 + 32 * h) / 32 * 16 + t * 4);
+                gn[h][0] = v.x; gn[h][1] = v.y; gn[h][2] = v.z; gn[h][3] = v.w;
+            }
+        }
 #pragma unroll
         for (int q = 0; q < NG; q++) {
             int gi = k0 / GROUP + q;
@@ -4661,8 +4676,13 @@ __device__ __forceinline__ void mx_gemm(int K, XR xrow, WR wrow, SR srow, SMT& s
         const int buf = it % 3;
         unsigned wd[2][2][4];               // [n tile][half][word]
         float sc[NG][4];
+        if (BITS == 1 && gq) {
 #pragma unroll
-        for (int h = 0; h < 2; h++) { bq_words<BITS>(rn[0][h], t, wd[0][h]); bq_words<BITS>(rn[1][h], t, wd[1][h]); }
+            for (int h = 0; h < 2; h++) { bq_words1g(rn[0][h], t, gn[h], wd[0][h]); bq_words1g(rn[1][h], t, gn[h], wd[1][h]); }
+        } else {
+#pragma unroll
+            for (int h = 0; h < 2; h++) { bq_words<BITS>(rn[0][h], t, wd[0][h]); bq_words<BITS>(rn[1][h], t, wd[1][h]); }
+        }
 #pragma unroll
         for (int q = 0; q < NG; q++)
 #pragma unroll
@@ -4741,6 +4761,14 @@ extern "C" __global__ void lb_scale_h(const float* in, const int* idx, int np, L
         *(unsigned*)(xg + ((long)q * 2 + p) * K + k32 + 2 * j) = pack2h(x0 * bf(g[j]), x1 * bf(g[j + 16]));
     }
 }
+// f32 rows as bf16 rows in the P32 order (lb_scale_h without the scale, for the folded first products).
+// grid (K / 512, rows), block 256.
+extern "C" __global__ void to_p32(const float* in, int K, bf16* out) { pdl_start();
+    int q = blockIdx.y, k32 = (blockIdx.x * blockDim.x + threadIdx.x) / 16 * 32, j = threadIdx.x % 16;
+    if (k32 >= K) return;
+    const float* x = in + (long)q * K + k32;
+    *(unsigned*)(out + (long)q * K + k32 + 2 * j) = pack2h(x[j], x[j + 16]);
+}
 // First product: th[pair, p32(j)] = bf16(l_p * (V[j] . xg[pair, p])), 128 rank rows of one path a block (warp w: 16).
 // grid (2 ceil(rmax / 128), n), block 256.
 template <int MT, typename SMT>
@@ -4748,19 +4776,27 @@ __device__ __forceinline__ void lb_v_mx_body(const bf16* xg, const int* offs, co
                                              int I, bf16* th, int ldt, SMT& sm) {
     int e = blockIdx.y;
     if (e < np) return;
+    // which & 2: g folded into the weights (B.g13p / g2p), xg one bf16 P32 row per token (first) or pair (second)
+    const bool fold = which & 2;
+    which &= 1;
     int b = offs[e], cnt = offs[e + 1] - b;
     int r = (int)(which ? B.r2 : B.r13), bpp = (r + TN2 - 1) / TN2, p = blockIdx.x / bpp;
     if (cnt == 0 || p > 1) return;
     int j0 = (blockIdx.x % bpp) * TN2, w = threadIdx.x / 32, K = which ? I : H, le = e - np;
+    const unsigned* gq = fold ? (which ? B.g2p : B.g13p) + ((long)le * 2 + p) * (K / 2) : (const unsigned*)0;
     const u8* V = (which ? B.v2 : B.v13) + ((long)le * 2 * r + p * r) * (K / 8);
     const bf16* L = (which ? B.l2 : B.l13) + ((long)le * 2 + p) * r;
     for (int c0 = 0; c0 < cnt; c0 += 16 * MT) {
         float acc[MT][2][4] = {};
         mx_gemm<1, 64, MT>(
             K,
-            [&](int i) -> const bf16* { return c0 + i < cnt ? xg + ((long)pairs[b + c0 + i] * 2 + p) * K : (const bf16*)0; },
+            [&](int i) -> const bf16* {
+                if (c0 + i >= cnt) return (const bf16*)0;
+                int pr = pairs[b + c0 + i];
+                return xg + (fold ? (long)(which ? pr : pr / 8) : (long)pr * 2 + p) * K;
+            },
             [&](int j) -> const u8* { return V + (long)min(j0 + 16 * w + j, r - 1) * (K / 8); },
-            [&](int) -> OneScale { return OneScale{}; }, sm, acc, min(MT, (cnt - c0 + 15) / 16));
+            [&](int) -> OneScale { return OneScale{}; }, sm, acc, min(MT, (cnt - c0 + 15) / 16), gq);
         store_tile<MT, TN2 + 4>(acc, sm.Cs);
         __syncthreads();
         for (int q = threadIdx.x; q < 16 * MT * TN2; q += blockDim.x) {
@@ -5583,8 +5619,9 @@ struct __align__(16) SwSmem {
 // acc[tt][wh][e] += X . W^T for the warp's 16 NW columns: column wh * 16 + g (+ 8 for e = 2, 3), token tt * 8 + 2 t
 // (+ 1 for e = 1, 3). xrow(i): bf16 row of token i in the P32 order (0 = none); wrow(j) / srow(j): code and scale rows
 // of the warp's column j (one bf16 scale per 64). tlim: 8-token tiles holding tokens (the others are skipped).
-template <int NW, int TT, typename XR, typename WR, typename SR, typename SMT>
-__device__ __forceinline__ void sw_gemm1(int K, XR xrow, WR wrow, SR srow, SMT& sm, float acc[TT][NW][4], int tlim) {
+template <int NW, int TT, bool FG = false, typename XR, typename WR, typename SR, typename SMT>
+__device__ __forceinline__ void sw_gemm1(int K, XR xrow, WR wrow, SR srow, SMT& sm, float acc[TT][NW][4], int tlim,
+                                         const unsigned* gq = nullptr) {
     constexpr int NX = 8 * TT * 8, CPT = (NX + 255) / 256;
     constexpr bool ONE = IsOneScale<decltype(srow(0))>::v;
     const int tid = threadIdx.x, lane = tid % 32, g = lane / 4, t = lane % 4;
@@ -5603,12 +5640,20 @@ __device__ __forceinline__ void sw_gemm1(int K, XR xrow, WR wrow, SR srow, SMT& 
         }
     };
     unsigned rn[2 * NW][2], sn[2 * NW];
+    unsigned gn[2][4];  // FG: a folded input scale (gq, as mx_gemm)
     auto fetch = [&](int k0) {
 #pragma unroll
         for (int i = 0; i < 2 * NW; i++) {
             uint2 v = *(const uint2*)(wr[i] + k0 / 8);
             rn[i][0] = v.x; rn[i][1] = v.y;
             if (!ONE) { unsigned short b = sbits(sr[i], k0 / 64); sn[i] = (unsigned)b | ((unsigned)b << 16); }
+        }
+        if (FG) {
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                uint4 v = *(const uint4*)(gq + (k0 + 32 * h) / 32 * 16 + t * 4);
+                gn[h][0] = v.x; gn[h][1] = v.y; gn[h][2] = v.z; gn[h][3] = v.w;
+            }
         }
     };
     issue(0, 0);
@@ -5624,9 +5669,15 @@ __device__ __forceinline__ void sw_gemm1(int K, XR xrow, WR wrow, SR srow, SMT& 
         if (k0 + 2 * TK < K) issue(k0 + 2 * TK, (it + 2) % 3);
         cp_commit();
         const int buf = it % 3;
-        unsigned rc[2 * NW][2], sc[2 * NW];
+        unsigned rc[2 * NW][2], sc[2 * NW], gc[2][4];
 #pragma unroll
         for (int i = 0; i < 2 * NW; i++) { rc[i][0] = rn[i][0]; rc[i][1] = rn[i][1]; sc[i] = sn[i]; }
+        if (FG) {
+#pragma unroll
+            for (int h = 0; h < 2; h++)
+#pragma unroll
+                for (int c = 0; c < 4; c++) gc[h][c] = gn[h][c];
+        }
         if (k0 + TK < K) fetch(k0 + TK);
         // first products: each k step's sums first, then added to acc (lb_v_mx's rounding: one add per 64 values)
         float part[TT][NW][4];
@@ -5640,7 +5691,8 @@ __device__ __forceinline__ void sw_gemm1(int K, XR xrow, WR wrow, SR srow, SMT& 
 #pragma unroll
             for (int i = 0; i < 2 * NW; i++) {
                 unsigned raw[4] = {rc[i][h], 0u, 0u, 0u};
-                bq_words<1>(raw, t, wd[i]);
+                if (FG) bq_words1g(raw, t, gc[h], wd[i]);
+                else bq_words<1>(raw, t, wd[i]);
                 if (!ONE) {
 #pragma unroll
                     for (int c = 0; c < 4; c++) wd[i][c] = bf2_mul(wd[i][c], sc[i]);
@@ -5669,25 +5721,32 @@ __device__ __forceinline__ void sw_gemm1(int K, XR xrow, WR wrow, SR srow, SMT& 
     __syncthreads();
 }
 // First products (as lb_v_mx_body): 128 rank rows of one path a block (warp w: 16), 8 TT tokens per tile.
-template <int TT>
+template <int TT, bool FG = false>
 __device__ __forceinline__ void lb_v_sw_body(const bf16* xg, const int* offs, const int* pairs, int np, const Lb& B, int which,
                                              int I, bf16* th, int ldt, SwSmem<TT>& sm) {
     int e = blockIdx.y;
     if (e < np) return;
+    const bool fold = FG;  // g folded in (lb_v_swf1; the host passes which | 2)
+    which &= 1;
     int b = offs[e], cnt = offs[e + 1] - b;
     int r = (int)(which ? B.r2 : B.r13), bpp = (r + TN2 - 1) / TN2, p = blockIdx.x / bpp;
     if (cnt == 0 || p > 1) return;
     const int w = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
     int j0 = (blockIdx.x % bpp) * TN2, K = which ? I : H, le = e - np;
+    const unsigned* gq = fold ? (which ? B.g2p : B.g13p) + ((long)le * 2 + p) * (K / 2) : (const unsigned*)0;
     const u8* V = (which ? B.v2 : B.v13) + ((long)le * 2 * r + p * r) * (K / 8);
     const bf16* L = (which ? B.l2 : B.l13) + ((long)le * 2 + p) * r;
     for (int c0 = 0; c0 < cnt; c0 += 8 * TT) {
         float acc[TT][1][4] = {};
-        sw_gemm1<1, TT>(
+        sw_gemm1<1, TT, FG>(
             K,
-            [&](int i) -> const bf16* { return c0 + i < cnt ? xg + ((long)pairs[b + c0 + i] * 2 + p) * K : (const bf16*)0; },
+            [&](int i) -> const bf16* {
+                if (c0 + i >= cnt) return (const bf16*)0;
+                int pr = pairs[b + c0 + i];
+                return xg + (fold ? (long)(which ? pr : pr / 8) : (long)pr * 2 + p) * K;
+            },
             [&](int j) -> const u8* { return V + (long)min(j0 + 16 * w + j, r - 1) * (K / 8); },
-            [&](int) -> OneScale { return OneScale{}; }, sm, acc, min(TT, (cnt - c0 + 7) / 8));
+            [&](int) -> OneScale { return OneScale{}; }, sm, acc, min(TT, (cnt - c0 + 7) / 8), gq);
 #pragma unroll
         for (int tt = 0; tt < TT; tt++)
 #pragma unroll
@@ -5817,6 +5876,19 @@ __device__ __forceinline__ void lb_u2_sw_body(const bf16* th, int ldt, const int
 LB_SW_KERNELS(1, 1, SW_V_MB, SW_U_MB)
 LB_SW_KERNELS(2, 2, SW_V_MB, SW_U_MB)
 LB_SW_KERNELS(4, 4, 2, SW_U_MB)
+// with g folded into the weights (one input row per token or pair): steps of at most 8 tokens
+extern "C" __global__ void __launch_bounds__(256, SW_V_MB) lb_v_swf1(const bf16* xg, const int* offs, const int* pairs,
+                                                                     int np, Lb B, int which, int I, bf16* th, int ldt) {
+    pdl_start();
+    __shared__ SwSmem<1> sm;
+    lb_v_sw_body<1, true>(xg, offs, pairs, np, B, which, I, th, ldt, sm);
+}
+extern "C" __global__ void __launch_bounds__(256, SW_V_MB) lb_v2_swf1(const bf16* xg, const int* offs, const int* pairs,
+                                                                      int np, Lb B, int which, int I, bf16* th, int ldt) {
+    pdl_start();
+    __shared__ SwSmem<1> sm;
+    lb_v_sw_body<1, true>(xg, offs, pairs, np, B, which, I, th, ldt, sm);
+}
 
 // Dense 4-bit matrices of a prompt on wide warps (group 32), written from the registers. Columns past n read row
 // n - 1 (results dropped). q4seg_mx2: grid (sum over segments of ceil(n / 256), ceil(T / 64)), block 256.
