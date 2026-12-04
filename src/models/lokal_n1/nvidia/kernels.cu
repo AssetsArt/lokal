@@ -5199,6 +5199,34 @@ extern "C" __global__ void __launch_bounds__(FW * 32) attend_fa2(const float* q,
             }
         }
         float mx[2] = {-1e30f, -1e30f};
+        // every key of the tile visible to all 16 rows (behind the first row, inside the window, rows all real):
+        // no masks; and no bias when every distance is >= REL, or no distance test when all are < REL
+        // (FA2_NOFAST: the general path for every tile)
+#ifndef FA2_NOFAST
+        const bool inside = k0 + FK - 1 <= P0 && tw + 15 <= last && (!sliding || P0 + 15 - k0 < WIN);
+#else
+        const bool inside = false;
+#endif
+        if (inside && dbase >= REL) {
+#pragma unroll
+            for (int nt = 0; nt < 8; nt++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    float x = s[nt][e] * scale;
+                    s[nt][e] = x;
+                    mx[e >> 1] = fmaxf(mx[e >> 1], x);
+                }
+        } else if (inside && dbase + FK - 1 + 15 < REL) {
+#pragma unroll
+            for (int nt = 0; nt < 8; nt++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    int i = g + (e >> 1) * 8, j = nt * 8 + 2 * tq + (e & 1);
+                    float x = s[nt][e] * scale + bf(mybt[i * BLD + i - j + FK - 1]);
+                    s[nt][e] = x;
+                    mx[e >> 1] = fmaxf(mx[e >> 1], x);
+                }
+        } else {
 #pragma unroll
         for (int nt = 0; nt < 8; nt++)
 #pragma unroll
@@ -5213,6 +5241,7 @@ extern "C" __global__ void __launch_bounds__(FW * 32) attend_fa2(const float* q,
                 s[nt][e] = x;
                 mx[e >> 1] = fmaxf(mx[e >> 1], x);
             }
+        }
         float sum[2] = {0.f, 0.f}, corr[2];
 #pragma unroll
         for (int h2 = 0; h2 < 2; h2++) {
