@@ -89,6 +89,8 @@ struct Slot {
     imgs: Vec<(usize, usize, u64)>,
     busy: bool,
     used: u64,
+    /// the model may hold cache memory for the slot (cleared when the slot is reset)
+    held: bool,
 }
 
 /// A reply being written.
@@ -220,6 +222,7 @@ impl Engine {
         };
         self.clock += 1;
         let s = &mut self.slots[i];
+        s.held = true;
         s.busy = true;
         s.used = self.clock;
         Ok((i, cached))
@@ -251,7 +254,7 @@ impl Engine {
             .slots
             .iter()
             .enumerate()
-            .filter(|(i, s)| !s.busy && !s.ids.is_empty() && !except.contains(i))
+            .filter(|(i, s)| !s.busy && s.held && !except.contains(i))
             .min_by_key(|(_, s)| s.used)
             .map(|(i, _)| i)
         else {
@@ -259,6 +262,7 @@ impl Engine {
         };
         self.slots[i].ids.clear();
         self.slots[i].imgs.clear();
+        self.slots[i].held = false;
         self.model.reset(i)?;
         Ok(true)
     }

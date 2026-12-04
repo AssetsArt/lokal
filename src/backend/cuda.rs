@@ -403,28 +403,45 @@ impl Device for Cuda {
         assert!(p % page as u64 == 0 && bytes % page == 0);
         self.ctx.bind_to_thread()?;
         let prop = Self::page_prop(self.ordinal);
-        for off in (0..bytes).step_by(page) {
-            let h = match v.free.pop() {
-                Some(h) => h,
-                None => {
-                    let mut h = 0;
-                    unsafe { sys::cuMemCreate(&mut h, page, &prop, 0) }.result().map_err(|e| {
-                        let (free, total) = self.ctx.mem_get_info().unwrap_or((0, 0));
-                        format!("GPU memory: could not map a {} MB page ({e:?}); {:.1} of {:.1} GB free", page >> 20,
-                                free as f64 / 1e9, total as f64 / 1e9)
-                    })?;
-                    h
-                }
-            };
-            unsafe { sys::cuMemMap(p + off as u64, page, 0, h, 0) }.result()?;
-            v.mapped.insert(p + off as u64, h);
-        }
         let desc = sys::CUmemAccessDesc {
             location: prop.location,
             flags: sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
         };
-        unsafe { sys::cuMemSetAccess(p, bytes, &desc, 1) }.result()?;
-        Ok(())
+        // all pages or none: on an error the pages mapped so far are unmapped and their handles kept for reuse
+        let mut done = 0;
+        let r = (|| -> crate::Result<()> {
+            while done < bytes {
+                let h = match v.free.pop() {
+                    Some(h) => h,
+                    None => {
+                        let mut h = 0;
+                        unsafe { sys::cuMemCreate(&mut h, page, &prop, 0) }.result().map_err(|e| {
+                            let (free, total) = self.ctx.mem_get_info().unwrap_or((0, 0));
+                            format!("GPU memory: could not map a {} MB page ({e:?}); {:.1} of {:.1} GB free", page >> 20,
+                                    free as f64 / 1e9, total as f64 / 1e9)
+                        })?;
+                        h
+                    }
+                };
+                if let Err(e) = unsafe { sys::cuMemMap(p + done as u64, page, 0, h, 0) }.result() {
+                    v.free.push(h);
+                    return Err(e.into());
+                }
+                v.mapped.insert(p + done as u64, h);
+                done += page;
+            }
+            unsafe { sys::cuMemSetAccess(p, bytes, &desc, 1) }.result()?;
+            Ok(())
+        })();
+        if r.is_err() && done > 0 {
+            let _ = unsafe { sys::cuMemUnmap(p, done) }.result();
+            for off in (0..done).step_by(page) {
+                if let Some(h) = v.mapped.remove(&(p + off as u64)) {
+                    v.free.push(h);
+                }
+            }
+        }
+        r
     }
 
     fn unmap(&self, p: Ptr, bytes: usize) -> crate::Result<()> {

@@ -666,10 +666,25 @@ impl Model {
         if pages > self.kv_pages {
             return Err(crate::models::KV_FULL.into());
         }
+        // all caches or none: on an error the ranges mapped so far are unmapped (each map is all or nothing)
+        let mut done: Vec<Ptr> = Vec::with_capacity(2 * n);
+        let mut r = Ok(());
         for c in self.caches.iter().filter(|c| c.paged) {
             let o = (slot * c.stride + have) as u64;
-            self.dev.map(c.kc + o, need - have)?;
-            self.dev.map(c.vc + o, need - have)?;
+            for p in [c.kc + o, c.vc + o] {
+                if r.is_ok() {
+                    r = self.dev.map(p, need - have);
+                    if r.is_ok() {
+                        done.push(p);
+                    }
+                }
+            }
+        }
+        if let Err(e) = r {
+            for p in done {
+                let _ = self.dev.unmap(p, need - have);
+            }
+            return Err(e);
         }
         self.kv_pages -= pages;
         self.kv_mapped[slot] = need;
