@@ -102,6 +102,8 @@ struct Layer {
     e: Part,
     /// p4lb checkpoints: NVFP4 experts (ids < n_p) and binary low-rank experts (n_e of them), else None
     p4lb: Option<(P4, Lb)>,
+    /// p3lb checkpoints: 3-bit P experts (ids < n_p, in `p`) and binary low-rank experts, else None
+    p3lb: Option<Lb>,
 }
 
 /// One attention layer pass's caches for every conversation slot, slot after slot: k/v caches (`ring`
@@ -304,6 +306,8 @@ impl Model {
             // experts: P rows first (3-bit, or NVFP4 in p4lb checkpoints), then E (2-bit) or LB (binary low-rank)
             let lp = format!("lean.layers.{l}.");
             let lowrank = w.has(&format!("{lp}lb_ids"));
+            // p3lb: the P experts in 3 bits as in lean files (p.*), else NVFP4 (p4.*)
+            let p3 = lowrank && w.has(&format!("{lp}p.w13.codes"));
             let second = if lowrank { "lb" } else { "e" };
             let mut router = f32v(&format!("{lp}p.router"))?;
             router.extend(f32v(&format!("{lp}{second}.router"))?);
@@ -317,7 +321,7 @@ impl Model {
             let n_p = w.shape(&format!("{lp}p.router"))?[0];
             let n_e = w.shape(&format!("{lp}{second}.router"))?[0];
             let part = |x: &str| -> crate::Result<Part> {
-                if lowrank {
+                if lowrank && !(p3 && x == "p") {
                     return Ok(Part::default());
                 }
                 Ok(Part {
@@ -327,12 +331,16 @@ impl Model {
                     s2: up(&format!("{lp}{x}.w2.scale"))?,
                 })
             };
-            let p4lb = if lowrank {
+            let lbs = if lowrank {
                 let q = |x: &str| up(&format!("{lp}p4.{x}"));
                 let b = |x: &str| up(&format!("{lp}lb.{x}"));
                 let rank = |x: &str| -> crate::Result<i64> { Ok((w.shape(&format!("{lp}lb.{x}.v"))?[1] / 2) as i64) };
-                let p4 = P4 { w13: q("w13.codes")?, s13: q("w13.scale")?, f13: q("w13.factor")?, w2: q("w2.codes")?,
-                              s2: q("w2.scale")?, f2: q("w2.factor")? };
+                let p4 = if p3 {
+                    P4::default()
+                } else {
+                    P4 { w13: q("w13.codes")?, s13: q("w13.scale")?, f13: q("w13.factor")?, w2: q("w2.codes")?,
+                         s2: q("w2.scale")?, f2: q("w2.factor")? }
+                };
                 let lb = Lb { u13: b("w13.u")?, v13: b("w13.v")?, h13: b("w13.h")?, g13: b("w13.g")?, l13: b("w13.l")?,
                               u2: b("w2.u")?, v2: b("w2.v")?, h2: b("w2.h")?, g2: b("w2.g")?, l2: b("w2.l")?,
                               r13: rank("w13")?, r2: rank("w2")? };
@@ -341,11 +349,18 @@ impl Model {
                 }
                 // the kernels index these without bounds checks: every shape must be the expected one
                 let (inter, n_p, n_lb) = (C.inter, w.shape(&format!("{lp}p_ids"))?[0], w.shape(&format!("{lp}lb_ids"))?[0]);
-                let mut want: Vec<(String, Vec<usize>)> = vec![
-                    ("p4.w13.codes".into(), vec![n_p, 2 * inter, H / 2]), ("p4.w13.scale".into(), vec![n_p, 2 * inter, H / 16]),
-                    ("p4.w13.factor".into(), vec![n_p]), ("p4.w2.codes".into(), vec![n_p, H, inter / 2]),
-                    ("p4.w2.scale".into(), vec![n_p, H, inter / 16]), ("p4.w2.factor".into(), vec![n_p]),
-                ];
+                let mut want: Vec<(String, Vec<usize>)> = if p3 {
+                    vec![
+                        ("p.w13.codes".into(), vec![n_p, 2 * inter, H * 3 / 8]), ("p.w13.scale".into(), vec![n_p, 2 * inter, H / 64]),
+                        ("p.w2.codes".into(), vec![n_p, H, inter * 3 / 8]), ("p.w2.scale".into(), vec![n_p, H, inter / 64]),
+                    ]
+                } else {
+                    vec![
+                        ("p4.w13.codes".into(), vec![n_p, 2 * inter, H / 2]), ("p4.w13.scale".into(), vec![n_p, 2 * inter, H / 16]),
+                        ("p4.w13.factor".into(), vec![n_p]), ("p4.w2.codes".into(), vec![n_p, H, inter / 2]),
+                        ("p4.w2.scale".into(), vec![n_p, H, inter / 16]), ("p4.w2.factor".into(), vec![n_p]),
+                    ]
+                };
                 for (x, n, k, r) in [("w13", 2 * inter, H, lb.r13 as usize), ("w2", H, inter, lb.r2 as usize)] {
                     want.push((format!("lb.{x}.u"), vec![n_lb, n, 2 * r / 8]));
                     want.push((format!("lb.{x}.v"), vec![n_lb, 2 * r, k / 8]));
@@ -356,10 +371,12 @@ impl Model {
                 want.push(("p.router".into(), vec![n_p, H]));
                 want.push(("lb.router".into(), vec![n_lb, H]));
                 for (name, shape) in want {
-                    // bytes per value: codes, scales and signs u8; factors and routers f32; low-rank scales bf16
+                    // bytes per value: codes, NVFP4 scales and signs u8; factors and routers f32; low-rank and 3-bit
+                    // scales bf16
                     let size = if name.ends_with("factor") || name.ends_with("router") {
                         4
-                    } else if name.starts_with("lb.") && !name.ends_with(".u") && !name.ends_with(".v") {
+                    } else if (name.starts_with("lb.") && !name.ends_with(".u") && !name.ends_with(".v"))
+                        || (name.starts_with("p.") && name.ends_with(".scale")) {
                         2
                     } else {
                         1
@@ -383,6 +400,10 @@ impl Model {
                 Some((p4, lb))
             } else {
                 None
+            };
+            let (p4lb, p3lb) = match lbs {
+                Some((_, lb)) if p3 => (None, Some(lb)),
+                other => (other, None),
             };
             let (kconv, vconv, kdyn, vdyn, norm_q, norm_k, norm_v) = if sliding {
                 let n = up(&format!("{p}attn_norm.weight"))?;
@@ -431,6 +452,7 @@ impl Model {
                 p: part("p")?,
                 e: part("e")?,
                 p4lb,
+                p3lb,
             });
         }
         // pass messages: per core layer the queries q, k, v, mlp
@@ -487,7 +509,7 @@ impl Model {
             });
         }
         let t = chunk.max(slots);
-        let lb_rank = layers.iter().filter_map(|l| l.p4lb.map(|(_, b)| b.r13.max(b.r2) as usize)).max().unwrap_or(0);
+        let lb_rank = layers.iter().filter_map(|l| l.p4lb.map(|(_, b)| b).or(l.p3lb)).map(|b| b.r13.max(b.r2) as usize).max().unwrap_or(0);
         let f = |n: usize| gpu.alloc(n * 4);
         let s = Scratch {
             ids: f(t)?,
@@ -728,6 +750,9 @@ impl Model {
         g.topk(s.scores, ly.bias, ne, s.idx, s.wt, t)?;
         if let Some((p4, lb)) = ly.p4lb {
             g.moe_p4lb(s.xn, s.idx, ne, ly.n_p, p4, lb, s.offs, s.pairs, s.a, s.lbt, s.lbx, s.ypair, t)?;
+            conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt, 2)?;
+        } else if let Some(lb) = ly.p3lb {
+            g.moe_p3lb(s.xn, s.idx, ne, ly.n_p, ly.p, lb, s.offs, s.pairs, s.a, s.lbt, s.lbx, s.ypair, t)?;
             conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt, 2)?;
         } else if t <= 2 {
             g.moe_up(s.xn, s.idx, ly.n_p, ly.p, ly.e, s.a, t)?;

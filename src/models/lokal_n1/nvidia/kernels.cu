@@ -1681,6 +1681,7 @@ extern "C" __global__ void moe_up(const float* x, const int* idx, int np, Part P
     if (row >= I) return;
     int e = idx[t * 8 + k];
     bool p = e < np;
+    if (!p && E.w13 == nullptr) return;  // p3lb: the other experts are low-rank (lb_* kernels)
     int le = p ? e : e - np;
     const u8* w13 = p ? P.w13 : E.w13;
     const bf16* s13 = p ? P.s13 : E.s13;
@@ -1711,6 +1712,7 @@ extern "C" __global__ void moe_down8(const float* a, const int* idx, int np, Par
     if (row >= H) return;
     int e = idx[t * 8 + k];
     bool p = e < np;
+    if (!p && E.w2 == nullptr) return;  // p3lb: the other experts are low-rank (lb_* kernels)
     int le = p ? e : e - np;
     const u8* w2 = p ? P.w2 : E.w2;
     const bf16* s2 = p ? P.s2 : E.s2;

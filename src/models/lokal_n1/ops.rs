@@ -125,6 +125,10 @@ pub trait Ops: Send + Sync {
     /// offs: n+1 ints, pairs: 8t ints, a: 8t*I floats, lbt: 8t * 2 * max(r13, r2) floats, lbx: 8t * 2 * H floats.
     fn moe_p4lb(&self, x: Ptr, idx: Ptr, n: usize, np: usize, p: P4, lb: Lb, offs: Ptr, pairs: Ptr, a: Ptr, lbt: Ptr,
                 lbx: Ptr, ypair: Ptr, t: usize) -> crate::Result<()>;
+    /// The experts of a p3lb layer (3-bit P experts as in lean files, ids < np; binary low-rank after): as
+    /// moe_p4lb, each pair's unweighted down rows into ypair [8t, H].
+    fn moe_p3lb(&self, x: Ptr, idx: Ptr, n: usize, np: usize, p: Part, lb: Lb, offs: Ptr, pairs: Ptr, a: Ptr, lbt: Ptr,
+                lbx: Ptr, ypair: Ptr, t: usize) -> crate::Result<()>;
     /// The index of the largest value of each of `rows` rows of z [rows, n] into out [rows].
     fn argmax(&self, z: Ptr, n: usize, out: Ptr, rows: usize) -> crate::Result<()>;
 

@@ -1132,6 +1132,61 @@ impl Ops for Nvidia {
                 Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair))
     }
 
+    fn moe_p3lb(&self, x: Ptr, idx: Ptr, n: usize, np: usize, p: Part, lb: Lb, offs: Ptr, pairs: Ptr, a: Ptr, lbt: Ptr,
+                lbx: Ptr, ypair: Ptr, t: usize) -> crate::Result<()> {
+        let c = &C;
+        let rows = 256 / WARP as usize;
+        let ldt = 2 * lb.r13.max(lb.r2) as usize;
+        let none = Part::default();
+        let (ni, tt) = (c.inter as i64, t as u32);
+        if t <= 2 && std::env::var_os("LOKAL_P4LB_GROUPED").is_none() {
+            // one reply: each token's 8 experts straight from idx (moe_up / moe_down8 skip the low-rank picks)
+            self.moe_up(x, idx, np, p, none, a, t)?;
+            self.go("lb_v8", (div(2 * lb.r13 as usize, rows), 8, tt), 256, 0,
+                    Args::default().p(x).p(idx).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbt).i(ldt as i64))?;
+            self.go("lb_u13_8", (div(c.inter, rows), 8, tt), 256, 0,
+                    Args::default().p(lbt).i(ldt as i64).p(idx).i(np as i64).raw(lb_bytes(lb)).i(ni).f(c.gate_cap)
+                        .f(c.up_cap).p(a))?;
+            self.moe_down8(a, idx, np, p, none, ypair, t)?;
+            self.go("lb_v8", (div(2 * lb.r2 as usize, rows), 8, tt), 256, 0,
+                    Args::default().p(a).p(idx).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbt).i(ldt as i64))?;
+            return self.go("lb_u2_8", (div(c.hidden, rows), 8, tt), 256, 0,
+                           Args::default().p(lbt).i(ldt as i64).p(idx).i(np as i64).raw(lb_bytes(lb)).p(ypair));
+        }
+        self.go("moe_sort", (1, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(offs).p(pairs))?;
+        // P experts: the grouped tensor-core kernels over the P experts only (grid y = np)
+        self.go("moe_up_mma16", (div(c.inter, 32), np as u32, 1), 128, 0,
+                Args::default().p(x).p(offs).p(pairs).i(np as i64).part(p).part(none).i(ni).f(c.gate_cap).f(c.up_cap).p(a))?;
+        self.go("moe_down_mma16", (div(c.hidden, 64), np as u32, 1), 128, 0,
+                Args::default().p(a).p(offs).p(pairs).i(np as i64).part(p).part(none).i(ni).p(ypair))?;
+        if t >= MMA_MIN && std::env::var_os("LOKAL_P4LB_GROUPED").is_none() {
+            // a prompt's tokens: tensor cores, the low-rank inputs scaled per column first
+            let t8 = (8 * t) as u32;
+            self.go("lb_scale", (div(c.hidden, 256), 2, t8), 256, 0,
+                    Args::default().p(x).p(idx).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbx))?;
+            self.go("lb_v_mma", (div(2 * lb.r13 as usize, 64), n as u32, 1), 128, 0,
+                    Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbt).i(ldt as i64))?;
+            self.go("lb_u13_mma", (div(c.inter, 32), n as u32, 1), 128, 0,
+                    Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(ni)
+                        .f(c.gate_cap).f(c.up_cap).p(a))?;
+            self.go("lb_scale", (div(c.inter, 256), 2, t8), 256, 0,
+                    Args::default().p(a).p(idx).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbx))?;
+            self.go("lb_v_mma", (div(2 * lb.r2 as usize, 64), n as u32, 1), 128, 0,
+                    Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbt).i(ldt as i64))?;
+            return self.go("lb_u2_mma", (div(c.hidden, 64), n as u32, 1), 128, 0,
+                           Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair));
+        }
+        self.go("lb_v_g", (div(2 * lb.r13 as usize, rows), n as u32, 1), 256, 0,
+                Args::default().p(x).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbt).i(ldt as i64))?;
+        self.go("lb_u13_g", (div(c.inter, rows), n as u32, 1), 256, 0,
+                Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(ni)
+                    .f(c.gate_cap).f(c.up_cap).p(a))?;
+        self.go("lb_v_g", (div(2 * lb.r2 as usize, rows), n as u32, 1), 256, 0,
+                Args::default().p(a).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbt).i(ldt as i64))?;
+        self.go("lb_u2_g", (div(c.hidden, rows), n as u32, 1), 256, 0,
+                Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair))
+    }
+
     fn argmax(&self, z: Ptr, n: usize, out: Ptr, rows: usize) -> crate::Result<()> {
         self.go("argmax", (rows as u32, 1, 1), 1024, 0, Args::default().p(z).i(n as i64).p(out))
     }
