@@ -5384,6 +5384,12 @@ extern "C" __global__ void __launch_bounds__(128) router_mma(const float* x, con
 }
 
 // moe_sum over bf16 pairs (moe_down_mx2h), same order of sums. grid T, block H / 8 (8 values per thread).
+// The P pairs' rows (idx < np) of Humming's bf16 down rows yh [8T, H] into ypair (f32). grid (H / 256, 8T).
+extern "C" __global__ void ypair_from_h(const bf16* yh, const int* idx, int np, float* ypair) { pdl_start();
+    long q = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < H && idx[q] < np) ypair[q * H + i] = bf(yh[q * H + i]);
+}
 extern "C" __global__ void moe_sum_h(const bf16* ypair, const float* wt, float* out) { pdl_start();
     int t = blockIdx.x, i = threadIdx.x * 8;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};

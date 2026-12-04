@@ -44,7 +44,7 @@ const KERNELS: &[&str] = &[
     "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "gate_rms", "sink_lg", "mix_w", "widen", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8", "lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16",
-    "lb_scale", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma",
+    "lb_scale", "ypair_from_h", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
 const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "attend_fa", "attend_fa2", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "moe_up_few", "moe_down_few", "q4s_few",
@@ -277,13 +277,15 @@ impl Nvidia {
         Ok((dc, ds))
     }
 
-    /// The experts of a prompt on Humming (false: not available or out of memory; lokal's kernels then run).
+    /// The experts of a prompt on Humming (None: not available or out of memory; lokal's kernels then run): the
+    /// weighted sum into `out`, or with out == 0 (n == np: the P experts only) each pair's down rows as bf16
+    /// [8t, H] in the returned staged buffer (ypair unused).
     #[allow(clippy::too_many_arguments)]
     fn moe_humming(&self, x: Ptr, wt: Ptr, n: usize, np: usize, p: Part, e: Part, offs: Ptr, pairs: Ptr, a: Ptr,
-                   ypair: Ptr, out: Ptr, t: usize) -> crate::Result<bool> {
-        let Some(h) = self.hum.as_ref() else { return Ok(false) };
+                   ypair: Ptr, out: Ptr, t: usize) -> crate::Result<Option<Ptr>> {
+        let Some(h) = self.hum.as_ref() else { return Ok(None) };
         if self.hum_off.load(std::sync::atomic::Ordering::Relaxed) || std::env::var_os("LOKAL_HUMMING_OFF").is_some() {
-            return Ok(false);
+            return Ok(None);
         }
         let c = &C;
         let (hh, ii) = (c.hidden, c.inter);
@@ -302,7 +304,7 @@ impl Nvidia {
             Err(err) => {
                 eprintln!("lokal: Humming weights do not fit ({err}); using lokal's own expert kernels");
                 self.hum_off.store(true, std::sync::atomic::Ordering::Relaxed);
-                return Ok(false);
+                return Ok(None);
             }
         };
         let bm = hum_block_m(t, n);
@@ -311,12 +313,14 @@ impl Nvidia {
         let gu_b = 8 * t * 2 * ii * 2;
         let so_b = 2 * cap * 4;
         let ei_b = 2 * (cap / bm) * 4;
-        let base = self.stage(xb_b + gu_b + so_b + ei_b + 64)?;
+        let yh_b = if out == 0 { 8 * t * hh * 2 } else { 0 };
+        let base = self.stage(xb_b + gu_b + so_b + ei_b + 64 + 256 + yh_b)?;
         let xb = base;
         let gu = xb + xb_b as u64;
         let so = gu + gu_b as u64;
         let ei = so + so_b as u64;
         let ntp = ei + ei_b as u64;
+        let ypair = if out == 0 { (ntp + 64 + 255) & !255 } else { ypair };
         let xb = self.bf16_in(x, t, hh, xb)?;
         self.go("hum_align", (1, 1, 1), 1024, 0,
                 Args::default().p(offs).p(pairs).i(np as i64).i(n as i64).i(t as i64).i(cap as i64).p(so).p(ei).p(ntp).i(bm as i64))?;
@@ -339,8 +343,10 @@ impl Nvidia {
             h.gemm(&self.gpu, false, bits, a, wc, ypair, ws, so + (q * cap * 4) as u64, ei + (q * (cap / bm) * 4) as u64,
                    ntp + (q * 4) as u64, 8 * t, 1, bm)?;
         }
-        self.go("moe_sum_h", (t as u32, 1, 1), (hh / 8) as u32, 0, Args::default().p(ypair).p(wt).p(out))?;
-        Ok(true)
+        if out != 0 {
+            self.go("moe_sum_h", (t as u32, 1, 1), (hh / 8) as u32, 0, Args::default().p(ypair).p(wt).p(out))?;
+        }
+        Ok(Some(ypair))
     }
 
     /// Humming in use for prompts.
@@ -864,6 +870,12 @@ impl Ops for Nvidia {
 
     fn sconv(&self, x: Ptr, w: Ptr, dyn_: Ptr, state: Ptr, out: Ptr, t: usize, c: usize, round: bool, add: Ptr,
              wt: Ptr, fmt: u32) -> crate::Result<()> {
+        if t >= MMA_MIN && wt != 0 && c == C.hidden {
+            // a prompt's experts (y8 [t, 8, H]): their weighted sum first (in parallel), then as below
+            let y = self.stage(t * c * 4)?;
+            self.go("moe_sum", (div(c, 256), t as u32, 1), 256, 0, Args::default().p(x).p(wt).p(y))?;
+            return self.sconv(y, w, dyn_, state, out, t, c, round, add, 0, fmt);
+        }
         if t >= MMA_MIN && wt == 0 {
             // x as Humming's bf16 output when the matrix before ran there
             let (xh, ld) = self.view(x);
@@ -1005,7 +1017,7 @@ impl Ops for Nvidia {
             // Humming-style tiles (moe_up_hm / moe_down_hm) unless LOKAL_MOE_MX2
             let hm = mx2 && out != 0 && std::env::var_os("LOKAL_YPAIR_F32").is_none() && std::env::var_os("LOKAL_MOE_MX2").is_none()
                 && !tall && c.inter % 128 == 0 && c.hidden % 256 == 0 && c.hidden / 64 <= 36;
-            if hm && self.moe_humming(x, wt, n, np, p, e, offs, pairs, a, ypair, out, t)? {
+            if hm && self.moe_humming(x, wt, n, np, p, e, offs, pairs, a, ypair, out, t)?.is_some() {
                 return Ok(());
             }
             if hm {
@@ -1166,6 +1178,12 @@ impl Ops for Nvidia {
                 self.go("moe_down_few", (div(c.hidden, 64), np as u32, 1), 128 * moe_kh(), self.few_smem[4],
                         Args::default().p(ah).p(offs).p(pairs).i(np as i64).part(p).part(none).i(ni).p(ypair))?;
             }
+        } else if let Some(yh) = (np > 0 && t >= MMA_MIN).then(|| self.moe_humming(x, 0, np, np, p, none, offs, pairs, a, 0, 0, t))
+            .transpose()?.flatten()
+        {
+            // a prompt: P experts on Humming (bf16 rows), into ypair's P rows
+            self.go("ypair_from_h", (div(c.hidden, 256), (8 * t) as u32, 1), 256, 0,
+                    Args::default().p(yh).p(idx).i(np as i64).p(ypair))?;
         } else {
             self.go("moe_up_mma16", (div(c.inter, 32), np as u32, 1), 128, 0,
                     Args::default().p(x).p(offs).p(pairs).i(np as i64).part(p).part(none).i(ni).f(c.gate_cap).f(c.up_cap).p(a))?;
