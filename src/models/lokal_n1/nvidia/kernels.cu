@@ -1824,7 +1824,9 @@ __device__ __forceinline__ void rows_dot(const u8* row, const bf16* srow, const 
     for (int u = lane; u < K / 8; u += WARP) {
         float v[8];
         unit_vals<BITS>(row, u, bf(srow[u / 8]), v);
-        for (int j = 0; j < nx; j++) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            if (j >= nx) break;
             const bf16* xr = xs + j * K + u * 8;
             float a = 0.f;
 #pragma unroll
@@ -1867,7 +1869,9 @@ extern "C" __global__ void moe_up_g(const float* x, const int* offs, const int* 
             rows_dot<2>(base + (long)row * rb, sbase + (long)row * sb, xs, H, nx, g);
             rows_dot<2>(base + (long)(row + I) * rb, sbase + (long)(row + I) * sb, xs, H, nx, u);
         }
-        for (int j = 0; j < nx; j++) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            if (j >= nx) break;
             float gg = rbf(warp_sum(g[j])), uu = rbf(warp_sum(u[j]));
             if (threadIdx.x % WARP == 0) {
                 float v = (tanhf(gg / gcap) * gcap) * sigm(gg) * (tanhf(uu / ucap) * ucap);
@@ -1905,7 +1909,9 @@ extern "C" __global__ void moe_down_g(const float* a, const int* offs, const int
         for (int j = 0; j < 8; j++) acc[j] = 0.f;
         if (bits == 3) rows_dot<3>(rowp, srow, as, I, nx, acc);
         else rows_dot<2>(rowp, srow, as, I, nx, acc);
-        for (int j = 0; j < nx; j++) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            if (j >= nx) break;
             float y = rbf(warp_sum(acc[j]));
             if (threadIdx.x % WARP == 0) ypair[(long)pairs[b + c0 + j] * H + row] = y;
         }
@@ -2055,7 +2061,9 @@ __device__ __forceinline__ void p4_rows_dot(const u8* row, const u8* srow, float
         float s = e4m3(srow[u / 2]) * f, v[8];
 #pragma unroll
         for (int i = 0; i < 8; i++) v[i] = FP4[(w >> (4 * i)) & 15u] * s;
-        for (int j = 0; j < nx; j++) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            if (j >= nx) break;
             const bf16* xr = xs + j * K + u * 8;
             float a = 0.f;
 #pragma unroll
@@ -2073,7 +2081,9 @@ __device__ __forceinline__ void sign_rows_dot(const u8* row, const bf16* cs, con
         float v[8];
 #pragma unroll
         for (int i = 0; i < 8; i++) v[i] = ((b >> i) & 1u ? 1.f : -1.f) * bf(cs[u * 8 + i]);
-        for (int j = 0; j < nx; j++) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            if (j >= nx) break;
             const bf16* xr = xs + j * K + u * 8;
             float a = 0.f;
 #pragma unroll
@@ -2088,13 +2098,15 @@ __device__ __forceinline__ void sign_rows_dot2(const u8* row, const bf16* ts, in
     int lane = threadIdx.x % WARP;
     for (int u = lane; u < 2 * r / 8; u += WARP) {
         unsigned b = row[u];
-        float* acc = u * 8 < r ? a0 : a1;
-        for (int j = 0; j < nx; j++) {
+        bool first = u * 8 < r;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            if (j >= nx) break;
             const bf16* tr = ts + j * 2 * r + u * 8;
             float a = 0.f;
 #pragma unroll
             for (int i = 0; i < 8; i++) a += (b >> i) & 1u ? bf(tr[i]) : -bf(tr[i]);
-            acc[j] += a;
+            if (first) a0[j] += a; else a1[j] += a;
         }
     }
 }
@@ -2131,7 +2143,9 @@ extern "C" __global__ void p4_up_g(const float* x, const int* offs, const int* p
         for (int j = 0; j < 8; j++) { g[j] = 0.f; u[j] = 0.f; }
         p4_rows_dot(base + (long)(2 * row) * rb, sbase + (long)(2 * row) * sb, f, xs, H, nx, g);
         p4_rows_dot(base + (long)(2 * row + 1) * rb, sbase + (long)(2 * row + 1) * sb, f, xs, H, nx, u);
-        for (int j = 0; j < nx; j++) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            if (j >= nx) break;
             float gg = rbf(warp_sum(g[j])), uu = rbf(warp_sum(u[j]));
             if (threadIdx.x % WARP == 0) {
                 float v = (tanhf(gg / gcap) * gcap) * sigm(gg) * (tanhf(uu / ucap) * ucap);
@@ -2163,7 +2177,9 @@ extern "C" __global__ void p4_down_g(const float* a, const int* offs, const int*
         float acc[8];
         for (int j = 0; j < 8; j++) acc[j] = 0.f;
         p4_rows_dot(rowp, srow, f, as, I, nx, acc);
-        for (int j = 0; j < nx; j++) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            if (j >= nx) break;
             float y = rbf(warp_sum(acc[j]));
             if (threadIdx.x % WARP == 0) ypair[(long)pairs[b + c0 + j] * H + row] = y;
         }
@@ -2175,7 +2191,7 @@ extern "C" __global__ void p4_down_g(const float* a, const int* offs, const int*
 // block 256.
 extern "C" __global__ void lb_v_g(const float* in, const int* offs, const int* pairs, int np, Lb B, int which, int I,
                                   float* t, int ldt) { pdl_start();
-    __shared__ bf16 xs[8 * H];
+    extern __shared__ bf16 xs[];  // 8 rows of K: 16 K bytes at launch
     int e = blockIdx.y;
     if (e < np) return;
     int b = offs[e], cnt = offs[e + 1] - b;
@@ -2197,7 +2213,9 @@ extern "C" __global__ void lb_v_g(const float* in, const int* offs, const int* p
         for (int q = 0; q < 8; q++) acc[q] = 0.f;
         sign_rows_dot(V + ((long)le * 2 * r + j) * (K / 8), G + ((long)le * 2 + p) * K, xs, K, nx, acc);
         float ls = bf(L[((long)le * 2 + p) * r + j - p * r]);
-        for (int q = 0; q < nx; q++) {
+#pragma unroll
+        for (int q = 0; q < 8; q++) {
+            if (q >= nx) break;
             float v = warp_sum(acc[q]) * ls;
             if (threadIdx.x % WARP == 0) t[(long)pairs[b + c0 + q] * ldt + j] = rbf(v);
         }
@@ -2208,7 +2226,7 @@ extern "C" __global__ void lb_v_g(const float* in, const int* offs, const int* p
 // a[pair, i]. grid (I / (block/WARP), n), block 256.
 extern "C" __global__ void lb_u13_g(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B, int I,
                                     float gcap, float ucap, float* a) { pdl_start();
-    __shared__ bf16 ts[8 * H];
+    extern __shared__ bf16 ts[];  // 8 rows of 2r: 32 r bytes at launch
     int e = blockIdx.y;
     if (e < np) return;
     int b = offs[e], cnt = offs[e + 1] - b;
@@ -2231,7 +2249,9 @@ extern "C" __global__ void lb_u13_g(const float* t, int ldt, const int* offs, co
         sign_rows_dot2(U + (long)row * (2 * r / 8), ts, r, nx, g0, g1);
         sign_rows_dot2(U + (long)(row + I) * (2 * r / 8), ts, r, nx, u0, u1);
         float hg0 = bf(hh[row]), hg1 = bf(hh[n + row]), hu0 = bf(hh[row + I]), hu1 = bf(hh[n + row + I]);
-        for (int q = 0; q < nx; q++) {
+#pragma unroll
+        for (int q = 0; q < 8; q++) {
+            if (q >= nx) break;
             float gg = rbf(hg0 * warp_sum(g0[q]) + hg1 * warp_sum(g1[q]));
             float uu = rbf(hu0 * warp_sum(u0[q]) + hu1 * warp_sum(u1[q]));
             if (threadIdx.x % WARP == 0) {
@@ -2361,7 +2381,7 @@ extern "C" __global__ void lb_u2_8(const float* t, int ldt, const int* idx, int 
 // n), block 256.
 extern "C" __global__ void lb_u2_g(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
                                    float* ypair) { pdl_start();
-    __shared__ bf16 ts[8 * H];
+    extern __shared__ bf16 ts[];  // 8 rows of 2r: 32 r bytes at launch
     int e = blockIdx.y;
     if (e < np) return;
     int b = offs[e], cnt = offs[e + 1] - b;
@@ -2383,7 +2403,9 @@ extern "C" __global__ void lb_u2_g(const float* t, int ldt, const int* offs, con
         for (int q = 0; q < 8; q++) { a0[q] = 0.f; a1[q] = 0.f; }
         sign_rows_dot2(U, ts, r, nx, a0, a1);
         float h0 = bf(hh[row]), h1 = bf(hh[H + row]);
-        for (int q = 0; q < nx; q++) {
+#pragma unroll
+        for (int q = 0; q < 8; q++) {
+            if (q >= nx) break;
             float y = rbf(h0 * warp_sum(a0[q]) + h1 * warp_sum(a1[q]));
             if (threadIdx.x % WARP == 0) ypair[(long)pairs[b + c0 + q] * H + row] = y;
         }
@@ -3681,9 +3703,9 @@ extern "C" __global__ void __launch_bounds__(128, 3) p4_down_mma(const float* a,
 
 // Low-rank first product: t[pair, j] = l_p * (V[j] . xg[pair, p]) for the 64 rank rows j of this block (one path).
 // grid (2 rmax / TN, n), block 128.
-extern "C" __global__ void __launch_bounds__(128, 3) lb_v_mma(const float* xg, const int* offs, const int* pairs, int np, Lb B,
-                                                             int which, int I, float* t, int ldt) { pdl_start();
-    __shared__ GemmSmem sm;
+template <int MT, typename SM>
+__device__ __forceinline__ void lb_v_mma_t(const float* xg, const int* offs, const int* pairs, int np, Lb B,
+                                                             int which, int I, float* t, int ldt, SM& sm) {
     float (*Cs)[TN + 4] = sm.Cs;
     int e = blockIdx.y;
     if (e < np) return;
@@ -3693,27 +3715,38 @@ extern "C" __global__ void __launch_bounds__(128, 3) lb_v_mma(const float* xg, c
     int le = e - np, K = which ? I : H, p = r0 < r ? 0 : 1;
     const u8* V = (which ? B.v2 : B.v13) + (long)le * 2 * r * (K / 8);
     const bf16* L = (which ? B.l2 : B.l13) + ((long)le * 2 + p) * r;
-    for (int c0 = 0; c0 < cnt; c0 += TM) {
-        float acc[4][2][4] = {};
-        tile_gemm<4>(
+    for (int c0 = 0; c0 < cnt; c0 += 16 * MT) {
+        float acc[MT][2][4] = {};
+        tile_gemm<MT>(
             1, 64, K,
             [&](int i) -> const float* { return c0 + i < cnt ? xg + ((long)pairs[b + c0 + i] * 2 + p) * K : (const float*)0; },
             [&](int i) -> const u8* { return V + (long)(r0 + i) * (K / 8); },
             [&](int) -> OneScale { return OneScale{}; },
             sm.in.Xs, sm.in.Ws, sm.in.Ss, acc);
-        store_tile<4>(acc, Cs);
+        store_tile<MT>(acc, Cs);
         __syncthreads();
-        for (int q = threadIdx.x; q < TM * TN; q += blockDim.x) {
+        for (int q = threadIdx.x; q < 16 * MT * TN; q += blockDim.x) {
             int m = q / TN, j = q % TN;
             if (c0 + m < cnt) t[(long)pairs[b + c0 + m] * ldt + r0 + j] = rbf(Cs[m][j] * bf(L[r0 + j - p * r]));
         }
         __syncthreads();
     }
 }
-
-extern "C" __global__ void __launch_bounds__(128, 3) lb_u13_mma(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
-                                                               int I, float gcap, float ucap, float* a) { pdl_start();
+extern "C" __global__ void __launch_bounds__(128, 3) lb_v_mma(const float* xg, const int* offs, const int* pairs, int np, Lb B,
+                                                             int which, int I, float* t, int ldt) { pdl_start();
     __shared__ GemmSmem sm;
+    lb_v_mma_t<4>(xg, offs, pairs, np, B, which, I, t, ldt, sm);
+}
+// as lb_v_mma, 16-token tiles (writing several replies: an expert has few of the step's tokens)
+extern "C" __global__ void __launch_bounds__(128, 6) lb_v_mma16(const float* xg, const int* offs, const int* pairs, int np, Lb B,
+                                                             int which, int I, float* t, int ldt) { pdl_start();
+    __shared__ GemmSmem16 sm;
+    lb_v_mma_t<1>(xg, offs, pairs, np, B, which, I, t, ldt, sm);
+}
+
+template <int MT, typename SM>
+__device__ __forceinline__ void lb_u13_mma_t(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
+                                                               int I, float gcap, float ucap, float* a, SM& sm) {
     float (*Cs)[TN + 4] = sm.Cs;
     int e = blockIdx.y;
     if (e < np) return;
@@ -3722,17 +3755,17 @@ extern "C" __global__ void __launch_bounds__(128, 3) lb_u13_mma(const float* t, 
     int le = e - np, r = (int)B.r13, n = 2 * I, r0 = blockIdx.x * 32;
     const u8* U = B.u13 + (long)le * n * (2 * r / 8);
     const bf16* hh = B.h13 + (long)le * 2 * n;
-    for (int c0 = 0; c0 < cnt; c0 += TM) {
-        float acc[4][2][4] = {};
-        tile_gemm<4>(
+    for (int c0 = 0; c0 < cnt; c0 += 16 * MT) {
+        float acc[MT][2][4] = {};
+        tile_gemm<MT>(
             1, 64, 2 * r,
             [&](int i) -> const float* { return c0 + i < cnt ? t + (long)pairs[b + c0 + i] * ldt : (const float*)0; },
             [&](int i) -> const u8* { return U + (long)(r0 + i % 32 + (i / 32) * I) * (2 * r / 8); },
             [&](int i) -> PathScale { return PathScale{hh, n, r, r0 + i % 32 + (i / 32) * I}; },
             sm.in.Xs, sm.in.Ws, sm.in.Ss, acc);
-        store_tile<4>(acc, Cs);
+        store_tile<MT>(acc, Cs);
         __syncthreads();
-        for (int q = threadIdx.x; q < TM * 32; q += blockDim.x) {
+        for (int q = threadIdx.x; q < 16 * MT * 32; q += blockDim.x) {
             int m = q / 32, j = q % 32;
             if (c0 + m < cnt) {
                 float g = rbf(Cs[m][j]), u = rbf(Cs[m][32 + j]);
@@ -3742,10 +3775,21 @@ extern "C" __global__ void __launch_bounds__(128, 3) lb_u13_mma(const float* t, 
         __syncthreads();
     }
 }
-
-extern "C" __global__ void __launch_bounds__(128, 3) lb_u2_mma(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
-                                                              float* ypair) { pdl_start();
+extern "C" __global__ void __launch_bounds__(128, 3) lb_u13_mma(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
+                                                               int I, float gcap, float ucap, float* a) { pdl_start();
     __shared__ GemmSmem sm;
+    lb_u13_mma_t<4>(t, ldt, offs, pairs, np, B, I, gcap, ucap, a, sm);
+}
+// as lb_u13_mma, 16-token tiles (writing several replies: an expert has few of the step's tokens)
+extern "C" __global__ void __launch_bounds__(128, 6) lb_u13_mma16(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
+                                                               int I, float gcap, float ucap, float* a) { pdl_start();
+    __shared__ GemmSmem16 sm;
+    lb_u13_mma_t<1>(t, ldt, offs, pairs, np, B, I, gcap, ucap, a, sm);
+}
+
+template <int MT, typename SM>
+__device__ __forceinline__ void lb_u2_mma_t(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
+                                                              float* ypair, SM& sm) {
     float (*Cs)[TN + 4] = sm.Cs;
     int e = blockIdx.y;
     if (e < np) return;
@@ -3754,22 +3798,33 @@ extern "C" __global__ void __launch_bounds__(128, 3) lb_u2_mma(const float* t, i
     int le = e - np, r = (int)B.r2, r0 = blockIdx.x * TN;
     const u8* U = B.u2 + (long)le * H * (2 * r / 8);
     const bf16* hh = B.h2 + (long)le * 2 * H;
-    for (int c0 = 0; c0 < cnt; c0 += TM) {
-        float acc[4][2][4] = {};
-        tile_gemm<4>(
+    for (int c0 = 0; c0 < cnt; c0 += 16 * MT) {
+        float acc[MT][2][4] = {};
+        tile_gemm<MT>(
             1, 64, 2 * r,
             [&](int i) -> const float* { return c0 + i < cnt ? t + (long)pairs[b + c0 + i] * ldt : (const float*)0; },
             [&](int i) -> const u8* { return U + (long)(r0 + i) * (2 * r / 8); },
             [&](int i) -> PathScale { return PathScale{hh, H, r, r0 + i}; },
             sm.in.Xs, sm.in.Ws, sm.in.Ss, acc);
-        store_tile<4>(acc, Cs);
+        store_tile<MT>(acc, Cs);
         __syncthreads();
-        for (int q = threadIdx.x; q < TM * TN; q += blockDim.x) {
+        for (int q = threadIdx.x; q < 16 * MT * TN; q += blockDim.x) {
             int m = q / TN, j = q % TN;
             if (c0 + m < cnt) ypair[(long)pairs[b + c0 + m] * H + r0 + j] = rbf(Cs[m][j]);
         }
         __syncthreads();
     }
+}
+extern "C" __global__ void __launch_bounds__(128, 3) lb_u2_mma(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
+                                                              float* ypair) { pdl_start();
+    __shared__ GemmSmem sm;
+    lb_u2_mma_t<4>(t, ldt, offs, pairs, np, B, ypair, sm);
+}
+// as lb_u2_mma, 16-token tiles (writing several replies: an expert has few of the step's tokens)
+extern "C" __global__ void __launch_bounds__(128, 6) lb_u2_mma16(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
+                                                              float* ypair) { pdl_start();
+    __shared__ GemmSmem16 sm;
+    lb_u2_mma_t<1>(t, ldt, offs, pairs, np, B, ypair, sm);
 }
 
 // ---------------------------------------------------------------------------

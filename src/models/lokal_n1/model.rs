@@ -752,7 +752,8 @@ impl Model {
             g.moe_p4lb(s.xn, s.idx, ne, ly.n_p, p4, lb, s.offs, s.pairs, s.a, s.lbt, s.lbx, s.ypair, t)?;
             conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt, 2)?;
         } else if let Some(lb) = ly.p3lb {
-            g.moe_p3lb(s.xn, s.idx, ne, ly.n_p, ly.p, lb, s.offs, s.pairs, s.a, s.lbt, s.lbx, s.ypair, t)?;
+            let batch = matches!(rows, Rows::Batch).then_some((s.xh, s.ah));
+            g.moe_p3lb(s.xn, s.idx, ne, ly.n_p, ly.p, lb, s.offs, s.pairs, s.a, s.lbt, s.lbx, s.ypair, t, batch)?;
             conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt, 2)?;
         } else if t <= 2 {
             g.moe_up(s.xn, s.idx, ly.n_p, ly.p, ly.e, s.a, t)?;
