@@ -45,7 +45,7 @@ const KERNELS: &[&str] = &[
     "lb_v_swf1", "lb_v2_swf1", "lb_v_sw1", "lb_v2_sw1", "lb_u13_sw1", "lb_u2_sw1", "lb_v_sw2", "lb_v2_sw2", "lb_u13_sw2", "lb_u2_sw2", "lb_v_sw4", "lb_v2_sw4", "lb_u13_sw4", "lb_u2_sw4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8", "lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16",
-    "lb_scale", "moe_sum_mix", "kv_ring_copy", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "to_p32", "lb_v_mx", "lb_u13_mx2", "lb_u2_mx2",
+    "lb_scale", "moe_sum_mix", "kv_ring_copy", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "to_p32", "lb_v_mx", "lb_u13_mx2", "lb_u13_mx2p", "lb_u2_mx2",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
 const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "attend_fa", "attend_fa2", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "moe_up_few", "moe_down_few", "q4s_few",
@@ -1303,12 +1303,14 @@ impl Ops for Nvidia {
             }
             self.go(kv, (2 * div(lb.r13 as usize, wv), n as u32, z), 256, 0,
                     Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(fw).i(ni).p(lbt).i(ldt as i64))?;
-            self.go(ku13, (div(c.inter, wu13), n as u32, z), 256, 0,
+            // a prompt with g folded: the activations go straight to lbx as bf16 P32 rows (LOKAL_LB_PH_OFF: f32 a + to_p32)
+            let ph13 = fold && ku13 == "lb_u13_mx2" && std::env::var_os("LOKAL_LB_PH_OFF").is_none();
+            self.go(if ph13 { "lb_u13_mx2p" } else { ku13 }, (div(c.inter, wu13), n as u32, z), 256, 0,
                     Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(ni)
-                        .f(c.gate_cap).f(c.up_cap).p(a))?;
-            if fold {
+                        .f(c.gate_cap).f(c.up_cap).p(if ph13 { lbx } else { a }))?;
+            if fold && !ph13 {
                 self.go("to_p32", (div(c.inter, 512), t8, 1), 256, 0, Args::default().p(a).i(c.inter as i64).p(lbx))?;
-            } else {
+            } else if !fold {
                 self.go("lb_scale_h", (div(c.inter, 512), t8, 1), 256, 0,
                         Args::default().p(a).p(idx).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbx))?;
             }

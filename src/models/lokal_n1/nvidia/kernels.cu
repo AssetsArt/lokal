@@ -5497,7 +5497,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) moe_down_mx2h(const bf16* a
 // (The first product stays on mx_gemm: its rows are per path, and 256-row blocks would idle at r = 576.)
 // Second product of w13 and SwiGLU: 128 gate rows (warps 0-3) and their up rows (warps 4-7) a block, a[pair, i] (f32).
 // grid (I / 128, n).
-template <int MT, typename SMT>
+// PH: a is written as bf16 rows in the P32 order (the folded second first product's input: no to_p32 pass).
+template <int MT, typename SMT, bool PH = false>
 __device__ __forceinline__ void lb_u13_mx2_body(const bf16* th, int ldt, const int* offs, const int* pairs, int np, const Lb& B,
                                                 int I, float gcap, float ucap, float* a, SMT& sm) {
     int e = blockIdx.y;
@@ -5534,12 +5535,25 @@ __device__ __forceinline__ void lb_u13_mx2_body(const bf16* th, int ldt, const i
                 for (int q = 0; q < 4; q++) {
                     int m = mt * 16 + g + (q >> 1) * 8, row = c0 + m;
                     if (row >= cnt) continue;
-                    float* ar = a + (long)pairs[b + row] * I + r0;
+                    float v[4];
 #pragma unroll
                     for (int nt = 0; nt < 4; nt++) {
                         int c = 32 * w + nt * 8 + 2 * t + (q & 1);
                         float gg = rbf(acc[mt][nt][q]), u = rbf(sm.Us[m][c]);
-                        ar[c] = rbf((tanhf(gg / gcap) * gcap) * sigm(gg) * (tanhf(u / ucap) * ucap));
+                        v[nt] = rbf((tanhf(gg / gcap) * gcap) * sigm(gg) * (tanhf(u / ucap) * ucap));
+                    }
+                    if (PH) {
+                        // columns c and c + 16 (n tiles nt, nt + 2) are side by side in the P32 order
+                        bf16* ah = (bf16*)a + (long)pairs[b + row] * I + r0 + 32 * w;
+#pragma unroll
+                        for (int nt = 0; nt < 2; nt++) {
+                            int j = nt * 8 + 2 * t + (q & 1);
+                            *(unsigned*)(ah + 2 * j) = pack2h(v[nt], v[nt + 2]);
+                        }
+                    } else {
+                        float* ar = a + (long)pairs[b + row] * I + r0;
+#pragma unroll
+                        for (int nt = 0; nt < 4; nt++) ar[32 * w + nt * 8 + 2 * t + (q & 1)] = v[nt];
                     }
                 }
         }
@@ -5550,6 +5564,12 @@ extern "C" __global__ void __launch_bounds__(256, 1) lb_u13_mx2(const bf16* th, 
                                                                Lb B, int I, float gcap, float ucap, float* a) { pdl_start();
     __shared__ Mx2Smem sm;
     lb_u13_mx2_body<4>(th, ldt, offs, pairs, np, B, I, gcap, ucap, a, sm);
+}
+// The same with a as bf16 P32 rows (PH).
+extern "C" __global__ void __launch_bounds__(256, 1) lb_u13_mx2p(const bf16* th, int ldt, const int* offs, const int* pairs, int np,
+                                                                Lb B, int I, float gcap, float ucap, float* a) { pdl_start();
+    __shared__ Mx2Smem sm;
+    lb_u13_mx2_body<4, Mx2Smem, true>(th, ldt, offs, pairs, np, B, I, gcap, ucap, a, sm);
 }
 // At most 16 tokens per expert: one 16-row tile (fewer registers, more blocks per SM).
 extern "C" __global__ void __launch_bounds__(256, 2) lb_u13_mx2_s(const bf16* th, int ldt, const int* offs, const int* pairs, int np,
