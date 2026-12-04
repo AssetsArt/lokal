@@ -42,6 +42,7 @@ const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
     "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "gate_rms", "sink_lg", "mix_w", "widen", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4", "router_b", "gate_outb", "lb_v2_mx", "lb_v_mx_s", "lb_v2_mx_s", "lb_u13_mx2_s", "lb_u2_mx2_s", "lb_v_mx_m", "lb_v2_mx_m", "lb_u13_mx2_m", "lb_u2_mx2_m",
+    "lb_v_sw1", "lb_v2_sw1", "lb_u13_sw1", "lb_u2_sw1", "lb_v_sw2", "lb_v2_sw2", "lb_u13_sw2", "lb_u2_sw2", "lb_v_sw4", "lb_v2_sw4", "lb_u13_sw4", "lb_u2_sw4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8", "lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16",
     "lb_scale", "moe_sum_mix", "kv_ring_copy", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "lb_v_mx", "lb_u13_mx2", "lb_u2_mx2",
@@ -1221,7 +1222,15 @@ impl Ops for Nvidia {
             // at most 16 / 32 tokens per expert (t <= 16 / 32): one / two 16-row tiles per block (fewer registers, more
             // blocks per SM) unless LOKAL_LB_MT4
             let mt4 = std::env::var_os("LOKAL_LB_MT4").is_some();
-            let (kv, kv2, ku13, ku2, wv, wu13, wu2) = if t <= 16 && !mt4 {
+            // up to 32 tokens: swapped tiles (weights 16 rows, tokens 8; kernels.cu sw_gemm1) unless LOKAL_LB_SW_OFF
+            let sw = !mt4 && std::env::var_os("LOKAL_LB_SW_OFF").is_none();
+            let (kv, kv2, ku13, ku2, wv, wu13, wu2) = if sw && t <= 8 {
+                ("lb_v_sw1", "lb_v2_sw1", "lb_u13_sw1", "lb_u2_sw1", 128, 128, 256)
+            } else if sw && t <= 16 {
+                ("lb_v_sw2", "lb_v2_sw2", "lb_u13_sw2", "lb_u2_sw2", 128, 128, 256)
+            } else if sw && t <= 32 {
+                ("lb_v_sw4", "lb_v2_sw4", "lb_u13_sw4", "lb_u2_sw4", 128, 128, 256)
+            } else if t <= 16 && !mt4 {
                 ("lb_v_mx_s", "lb_v2_mx_s", "lb_u13_mx2_s", "lb_u2_mx2_s", 128, 128, 256)
             } else if t <= 32 && !mt4 {
                 ("lb_v_mx_m", "lb_v2_mx_m", "lb_u13_mx2_m", "lb_u2_mx2_m", 128, 128, 256)

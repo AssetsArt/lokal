@@ -503,7 +503,9 @@ fn check(a: Args) -> Result<()> {
             // from 16 on, the prefix read in one chunk, or two halves from 32 tokens on
             if hid == 0 && ids.len() > 16 {
                 let (mut cd, mut ct) = (Vec::new(), 0);
-                for i in (16..ids.len()).step_by(8) {
+                // LOKAL_CHECK_STEP=1: every position (a larger sample of the few-token kernels)
+                let step = std::env::var("LOKAL_CHECK_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).max(1);
+                for i in (16..ids.len()).step_by(step) {
                     e.reset();
                     e.model.reset(0)?;
                     if i >= 32 {

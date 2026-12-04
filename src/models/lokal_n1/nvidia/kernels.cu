@@ -5561,6 +5561,263 @@ extern "C" __global__ void __launch_bounds__(256, 2) lb_u2_mx2_m(const bf16* th,
     lb_u2_mx2_body<2>(th, ldt, offs, pairs, np, B, ypair, sm);
 }
 
+// ---------------------------------------------------------------------------
+// LB experts with few tokens each (a step of a few replies: ~4-8 tokens per expert), swapped tiles: the 1-bit weight
+// rows are the A operand (16 rows a tile) and the tokens the B operand (8 a tile), so an expert with 8 or fewer tokens
+// costs half the mma work of 16-token tiles. The A fragment of rows (g, g + 8) is the pair of B fragments the mx
+// kernels decode for n tiles g and 8 + g, so the decoding is the same.
+// SW_PART=1: the first products add each k step's sums to acc as lb_v_mx does (its rounding exactly; a 58-position
+// check scores both the same, and adding into acc directly is ~4% faster at 32 replies)
+#ifndef SW_PART
+#define SW_PART 0
+#endif
+template <class T> struct IsOneScale { static constexpr bool v = false; };
+template <> struct IsOneScale<OneScale> { static constexpr bool v = true; };
+template <int TT>
+struct __align__(16) SwSmem {
+    union {
+        bf16 Xs[3][8 * TT][LDS];
+        float Cs[8 * TT][TN2 + 4];          // sums by token and column (lb_u13: the up warps' for the gate warps)
+    };
+};
+// acc[tt][wh][e] += X . W^T for the warp's 16 NW columns: column wh * 16 + g (+ 8 for e = 2, 3), token tt * 8 + 2 t
+// (+ 1 for e = 1, 3). xrow(i): bf16 row of token i in the P32 order (0 = none); wrow(j) / srow(j): code and scale rows
+// of the warp's column j (one bf16 scale per 64). tlim: 8-token tiles holding tokens (the others are skipped).
+template <int NW, int TT, typename XR, typename WR, typename SR, typename SMT>
+__device__ __forceinline__ void sw_gemm1(int K, XR xrow, WR wrow, SR srow, SMT& sm, float acc[TT][NW][4], int tlim) {
+    constexpr int NX = 8 * TT * 8, CPT = (NX + 255) / 256;
+    constexpr bool ONE = IsOneScale<decltype(srow(0))>::v;
+    const int tid = threadIdx.x, lane = tid % 32, g = lane / 4, t = lane % 4;
+    const u8* wr[2 * NW];
+    decltype(srow(0)) sr[2 * NW];
+#pragma unroll
+    for (int i = 0; i < 2 * NW; i++) { wr[i] = wrow(i * 8 + g); sr[i] = srow(i * 8 + g); }
+    const bf16* xs[CPT];
+#pragma unroll
+    for (int c = 0; c < CPT; c++) xs[c] = tid + 256 * c < NX ? xrow((tid + 256 * c) / 8) : (const bf16*)0;
+    auto issue = [&](int k0, int buf) {
+#pragma unroll
+        for (int c = 0; c < CPT; c++) {
+            int e = tid + 256 * c, row = e / 8, c8 = e % 8;
+            if (e < NX) cp16(&sm.Xs[buf][row][c8 * 8], xs[c] ? (const void*)(xs[c] + k0 + c8 * 8) : (const void*)wr[0], xs[c] != 0);
+        }
+    };
+    unsigned rn[2 * NW][2], sn[2 * NW];
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < 2 * NW; i++) {
+            uint2 v = *(const uint2*)(wr[i] + k0 / 8);
+            rn[i][0] = v.x; rn[i][1] = v.y;
+            if (!ONE) { unsigned short b = sbits(sr[i], k0 / 64); sn[i] = (unsigned)b | ((unsigned)b << 16); }
+        }
+    };
+    issue(0, 0);
+    cp_commit();
+    if (TK < K) issue(TK, 1);
+    cp_commit();
+    fetch(0);
+    const int xr = lane % 8, xc = (lane / 8) * 8;
+    int it = 0;
+    for (int k0 = 0; k0 < K; k0 += TK, it++) {
+        cp_wait1();
+        __syncthreads();
+        if (k0 + 2 * TK < K) issue(k0 + 2 * TK, (it + 2) % 3);
+        cp_commit();
+        const int buf = it % 3;
+        unsigned rc[2 * NW][2], sc[2 * NW];
+#pragma unroll
+        for (int i = 0; i < 2 * NW; i++) { rc[i][0] = rn[i][0]; rc[i][1] = rn[i][1]; sc[i] = sn[i]; }
+        if (k0 + TK < K) fetch(k0 + TK);
+        // first products: each k step's sums first, then added to acc (lb_v_mx's rounding: one add per 64 values)
+        float part[TT][NW][4];
+#pragma unroll
+        for (int tt = 0; tt < TT; tt++)
+#pragma unroll
+            for (int wh = 0; wh < NW; wh++) part[tt][wh][0] = part[tt][wh][1] = part[tt][wh][2] = part[tt][wh][3] = 0.f;
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            unsigned wd[2 * NW][4];
+#pragma unroll
+            for (int i = 0; i < 2 * NW; i++) {
+                unsigned raw[4] = {rc[i][h], 0u, 0u, 0u};
+                bq_words<1>(raw, t, wd[i]);
+                if (!ONE) {
+#pragma unroll
+                    for (int c = 0; c < 4; c++) wd[i][c] = bf2_mul(wd[i][c], sc[i]);
+                }
+            }
+#pragma unroll
+            for (int tt = 0; tt < TT; tt++) {
+                if (tt >= tlim) break;
+                unsigned b0, b1, b2, b3;
+                ldm_x4(&sm.Xs[buf][tt * 8 + xr][h * 32 + xc], b0, b1, b2, b3);
+#pragma unroll
+                for (int wh = 0; wh < NW; wh++) {
+                    float* d = NW == 1 && SW_PART ? part[tt][wh] : acc[tt][wh];
+                    mma16816(d, wd[2 * wh][0], wd[2 * wh + 1][0], wd[2 * wh][1], wd[2 * wh + 1][1], b0, b1);
+                    mma16816(d, wd[2 * wh][2], wd[2 * wh + 1][2], wd[2 * wh][3], wd[2 * wh + 1][3], b2, b3);
+                }
+            }
+        }
+        if (NW == 1 && SW_PART) {
+#pragma unroll
+            for (int tt = 0; tt < TT; tt++)
+#pragma unroll
+                for (int c = 0; c < 4; c++) acc[tt][0][c] += part[tt][0][c];
+        }
+    }
+    __syncthreads();
+}
+// First products (as lb_v_mx_body): 128 rank rows of one path a block (warp w: 16), 8 TT tokens per tile.
+template <int TT>
+__device__ __forceinline__ void lb_v_sw_body(const bf16* xg, const int* offs, const int* pairs, int np, const Lb& B, int which,
+                                             int I, bf16* th, int ldt, SwSmem<TT>& sm) {
+    int e = blockIdx.y;
+    if (e < np) return;
+    int b = offs[e], cnt = offs[e + 1] - b;
+    int r = (int)(which ? B.r2 : B.r13), bpp = (r + TN2 - 1) / TN2, p = blockIdx.x / bpp;
+    if (cnt == 0 || p > 1) return;
+    const int w = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+    int j0 = (blockIdx.x % bpp) * TN2, K = which ? I : H, le = e - np;
+    const u8* V = (which ? B.v2 : B.v13) + ((long)le * 2 * r + p * r) * (K / 8);
+    const bf16* L = (which ? B.l2 : B.l13) + ((long)le * 2 + p) * r;
+    for (int c0 = 0; c0 < cnt; c0 += 8 * TT) {
+        float acc[TT][1][4] = {};
+        sw_gemm1<1, TT>(
+            K,
+            [&](int i) -> const bf16* { return c0 + i < cnt ? xg + ((long)pairs[b + c0 + i] * 2 + p) * K : (const bf16*)0; },
+            [&](int j) -> const u8* { return V + (long)min(j0 + 16 * w + j, r - 1) * (K / 8); },
+            [&](int) -> OneScale { return OneScale{}; }, sm, acc, min(TT, (cnt - c0 + 7) / 8));
+#pragma unroll
+        for (int tt = 0; tt < TT; tt++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) sm.Cs[tt * 8 + 2 * t + (q & 1)][16 * w + g + (q >> 1) * 8] = acc[tt][0][q];
+        __syncthreads();
+        for (int q = threadIdx.x; q < 8 * TT * TN2; q += blockDim.x) {
+            int m = q / TN2, j = q % TN2;
+            if (c0 + m < cnt && j0 + j < r)
+                th[(long)pairs[b + c0 + m] * ldt + p32(p * r + j0 + j)] = tobf(sm.Cs[m][j] * bf(L[j0 + j]));
+        }
+        __syncthreads();
+    }
+}
+// Second product of w13 and SwiGLU (as lb_u13_mx2_body): 128 gate rows (warps 0-3) and their up rows (warps 4-7).
+template <int TT>
+__device__ __forceinline__ void lb_u13_sw_body(const bf16* th, int ldt, const int* offs, const int* pairs, int np, const Lb& B,
+                                               int I, float gcap, float ucap, float* a, SwSmem<TT>& sm) {
+    int e = blockIdx.y;
+    if (e < np) return;
+    int b = offs[e], cnt = offs[e + 1] - b;
+    if (cnt == 0) return;
+    const int w = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+    int le = e - np, r = (int)B.r13, n = 2 * I, r0 = blockIdx.x * 128;
+    const int col0 = w < 4 ? r0 + 32 * w : I + r0 + 32 * (w - 4);
+    const u8* U = B.u13 + (long)le * n * (2 * r / 8);
+    const bf16* hh = B.h13 + (long)le * 2 * n;
+    for (int c0 = 0; c0 < cnt; c0 += 8 * TT) {
+        float acc[TT][2][4] = {};
+        sw_gemm1<2, TT>(
+            2 * r,
+            [&](int i) -> const bf16* { return c0 + i < cnt ? th + (long)pairs[b + c0 + i] * ldt : (const bf16*)0; },
+            [&](int j) -> const u8* { return U + (long)(col0 + j) * (2 * r / 8); },
+            [&](int j) -> PathScale { return PathScale{hh, n, r, col0 + j}; }, sm, acc, min(TT, (cnt - c0 + 7) / 8));
+        if (w >= 4) {
+#pragma unroll
+            for (int tt = 0; tt < TT; tt++)
+#pragma unroll
+                for (int wh = 0; wh < 2; wh++)
+#pragma unroll
+                    for (int q = 0; q < 4; q++)
+                        sm.Cs[tt * 8 + 2 * t + (q & 1)][32 * (w - 4) + wh * 16 + g + (q >> 1) * 8] = acc[tt][wh][q];
+        }
+        __syncthreads();
+        if (w < 4) {
+#pragma unroll
+            for (int tt = 0; tt < TT; tt++)
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    int m = tt * 8 + 2 * t + (q & 1), row = c0 + m;
+                    if (row >= cnt) continue;
+                    float* ar = a + (long)pairs[b + row] * I + r0;
+#pragma unroll
+                    for (int wh = 0; wh < 2; wh++) {
+                        int c = 32 * w + wh * 16 + g + (q >> 1) * 8;
+                        float gg = rbf(acc[tt][wh][q]), u = rbf(sm.Cs[m][c]);
+                        ar[c] = rbf((tanhf(gg / gcap) * gcap) * sigm(gg) * (tanhf(u / ucap) * ucap));
+                    }
+                }
+        }
+        __syncthreads();
+    }
+}
+// Second product of w2 (as lb_u2_mx2_body): ypair[pair, row], 256 rows a block.
+template <int TT>
+__device__ __forceinline__ void lb_u2_sw_body(const bf16* th, int ldt, const int* offs, const int* pairs, int np, const Lb& B,
+                                              float* ypair, SwSmem<TT>& sm) {
+    int e = blockIdx.y;
+    if (e < np) return;
+    int b = offs[e], cnt = offs[e + 1] - b;
+    if (cnt == 0) return;
+    const int w = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+    int le = e - np, r = (int)B.r2, col0 = blockIdx.x * 256 + 32 * w;
+    const u8* U = B.u2 + (long)le * H * (2 * r / 8);
+    const bf16* hh = B.h2 + (long)le * 2 * H;
+    for (int c0 = 0; c0 < cnt; c0 += 8 * TT) {
+        float acc[TT][2][4] = {};
+        sw_gemm1<2, TT>(
+            2 * r,
+            [&](int i) -> const bf16* { return c0 + i < cnt ? th + (long)pairs[b + c0 + i] * ldt : (const bf16*)0; },
+            [&](int j) -> const u8* { return U + (long)(col0 + j) * (2 * r / 8); },
+            [&](int j) -> PathScale { return PathScale{hh, H, r, col0 + j}; }, sm, acc, min(TT, (cnt - c0 + 7) / 8));
+#pragma unroll
+        for (int tt = 0; tt < TT; tt++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                int row = c0 + tt * 8 + 2 * t + (q & 1);
+                if (row >= cnt) continue;
+                float* yr = ypair + (long)pairs[b + row] * H + col0;
+#pragma unroll
+                for (int wh = 0; wh < 2; wh++) yr[wh * 16 + g + (q >> 1) * 8] = rbf(acc[tt][wh][q]);
+            }
+    }
+}
+#ifndef SW_V_MB
+#define SW_V_MB 3
+#endif
+#ifndef SW_U_MB
+#define SW_U_MB 2
+#endif
+#define LB_SW_KERNELS(SUF, TT, VMB, UMB)                                                                                     \
+    extern "C" __global__ void __launch_bounds__(256, VMB) lb_v_sw##SUF(const bf16* xg, const int* offs, const int* pairs,    \
+                                                                       int np, Lb B, int which, int I, bf16* th, int ldt) {  \
+        pdl_start();                                                                                                         \
+        __shared__ SwSmem<TT> sm;                                                                                            \
+        lb_v_sw_body<TT>(xg, offs, pairs, np, B, which, I, th, ldt, sm);                                                     \
+    }                                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(256, VMB) lb_v2_sw##SUF(const bf16* xg, const int* offs, const int* pairs,   \
+                                                                        int np, Lb B, int which, int I, bf16* th, int ldt) { \
+        pdl_start();                                                                                                         \
+        __shared__ SwSmem<TT> sm;                                                                                            \
+        lb_v_sw_body<TT>(xg, offs, pairs, np, B, which, I, th, ldt, sm);                                                     \
+    }                                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(256, UMB) lb_u13_sw##SUF(const bf16* th, int ldt, const int* offs,           \
+                                                                         const int* pairs, int np, Lb B, int I, float gcap,  \
+                                                                         float ucap, float* a) {                             \
+        pdl_start();                                                                                                         \
+        __shared__ SwSmem<TT> sm;                                                                                            \
+        lb_u13_sw_body<TT>(th, ldt, offs, pairs, np, B, I, gcap, ucap, a, sm);                                               \
+    }                                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(256, UMB) lb_u2_sw##SUF(const bf16* th, int ldt, const int* offs,            \
+                                                                        const int* pairs, int np, Lb B, float* ypair) {      \
+        pdl_start();                                                                                                         \
+        __shared__ SwSmem<TT> sm;                                                                                            \
+        lb_u2_sw_body<TT>(th, ldt, offs, pairs, np, B, ypair, sm);                                                           \
+    }
+// 8 / 16 / 32 tokens per block pass (steps of at most 8 / 16 / 32 tokens)
+LB_SW_KERNELS(1, 1, SW_V_MB, SW_U_MB)
+LB_SW_KERNELS(2, 2, SW_V_MB, SW_U_MB)
+LB_SW_KERNELS(4, 4, 2, SW_U_MB)
+
 // Dense 4-bit matrices of a prompt on wide warps (group 32), written from the registers. Columns past n read row
 // n - 1 (results dropped). q4seg_mx2: grid (sum over segments of ceil(n / 256), ceil(T / 64)), block 256.
 __device__ __forceinline__ void mx2_store(float acc[4][4][4], float* y, int ldy, int t0, int T, int col0, int n, int mlim) {
