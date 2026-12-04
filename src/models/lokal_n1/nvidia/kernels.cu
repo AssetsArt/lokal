@@ -597,6 +597,38 @@ extern "C" __global__ void gate_out32(Gates G, int T) { pdl_start();
     }
 }
 
+// Few tokens: gate_out with 32 channels x 8 tokens per block and one output per thread, the channels' f / g rows
+// (bf16 pairs, rows padded against bank conflicts) and the tokens' z in shared memory.
+// grid (H / 32, n gates, ceil(T / 8)), block 256.
+extern "C" __global__ void gate_outb(Gates G, int T) { pdl_start();
+    __shared__ float zs[8][64];
+    __shared__ unsigned fw[32][33], gw[32][33];
+    int gi = blockIdx.y, t0 = blockIdx.z * 8, nt = min(8, T - t0), c0 = blockIdx.x * 32;
+    for (int e = threadIdx.x; e < 8 * 64; e += blockDim.x) {
+        int tt = e / 64;
+        zs[tt][e % 64] = tt < nt ? G.z[((long)gi * T + t0 + tt) * 64 + e % 64] : 0.f;
+    }
+    const unsigned* F = (const unsigned*)(G.fw[gi] + (long)c0 * 64);
+    const unsigned* Gw = (const unsigned*)(G.gw[gi] + (long)c0 * 64);
+    for (int e = threadIdx.x; e < 32 * 32; e += blockDim.x) {
+        fw[e / 32][e % 32] = F[e];
+        gw[e / 32][e % 32] = Gw[e];
+    }
+    __syncthreads();
+    int tt = threadIdx.x / 32, c = threadIdx.x % 32;
+    if (tt >= nt) return;
+    float f = 0.f, g = 0.f;
+#pragma unroll 8
+    for (int k2 = 0; k2 < 32; k2++) {
+        unsigned a = fw[c][k2], b = gw[c][k2];
+        float z0 = zs[tt][2 * k2], z1 = zs[tt][2 * k2 + 1];
+        f += z0 * __uint_as_float(a << 16) + z1 * __uint_as_float(a & 0xffff0000u);
+        g += z0 * __uint_as_float(b << 16) + z1 * __uint_as_float(b & 0xffff0000u);
+    }
+    long o = (long)(t0 + tt) * H + c0 + c;
+    G.out[gi][o] = (1.f - tanhf(f)) * G.h[gi][o] + tanhf(g) * G.m[gi][o];
+}
+
 // Up to 3 RMS norms with weights (output bf16). grid (T, n), block 768.
 struct Norms {
     const float* x[3];
@@ -1519,6 +1551,35 @@ extern "C" __global__ void router(const float* x, const float* rw, int n, float*
     for (int i = threadIdx.x; i < H; i += blockDim.x) d += x[(long)t * H + i] * rw[(long)e * H + i];
     d = block_sum(d, red);
     if (threadIdx.x == 0) scores[(long)t * n + e] = sigm(d);
+}
+
+// Few tokens: router scores with 8 experts (a warp each) x 4 tokens per block, so each router row is read once per
+// 4 tokens; x in shared memory (f32). grid (ceil(n / 8), ceil(T / 4)), block 256.
+extern "C" __global__ void router_b(const float* x, const float* rw, int n, float* scores, int T) { pdl_start();
+    __shared__ __align__(16) float xs[4][H];
+    int t0 = blockIdx.y * 4, nt = min(4, T - t0);
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        int tt = i / (H / 4), c = i - tt * (H / 4);
+        ((float4*)xs[tt])[c] = tt < nt ? ((const float4*)(x + (long)(t0 + tt) * H))[c] : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    __syncthreads();
+    int e = blockIdx.x * 8 + threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    if (e >= n) return;
+    const float4* w4 = (const float4*)(rw + (long)e * H);
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int c = lane; c < H / 4; c += WARP) {
+        float4 w = w4[c];
+#pragma unroll
+        for (int tt = 0; tt < 4; tt++) {
+            float4 v = ((const float4*)xs[tt])[c];
+            acc[tt] += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w;
+        }
+    }
+#pragma unroll
+    for (int tt = 0; tt < 4; tt++) {
+        float d = warp_sum(acc[tt]);
+        if (lane == 0 && tt < nt) scores[(long)(t0 + tt) * n + e] = sigm(d);
+    }
 }
 
 // Top 8 of scores + bias; weights = scores / sum * route_scale. grid T, block WARP.
@@ -4496,9 +4557,15 @@ __device__ __forceinline__ void bq_words(const unsigned raw[4], int t, unsigned 
             w[k] = bf2_sub((v & 7u) | ((v << 4) & 0x70000u) | 0x43004300u, 0xC304C304u);
         }
     } else if (BITS == 1) {
-        // signs (bit 1 = +1) in the P32 order: word k pairs codes 4 k + t and 4 k + t + 16
+        // signs (bit 1 = +1) in the P32 order: word k pairs codes 4 k + t and 4 k + t + 16, whose bits one left shift
+        // puts at 15 and 31 (a shift and one lop3 per word; MX1_OLD: shift, and, shift, xor)
+#ifdef MX1_OLD
 #pragma unroll
         for (int k = 0; k < 4; k++) w[k] = 0xBF80BF80u ^ (((raw[0] >> (4 * k + t)) & 0x00010001u) << 15);
+#else
+#pragma unroll
+        for (int k = 0; k < 4; k++) w[k] = ((raw[0] << (15 - t - 4 * k)) & 0x80008000u) ^ 0xBF80BF80u;
+#endif
     } else {
         // P8 order (pairs (8 j + p, 8 j + p + 4)) from the file's 2-bit words, where code 16 j + r sits at bit 2 r
         // (r < 8) or 16 + 2 (r - 8) of word j
@@ -4540,11 +4607,12 @@ __device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1
 // order (to_p8; 0 = none); wrow(j): code row of the warp's column j (0..15); srow(j): its scale row (bf16, one per
 // GROUP). Inputs arrive by cp.async, three stages; the 16 B words of a k step are decoded first, then two m tiles at a
 // time run their 4 k steps (4 independent mma chains) and are scaled.
-template <int BITS, int GROUP, int MT, typename XR, typename WR, typename SR>
-__device__ __forceinline__ void mx_gemm(int K, XR xrow, WR wrow, SR srow, MxSmemT<MT>& sm, float acc[MT][2][4],
+template <int BITS, int GROUP, int MT, typename XR, typename WR, typename SR, typename SMT>
+__device__ __forceinline__ void mx_gemm(int K, XR xrow, WR wrow, SR srow, SMT& sm, float acc[MT][2][4],
                                         int mlim = MT) {
     constexpr int NG = 64 / GROUP;          // scale groups per k step (1 or 2)
-    constexpr int CPT = MT / 2;             // 16-byte input chunks per thread per k step (16 MT rows x 8 / 256)
+    constexpr int NX = 16 * MT * 8;         // 16-byte input chunks per k step (16 MT rows x 8)
+    constexpr int CPT = (NX + 255) / 256;   // per thread
     const int tid = threadIdx.x, lane = tid % 32, g = lane / 4, t = lane % 4;
     const u8* wr0 = wrow(g);
     const u8* wr1 = wrow(8 + g);
@@ -4554,12 +4622,12 @@ __device__ __forceinline__ void mx_gemm(int K, XR xrow, WR wrow, SR srow, MxSmem
     const auto sr3 = srow(8 + 2 * t + 1);
     const bf16* xs[CPT];
 #pragma unroll
-    for (int c = 0; c < CPT; c++) xs[c] = xrow((tid + 256 * c) / 8);
+    for (int c = 0; c < CPT; c++) xs[c] = tid + 256 * c < NX ? xrow((tid + 256 * c) / 8) : (const bf16*)0;
     auto issue = [&](int k0, int buf) {
 #pragma unroll
         for (int c = 0; c < CPT; c++) {
             int e = tid + 256 * c, row = e / 8, c8 = e % 8;
-            cp16(&sm.Xs[buf][row][c8 * 8], xs[c] ? (const void*)(xs[c] + k0 + c8 * 8) : (const void*)wr0, xs[c] != 0);
+            if (e < NX) cp16(&sm.Xs[buf][row][c8 * 8], xs[c] ? (const void*)(xs[c] + k0 + c8 * 8) : (const void*)wr0, xs[c] != 0);
         }
     };
     unsigned rn[2][2][4];
@@ -4598,6 +4666,7 @@ __device__ __forceinline__ void mx_gemm(int K, XR xrow, WR wrow, SR srow, MxSmem
 #pragma unroll
         for (int m2 = 0; m2 < MT; m2 += 2) {
             if (m2 >= mlim) break;      // m tiles without tokens
+            constexpr int MI = MT < 2 ? 1 : 2;
 #pragma unroll
             for (int q = 0; q < NG; q++) {
                 float part[2][2][4];
@@ -4609,7 +4678,7 @@ __device__ __forceinline__ void mx_gemm(int K, XR xrow, WR wrow, SR srow, MxSmem
                 for (int ks = 0; ks < 4 / NG; ks++) {
                     int kk = q * (4 / NG) + ks, h = kk / 2, k2 = kk % 2;
 #pragma unroll
-                    for (int mi = 0; mi < 2; mi++) {
+                    for (int mi = 0; mi < MI; mi++) {
                         unsigned a0, a1, a2, a3;
                         ldm_x4(&sm.Xs[buf][(m2 + mi) * 16 + lr][kk * 16 + lc], a0, a1, a2, a3);
                         mma16816(part[mi][0], a0, a1, a2, a3, wd[0][h][2 * k2], wd[0][h][2 * k2 + 1]);
@@ -4617,7 +4686,7 @@ __device__ __forceinline__ void mx_gemm(int K, XR xrow, WR wrow, SR srow, MxSmem
                     }
                 }
 #pragma unroll
-                for (int mi = 0; mi < 2; mi++) {
+                for (int mi = 0; mi < MI; mi++) {
                     float (*A)[4] = acc[m2 + mi];
                     A[0][0] += part[mi][0][0] * sc[q][0]; A[0][1] += part[mi][0][1] * sc[q][1];
                     A[0][2] += part[mi][0][2] * sc[q][0]; A[0][3] += part[mi][0][3] * sc[q][1];
@@ -4640,6 +4709,14 @@ extern "C" __global__ void to_p8(const float* x, int ldx, bf16* y, int K) { pdl_
     *(uint4*)(y + (long)t * K + k8) = make_uint4(pack2h(a.x, b.x), pack2h(a.y, b.y), pack2h(a.z, b.z), pack2h(a.w, b.w));
 }
 using MxSmem = MxSmemT<4>;
+// mx_gemm's shared memory for a 16 MT-row tile and its sums (MT 1: few tokens per expert).
+template <int MT>
+struct __align__(16) MxSmemS {
+    union {
+        bf16 Xs[3][16 * MT][LDS];
+        float Cs[16 * MT][TN2 + 4];
+    };
+};
 
 // ---------------------------------------------------------------------------
 // LB experts of a prompt on mx_gemm (1-bit rows, weights straight to registers). Inputs: bf16 rows in the P32 order.
@@ -4661,9 +4738,9 @@ extern "C" __global__ void lb_scale_h(const float* in, const int* idx, int np, L
 }
 // First product: th[pair, p32(j)] = bf16(l_p * (V[j] . xg[pair, p])), 128 rank rows of one path a block (warp w: 16).
 // grid (2 ceil(rmax / 128), n), block 256.
-extern "C" __global__ void __launch_bounds__(256, 2) lb_v_mx(const bf16* xg, const int* offs, const int* pairs, int np, Lb B,
-                                                            int which, int I, bf16* th, int ldt) { pdl_start();
-    __shared__ MxSmem sm;
+template <int MT, typename SMT>
+__device__ __forceinline__ void lb_v_mx_body(const bf16* xg, const int* offs, const int* pairs, int np, const Lb& B, int which,
+                                             int I, bf16* th, int ldt, SMT& sm) {
     int e = blockIdx.y;
     if (e < np) return;
     int b = offs[e], cnt = offs[e + 1] - b;
@@ -4672,22 +4749,56 @@ extern "C" __global__ void __launch_bounds__(256, 2) lb_v_mx(const bf16* xg, con
     int j0 = (blockIdx.x % bpp) * TN2, w = threadIdx.x / 32, K = which ? I : H, le = e - np;
     const u8* V = (which ? B.v2 : B.v13) + ((long)le * 2 * r + p * r) * (K / 8);
     const bf16* L = (which ? B.l2 : B.l13) + ((long)le * 2 + p) * r;
-    for (int c0 = 0; c0 < cnt; c0 += 64) {
-        float acc[4][2][4] = {};
-        mx_gemm<1, 64, 4>(
+    for (int c0 = 0; c0 < cnt; c0 += 16 * MT) {
+        float acc[MT][2][4] = {};
+        mx_gemm<1, 64, MT>(
             K,
             [&](int i) -> const bf16* { return c0 + i < cnt ? xg + ((long)pairs[b + c0 + i] * 2 + p) * K : (const bf16*)0; },
             [&](int j) -> const u8* { return V + (long)min(j0 + 16 * w + j, r - 1) * (K / 8); },
-            [&](int) -> OneScale { return OneScale{}; }, sm, acc, min(4, (cnt - c0 + 15) / 16));
-        store_tile<4, TN2 + 4>(acc, sm.Cs);
+            [&](int) -> OneScale { return OneScale{}; }, sm, acc, min(MT, (cnt - c0 + 15) / 16));
+        store_tile<MT, TN2 + 4>(acc, sm.Cs);
         __syncthreads();
-        for (int q = threadIdx.x; q < 64 * TN2; q += blockDim.x) {
+        for (int q = threadIdx.x; q < 16 * MT * TN2; q += blockDim.x) {
             int m = q / TN2, j = q % TN2;
             if (c0 + m < cnt && j0 + j < r)
                 th[(long)pairs[b + c0 + m] * ldt + p32(p * r + j0 + j)] = tobf(sm.Cs[m][j] * bf(L[j0 + j]));
         }
         __syncthreads();
     }
+}
+extern "C" __global__ void __launch_bounds__(256, 2) lb_v_mx(const bf16* xg, const int* offs, const int* pairs, int np, Lb B,
+                                                            int which, int I, bf16* th, int ldt) { pdl_start();
+    __shared__ MxSmem sm;
+    lb_v_mx_body<4>(xg, offs, pairs, np, B, which, I, th, ldt, sm);
+}
+// The same for w2's first product (its own name in profiles).
+extern "C" __global__ void __launch_bounds__(256, 2) lb_v2_mx(const bf16* xg, const int* offs, const int* pairs, int np, Lb B,
+                                                             int which, int I, bf16* th, int ldt) { pdl_start();
+    __shared__ MxSmem sm;
+    lb_v_mx_body<4>(xg, offs, pairs, np, B, which, I, th, ldt, sm);
+}
+// At most 16 tokens per expert (16 or fewer in the step): one 16-row tile, so fewer registers and less shared
+// memory, more blocks per SM.
+extern "C" __global__ void __launch_bounds__(256, 3) lb_v_mx_s(const bf16* xg, const int* offs, const int* pairs, int np, Lb B,
+                                                              int which, int I, bf16* th, int ldt) { pdl_start();
+    __shared__ MxSmemS<1> sm;
+    lb_v_mx_body<1>(xg, offs, pairs, np, B, which, I, th, ldt, sm);
+}
+extern "C" __global__ void __launch_bounds__(256, 3) lb_v2_mx_s(const bf16* xg, const int* offs, const int* pairs, int np, Lb B,
+                                                               int which, int I, bf16* th, int ldt) { pdl_start();
+    __shared__ MxSmemS<1> sm;
+    lb_v_mx_body<1>(xg, offs, pairs, np, B, which, I, th, ldt, sm);
+}
+// At most 32 tokens per expert: two 16-row tiles.
+extern "C" __global__ void __launch_bounds__(256, 2) lb_v_mx_m(const bf16* xg, const int* offs, const int* pairs, int np, Lb B,
+                                                              int which, int I, bf16* th, int ldt) { pdl_start();
+    __shared__ MxSmemS<2> sm;
+    lb_v_mx_body<2>(xg, offs, pairs, np, B, which, I, th, ldt, sm);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) lb_v2_mx_m(const bf16* xg, const int* offs, const int* pairs, int np, Lb B,
+                                                               int which, int I, bf16* th, int ldt) { pdl_start();
+    __shared__ MxSmemS<2> sm;
+    lb_v_mx_body<2>(xg, offs, pairs, np, B, which, I, th, ldt, sm);
 }
 
 // Up: 64 gate rows (warps 0-3) and the matching 64 up rows (warps 4-7), 16 MT tokens per tile.
@@ -5110,30 +5221,33 @@ __device__ __forceinline__ unsigned short sbits(const OneScale&, int) { return 0
 __device__ __forceinline__ unsigned short sbits(const PathScale& s, int g) {
     return *(const unsigned short*)&s.h[(g * 64 >= s.r ? s.n : 0) + s.row];
 }
-struct __align__(16) Mx2Smem {
+template <int MT>
+struct __align__(16) Mx2SmemT {
     union {
-        bf16 Xs[3][64][LDS];
-        float Us[64][128 + 4];              // moe_up_mx2: the up warps' sums for the gate warps
+        bf16 Xs[3][16 * MT][LDS];
+        float Us[16 * MT][128 + 4];         // moe_up_mx2 / lb_u13_mx2: the up warps' sums for the gate warps
     };
 };
+using Mx2Smem = Mx2SmemT<4>;
 // acc[mt][nt][4] += X . W^T for the warp's 32 columns. xrow(i): bf16 row of token i in the P8 order (0 = none);
 // wrow(j) / srow(j): code and scale rows of the warp's column j (0..31), one bf16 scale per GROUP (64 or 32).
 // mlim: m tiles (of 16 tokens) holding tokens; the others are skipped.
-template <int BITS, int GROUP, typename XR, typename WR, typename SR>
-__device__ __forceinline__ void mx2_gemm(int K, XR xrow, WR wrow, SR srow, Mx2Smem& sm, float acc[4][4][4], int mlim) {
+template <int BITS, int GROUP, int MT = 4, typename XR, typename WR, typename SR, typename SMT>
+__device__ __forceinline__ void mx2_gemm(int K, XR xrow, WR wrow, SR srow, SMT& sm, float acc[MT][4][4], int mlim) {
+    constexpr int NX = 16 * MT * 8, CPT = (NX + 255) / 256;  // 16-byte input chunks per k step, per thread
     const int tid = threadIdx.x, lane = tid % 32, g = lane / 4, t = lane % 4;
     const u8* wr[4];
     decltype(srow(0)) sr[4];
 #pragma unroll
     for (int nt = 0; nt < 4; nt++) { wr[nt] = wrow(nt * 8 + g); sr[nt] = srow(nt * 8 + g); }
-    const bf16* xs[2];
+    const bf16* xs[CPT];
 #pragma unroll
-    for (int c = 0; c < 2; c++) xs[c] = xrow((tid + 256 * c) / 8);
+    for (int c = 0; c < CPT; c++) xs[c] = tid + 256 * c < NX ? xrow((tid + 256 * c) / 8) : (const bf16*)0;
     auto issue = [&](int k0, int buf) {
 #pragma unroll
-        for (int c = 0; c < 2; c++) {
+        for (int c = 0; c < CPT; c++) {
             int e = tid + 256 * c, row = e / 8, c8 = e % 8;
-            cp16(&sm.Xs[buf][row][c8 * 8], xs[c] ? (const void*)(xs[c] + k0 + c8 * 8) : (const void*)wr[0], xs[c] != 0);
+            if (e < NX) cp16(&sm.Xs[buf][row][c8 * 8], xs[c] ? (const void*)(xs[c] + k0 + c8 * 8) : (const void*)wr[0], xs[c] != 0);
         }
     };
     unsigned rn[4][2][4];
@@ -5185,7 +5299,7 @@ __device__ __forceinline__ void mx2_gemm(int K, XR xrow, WR wrow, SR srow, Mx2Sm
             for (int k2 = 0; k2 < 2; k2++) {
                 const int kk = 2 * h + k2;
 #pragma unroll
-                for (int mt = 0; mt < 4; mt++) {
+                for (int mt = 0; mt < MT; mt++) {
                     if (mt >= mlim) break;
                     unsigned a0, a1, a2, a3;
                     ldm_x4(&sm.Xs[buf][mt * 16 + lr][kk * 16 + lc], a0, a1, a2, a3);
@@ -5331,9 +5445,9 @@ extern "C" __global__ void __launch_bounds__(256, 1) moe_down_mx2h(const bf16* a
 // (The first product stays on mx_gemm: its rows are per path, and 256-row blocks would idle at r = 576.)
 // Second product of w13 and SwiGLU: 128 gate rows (warps 0-3) and their up rows (warps 4-7) a block, a[pair, i] (f32).
 // grid (I / 128, n).
-extern "C" __global__ void __launch_bounds__(256, 1) lb_u13_mx2(const bf16* th, int ldt, const int* offs, const int* pairs, int np,
-                                                               Lb B, int I, float gcap, float ucap, float* a) { pdl_start();
-    __shared__ Mx2Smem sm;
+template <int MT, typename SMT>
+__device__ __forceinline__ void lb_u13_mx2_body(const bf16* th, int ldt, const int* offs, const int* pairs, int np, const Lb& B,
+                                                int I, float gcap, float ucap, float* a, SMT& sm) {
     int e = blockIdx.y;
     if (e < np) return;
     int b = offs[e], cnt = offs[e + 1] - b;
@@ -5343,16 +5457,16 @@ extern "C" __global__ void __launch_bounds__(256, 1) lb_u13_mx2(const bf16* th, 
     const int col0 = w < 4 ? r0 + 32 * w : I + r0 + 32 * (w - 4);
     const u8* U = B.u13 + (long)le * n * (2 * r / 8);
     const bf16* hh = B.h13 + (long)le * 2 * n;
-    for (int c0 = 0; c0 < cnt; c0 += 64) {
-        float acc[4][4][4] = {};
-        mx2_gemm<1, 64>(
+    for (int c0 = 0; c0 < cnt; c0 += 16 * MT) {
+        float acc[MT][4][4] = {};
+        mx2_gemm<1, 64, MT>(
             2 * r,
             [&](int i) -> const bf16* { return c0 + i < cnt ? th + (long)pairs[b + c0 + i] * ldt : (const bf16*)0; },
             [&](int j) -> const u8* { return U + (long)(col0 + j) * (2 * r / 8); },
-            [&](int j) -> PathScale { return PathScale{hh, n, r, col0 + j}; }, sm, acc, min(4, (cnt - c0 + 15) / 16));
+            [&](int j) -> PathScale { return PathScale{hh, n, r, col0 + j}; }, sm, acc, min(MT, (cnt - c0 + 15) / 16));
         if (w >= 4) {
 #pragma unroll
-            for (int mt = 0; mt < 4; mt++)
+            for (int mt = 0; mt < MT; mt++)
 #pragma unroll
                 for (int nt = 0; nt < 4; nt++) {
                     int c = 32 * (w - 4) + nt * 8 + 2 * t, m = mt * 16 + g;
@@ -5363,7 +5477,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) lb_u13_mx2(const bf16* th, 
         __syncthreads();
         if (w < 4) {
 #pragma unroll
-            for (int mt = 0; mt < 4; mt++)
+            for (int mt = 0; mt < MT; mt++)
 #pragma unroll
                 for (int q = 0; q < 4; q++) {
                     int m = mt * 16 + g + (q >> 1) * 8, row = c0 + m;
@@ -5380,10 +5494,26 @@ extern "C" __global__ void __launch_bounds__(256, 1) lb_u13_mx2(const bf16* th, 
         __syncthreads();
     }
 }
-// Second product of w2, unweighted: ypair[pair, row], 256 rows a block. grid (H / 256, n).
-extern "C" __global__ void __launch_bounds__(256, 1) lb_u2_mx2(const bf16* th, int ldt, const int* offs, const int* pairs, int np,
-                                                              Lb B, float* ypair) { pdl_start();
+extern "C" __global__ void __launch_bounds__(256, 1) lb_u13_mx2(const bf16* th, int ldt, const int* offs, const int* pairs, int np,
+                                                               Lb B, int I, float gcap, float ucap, float* a) { pdl_start();
     __shared__ Mx2Smem sm;
+    lb_u13_mx2_body<4>(th, ldt, offs, pairs, np, B, I, gcap, ucap, a, sm);
+}
+// At most 16 tokens per expert: one 16-row tile (fewer registers, more blocks per SM).
+extern "C" __global__ void __launch_bounds__(256, 2) lb_u13_mx2_s(const bf16* th, int ldt, const int* offs, const int* pairs, int np,
+                                                                 Lb B, int I, float gcap, float ucap, float* a) { pdl_start();
+    __shared__ Mx2SmemT<1> sm;
+    lb_u13_mx2_body<1>(th, ldt, offs, pairs, np, B, I, gcap, ucap, a, sm);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) lb_u13_mx2_m(const bf16* th, int ldt, const int* offs, const int* pairs, int np,
+                                                                 Lb B, int I, float gcap, float ucap, float* a) { pdl_start();
+    __shared__ Mx2SmemT<2> sm;
+    lb_u13_mx2_body<2>(th, ldt, offs, pairs, np, B, I, gcap, ucap, a, sm);
+}
+// Second product of w2, unweighted: ypair[pair, row], 256 rows a block. grid (H / 256, n).
+template <int MT, typename SMT>
+__device__ __forceinline__ void lb_u2_mx2_body(const bf16* th, int ldt, const int* offs, const int* pairs, int np, const Lb& B,
+                                               float* ypair, SMT& sm) {
     int e = blockIdx.y;
     if (e < np) return;
     int b = offs[e], cnt = offs[e + 1] - b;
@@ -5392,15 +5522,15 @@ extern "C" __global__ void __launch_bounds__(256, 1) lb_u2_mx2(const bf16* th, i
     int le = e - np, r = (int)B.r2, col0 = blockIdx.x * 256 + 32 * w;
     const u8* U = B.u2 + (long)le * H * (2 * r / 8);
     const bf16* hh = B.h2 + (long)le * 2 * H;
-    for (int c0 = 0; c0 < cnt; c0 += 64) {
-        float acc[4][4][4] = {};
-        mx2_gemm<1, 64>(
+    for (int c0 = 0; c0 < cnt; c0 += 16 * MT) {
+        float acc[MT][4][4] = {};
+        mx2_gemm<1, 64, MT>(
             2 * r,
             [&](int i) -> const bf16* { return c0 + i < cnt ? th + (long)pairs[b + c0 + i] * ldt : (const bf16*)0; },
             [&](int j) -> const u8* { return U + (long)(col0 + j) * (2 * r / 8); },
-            [&](int j) -> PathScale { return PathScale{hh, H, r, col0 + j}; }, sm, acc, min(4, (cnt - c0 + 15) / 16));
+            [&](int j) -> PathScale { return PathScale{hh, H, r, col0 + j}; }, sm, acc, min(MT, (cnt - c0 + 15) / 16));
 #pragma unroll
-        for (int mt = 0; mt < 4; mt++)
+        for (int mt = 0; mt < MT; mt++)
 #pragma unroll
             for (int h2 = 0; h2 < 2; h2++) {
                 int row = c0 + mt * 16 + g + h2 * 8;
@@ -5411,6 +5541,21 @@ extern "C" __global__ void __launch_bounds__(256, 1) lb_u2_mx2(const bf16* th, i
                     *(float2*)(yr + nt * 8 + 2 * t) = make_float2(rbf(acc[mt][nt][2 * h2]), rbf(acc[mt][nt][2 * h2 + 1]));
             }
     }
+}
+extern "C" __global__ void __launch_bounds__(256, 1) lb_u2_mx2(const bf16* th, int ldt, const int* offs, const int* pairs, int np,
+                                                              Lb B, float* ypair) { pdl_start();
+    __shared__ Mx2Smem sm;
+    lb_u2_mx2_body<4>(th, ldt, offs, pairs, np, B, ypair, sm);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) lb_u2_mx2_s(const bf16* th, int ldt, const int* offs, const int* pairs, int np,
+                                                                Lb B, float* ypair) { pdl_start();
+    __shared__ Mx2SmemT<1> sm;
+    lb_u2_mx2_body<1>(th, ldt, offs, pairs, np, B, ypair, sm);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) lb_u2_mx2_m(const bf16* th, int ldt, const int* offs, const int* pairs, int np,
+                                                                Lb B, float* ypair) { pdl_start();
+    __shared__ Mx2SmemT<2> sm;
+    lb_u2_mx2_body<2>(th, ldt, offs, pairs, np, B, ypair, sm);
 }
 
 // Dense 4-bit matrices of a prompt on wide warps (group 32), written from the registers. Columns past n read row
