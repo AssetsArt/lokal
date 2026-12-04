@@ -41,7 +41,7 @@ const SPLIT_BELOW: usize = 100;
 const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
-    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "gate_rms", "sink_lg", "mix_w", "widen", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4", "router_b", "gate_outb", "lb_v2_mx", "lb_v_mx_s", "lb_v2_mx_s", "lb_u13_mx2_s", "lb_u2_mx2_s", "lb_v_mx_m", "lb_v2_mx_m", "lb_u13_mx2_m", "lb_u2_mx2_m",
+    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "gate_z_mma8", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "gate_rms", "sink_lg", "mix_w", "widen", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4", "router_b", "gate_outb", "lb_v2_mx", "lb_v_mx_s", "lb_v2_mx_s", "lb_u13_mx2_s", "lb_u2_mx2_s", "lb_v_mx_m", "lb_v2_mx_m", "lb_u13_mx2_m", "lb_u2_mx2_m",
     "lb_v_swf1", "lb_v2_swf1", "lb_v_sw1", "lb_v2_sw1", "lb_u13_sw1", "lb_u2_sw1", "lb_v_sw2", "lb_v2_sw2", "lb_u13_sw2", "lb_u2_sw2", "lb_v_sw4", "lb_v2_sw4", "lb_u13_sw4", "lb_u2_sw4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8", "lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16",
@@ -361,6 +361,14 @@ impl Nvidia {
             self.go("moe_sum_h", (t as u32, 1, 1), (hh / 8) as u32, 0, Args::default().p(ypair).p(wt).p(out))?;
         }
         Ok(Some(ypair))
+    }
+
+    /// z of the gates for a prompt (kernels.cu gate_z_mma / gate_z_mma8; LOKAL_GZ4 keeps 4 warps).
+    fn gate_z_prompt(&self, b: &[u8], n: u32, t: usize) -> crate::Result<()> {
+        if std::env::var_os("LOKAL_GZ4").is_some() {
+            return self.go("gate_z_mma", (1, n, div(t, 16)), 128, 0, Args::default().raw(b.to_vec()).i(t as i64));
+        }
+        self.go("gate_z_mma8", (1, n, div(t, 16)), 256, 0, Args::default().raw(b.to_vec()).i(t as i64))
     }
 
     /// Humming in use for prompts.
@@ -754,7 +762,7 @@ impl Ops for Nvidia {
         let h = C.hidden;
         if t >= PROMPT_MIN && std::env::var_os("LOKAL_GATE_OLD").is_none() {
             // a prompt: 64 tokens per block (kernels.cu gate_z_t, gate_out_t)
-            self.go("gate_z_mma", (1, n, div(t, 16)), 128, 0, Args::default().raw(b.clone()).i(t as i64))?;
+            self.gate_z_prompt(&b, n, t)?;
             return self.go("gate_out_t", (div(h, 64), n, div(t, 64)), 256, 0, Args::default().raw(b).i(t as i64));
         }
         self.go("gate_z", (div(64, rows), n, t as u32), 256, 0, Args::default().raw(b.clone()).i(t as i64))?;
@@ -785,7 +793,7 @@ impl Ops for Nvidia {
         }
         b.extend_from_slice(&z.to_ne_bytes());
         let ng = g.len() as u32;
-        self.go("gate_z_mma", (1, ng, div(t, 16)), 128, 0, Args::default().raw(b.clone()).i(t as i64))?;
+        self.gate_z_prompt(&b, ng, t)?;
         let live = self.hum_live();
         let mut nb = Vec::new();
         for i in 0..3 {
@@ -1273,6 +1281,12 @@ impl Ops for Nvidia {
                 ("lb_v_mx", "lb_v2_mx", "lb_u13_mx2", "lb_u2_mx2", 128, 128, 256)
             };
             let t8 = (8 * t) as u32;
+            // a prompt: each expert's 64-token tiles spread over z blocks (z, z + Z, ...) so experts with many tokens
+            // do not run alone at the end of the grid (LOKAL_LB_Z, default 8; 1 = one block per expert and row range;
+            // L4 lb3: 1K prompt 2,370 -> 2,515 tok/s, 4K 2,428 -> 2,587; 16 and 32 no better)
+            let z = if kv == "lb_v_mx" {
+                std::env::var("LOKAL_LB_Z").ok().and_then(|v| v.parse().ok()).unwrap_or(8u32).clamp(1, 64).min(div(t, 64).max(1))
+            } else { 1 };
             // the input scales g folded into the first products' weights (each token's row read by all its experts)
             // unless LOKAL_LB_FOLD_OFF: then lb_scale_h writes x * g per pair and path. Only for prompts and steps of
             // at most 8 tokens, on their own kernels (L4: prompts +3-4%, 8 replies +1.7%; with the g words lb_v_sw2 /
@@ -1287,9 +1301,9 @@ impl Ops for Nvidia {
                 self.go("lb_scale_h", (div(c.hidden, 512), t8, 1), 256, 0,
                         Args::default().p(x).p(idx).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbx))?;
             }
-            self.go(kv, (2 * div(lb.r13 as usize, wv), n as u32, 1), 256, 0,
+            self.go(kv, (2 * div(lb.r13 as usize, wv), n as u32, z), 256, 0,
                     Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(fw).i(ni).p(lbt).i(ldt as i64))?;
-            self.go(ku13, (div(c.inter, wu13), n as u32, 1), 256, 0,
+            self.go(ku13, (div(c.inter, wu13), n as u32, z), 256, 0,
                     Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(ni)
                         .f(c.gate_cap).f(c.up_cap).p(a))?;
             if fold {
@@ -1298,9 +1312,9 @@ impl Ops for Nvidia {
                 self.go("lb_scale_h", (div(c.inter, 512), t8, 1), 256, 0,
                         Args::default().p(a).p(idx).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbx))?;
             }
-            self.go(kv2, (2 * div(lb.r2 as usize, wv), n as u32, 1), 256, 0,
+            self.go(kv2, (2 * div(lb.r2 as usize, wv), n as u32, z), 256, 0,
                     Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(1 | fw).i(ni).p(lbt).i(ldt as i64))?;
-            self.go(ku2, (div(c.hidden, wu2), n as u32, 1), 256, 0,
+            self.go(ku2, (div(c.hidden, wu2), n as u32, z), 256, 0,
                     Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair))?;
             return self.p3lb_sum(ph, ypair, idx, np, wt, y, t);
         }

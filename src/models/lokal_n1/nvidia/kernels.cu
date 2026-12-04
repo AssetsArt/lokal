@@ -4427,26 +4427,29 @@ extern "C" __global__ void __launch_bounds__(512, 1) gate_rms(Gates G, GateNorm 
 // gate_z on tensor cores: 16 tokens of one controller per block; warp w takes a quarter of K (h or m, half of H)
 // for all 64 outputs, the 4 partial sums are added in shared memory. A = [rms(h), rms(m)] rounded to bf16 (as
 // gate_z), B = down (bf16 rows). grid (1, n gates, ceil(T / 16)), block 128.
-extern "C" __global__ void __launch_bounds__(128) gate_z_mma(Gates G, int T) { pdl_start();
+template <int NWp>
+__device__ __forceinline__ void gate_z_mma_body(Gates G, int T) {
     __shared__ float fr[16][2];
-    __shared__ float red[4][16][65];
+    __shared__ float red[NWp][16][65];
     int gi = blockIdx.y, t0 = blockIdx.z * 16, lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
     int g = lane / 4, tq = lane % 4;
     const float* hb = G.h[gi];
     const float* mb = G.m[gi];
-    for (int i = w; i < 16; i += 4) {
+    for (int i = w; i < 16; i += NWp) {
         float sh = 0.f, sm = 0.f;
         if (t0 + i < T)
-            for (int k = lane; k < H; k += WARP) {
-                float a = hb[(long)(t0 + i) * H + k], b = mb[(long)(t0 + i) * H + k];
-                sh += a * a; sm += b * b;
+            for (int k = lane * 4; k < H; k += WARP * 4) {
+                float4 a = *(const float4*)(hb + (long)(t0 + i) * H + k), b = *(const float4*)(mb + (long)(t0 + i) * H + k);
+                sh += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+                sm += b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w;
             }
         sh = warp_sum(sh);
         sm = warp_sum(sm);
         if (lane == 0) { fr[i][0] = rsqrtf(sh / H + EPS); fr[i][1] = rsqrtf(sm / H + EPS); }
     }
     __syncthreads();
-    const int part = w / 2, kb = (w % 2) * (H / 2);
+    constexpr int HALF = NWp / 2, KW = H / HALF;
+    const int part = w / HALF, kb = (w % HALF) * KW;
     const float* src = part ? mb : hb;
     bool oka = t0 + g < T, okb = t0 + g + 8 < T;
     float fa = fr[g][part], fb = fr[g + 8][part];
@@ -4457,12 +4460,16 @@ extern "C" __global__ void __launch_bounds__(128) gate_z_mma(Gates G, int T) { p
 #pragma unroll
     for (int nt = 0; nt < 8; nt++) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.f;
 #pragma unroll 2
-    for (int k0 = kb; k0 < kb + H / 2; k0 += 16) {
+    for (int k0 = kb; k0 < kb + KW; k0 += 16) {
         int k = k0 + 2 * tq;
-        unsigned a0 = oka ? pack2h(rbf(pa[k] * fa), rbf(pa[k + 1] * fa)) : 0u;
-        unsigned a1 = okb ? pack2h(rbf(pb[k] * fb), rbf(pb[k + 1] * fb)) : 0u;
-        unsigned a2 = oka ? pack2h(rbf(pa[k + 8] * fa), rbf(pa[k + 9] * fa)) : 0u;
-        unsigned a3 = okb ? pack2h(rbf(pb[k + 8] * fb), rbf(pb[k + 9] * fb)) : 0u;
+        float2 xa = oka ? *(const float2*)(pa + k) : make_float2(0.f, 0.f);
+        float2 xb = okb ? *(const float2*)(pb + k) : make_float2(0.f, 0.f);
+        float2 xc = oka ? *(const float2*)(pa + k + 8) : make_float2(0.f, 0.f);
+        float2 xd = okb ? *(const float2*)(pb + k + 8) : make_float2(0.f, 0.f);
+        unsigned a0 = pack2h(rbf(xa.x * fa), rbf(xa.y * fa));
+        unsigned a1 = pack2h(rbf(xb.x * fb), rbf(xb.y * fb));
+        unsigned a2 = pack2h(rbf(xc.x * fa), rbf(xc.y * fa));
+        unsigned a3 = pack2h(rbf(xd.x * fb), rbf(xd.y * fb));
 #pragma unroll
         for (int nt = 0; nt < 8; nt++) {
             const bf16* dr = d + (long)(nt * 8 + g) * 2 * H + k;
@@ -4478,9 +4485,15 @@ extern "C" __global__ void __launch_bounds__(128) gate_z_mma(Gates G, int T) { p
     __syncthreads();
     for (int e = threadIdx.x; e < 16 * 64; e += blockDim.x) {
         int i = e / 64, c = e % 64;
-        if (t0 + i < T) G.z[((long)gi * T + t0 + i) * 64 + c] = rbf(red[0][i][c] + red[1][i][c] + red[2][i][c] + red[3][i][c]);
+        float x = 0.f;
+#pragma unroll
+        for (int q = 0; q < NWp; q++) x += red[q][i][c];
+        if (t0 + i < T) G.z[((long)gi * T + t0 + i) * 64 + c] = rbf(x);
     }
 }
+extern "C" __global__ void __launch_bounds__(128) gate_z_mma(Gates G, int T) { pdl_start(); gate_z_mma_body<4>(G, T); }
+// the same with 8 warps (each an eighth of K): twice the loads in flight per SM for prompts. grid as gate_z_mma, block 256.
+extern "C" __global__ void __launch_bounds__(256) gate_z_mma8(Gates G, int T) { pdl_start(); gate_z_mma_body<8>(G, T); }
 
 // Dense 4-bit matrices of a prompt with wide tiles (128 rows per block, 8 warps; as q4seg_mma / q4mm).
 // q4seg_mma2: grid (sum over segments of ceil(n / 128), ceil(T / TM)), block 256 (Seg.blocks counts 128-row blocks).
@@ -4786,7 +4799,7 @@ __device__ __forceinline__ void lb_v_mx_body(const bf16* xg, const int* offs, co
     const unsigned* gq = fold ? (which ? B.g2p : B.g13p) + ((long)le * 2 + p) * (K / 2) : (const unsigned*)0;
     const u8* V = (which ? B.v2 : B.v13) + ((long)le * 2 * r + p * r) * (K / 8);
     const bf16* L = (which ? B.l2 : B.l13) + ((long)le * 2 + p) * r;
-    for (int c0 = 0; c0 < cnt; c0 += 16 * MT) {
+    for (int c0 = 16 * MT * blockIdx.z; c0 < cnt; c0 += 16 * MT * gridDim.z) {  // grid z: an expert's tiles over z blocks
         float acc[MT][2][4] = {};
         mx_gemm<1, 64, MT>(
             K,
@@ -5496,7 +5509,7 @@ __device__ __forceinline__ void lb_u13_mx2_body(const bf16* th, int ldt, const i
     const int col0 = w < 4 ? r0 + 32 * w : I + r0 + 32 * (w - 4);
     const u8* U = B.u13 + (long)le * n * (2 * r / 8);
     const bf16* hh = B.h13 + (long)le * 2 * n;
-    for (int c0 = 0; c0 < cnt; c0 += 16 * MT) {
+    for (int c0 = 16 * MT * blockIdx.z; c0 < cnt; c0 += 16 * MT * gridDim.z) {  // grid z: an expert's tiles over z blocks
         float acc[MT][4][4] = {};
         mx2_gemm<1, 64, MT>(
             2 * r,
@@ -5561,7 +5574,7 @@ __device__ __forceinline__ void lb_u2_mx2_body(const bf16* th, int ldt, const in
     int le = e - np, r = (int)B.r2, col0 = blockIdx.x * 256 + 32 * w;
     const u8* U = B.u2 + (long)le * H * (2 * r / 8);
     const bf16* hh = B.h2 + (long)le * 2 * H;
-    for (int c0 = 0; c0 < cnt; c0 += 16 * MT) {
+    for (int c0 = 16 * MT * blockIdx.z; c0 < cnt; c0 += 16 * MT * gridDim.z) {  // grid z: an expert's tiles over z blocks
         float acc[MT][4][4] = {};
         mx2_gemm<1, 64, MT>(
             2 * r,
