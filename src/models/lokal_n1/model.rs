@@ -119,6 +119,10 @@ struct Cache {
     pk: Ptr,
     pv: Ptr,
     pring: usize,
+    /// bytes from one slot's k (or v) cache to the next's: ring rows, or whole pages when they are mapped on demand
+    stride: usize,
+    /// full-attention cache with pages mapped as its slots fill (Model::ensure)
+    paged: bool,
     /// bits of a k/v value: 16, 8 or 4
     kvb: usize,
     ck: Ptr,
@@ -150,7 +154,7 @@ struct SlotCache {
 
 impl Cache {
     /// Bytes of one slot's k (or v) cache.
-    fn kvs(&self) -> usize { self.ring * NKV * kv_row(self.kvb) }
+    fn kvs(&self) -> usize { self.stride }
 
     fn slot(&self, i: usize) -> SlotCache {
         let i = i as u64;
@@ -256,6 +260,11 @@ pub struct Model {
     chunk: usize,
     max_ctx: usize,
     slots: usize,
+    /// mapped full-attention cache pages: page bytes (0: caches allocated whole), pages free to map, bytes mapped
+    /// per slot (of each paged k / v cache)
+    kv_page: usize,
+    kv_pages: usize,
+    kv_mapped: Vec<usize>,
     /// recorded writing steps, by number of conversations
     graphs: std::collections::HashMap<usize, usize>,
     /// the image encoder (None: the checkpoint has none)
@@ -502,32 +511,50 @@ impl Model {
                 if layers[l].sliding { (WIN + SEQ_DIRECT, 16) } else { (max_ctx + chunk, kv_bits) }
             })
             .collect();
-        let per_slot: usize =
-            rings.iter().map(|&(r, b)| 2 * r * NKV * kv_row(b) + 2 * KV_STATE * 4 + 2 * H_STATE * 4).sum();
+        let sliding: Vec<bool> = (0..n_caches).map(|c| layers[if c < NL { c } else { LOOP0 + (c - NL) % (LOOP1 - LOOP0) }].sliding).collect();
+        // full-attention caches: pages mapped as a slot's conversation grows when the GPU allows it (each slot
+        // reserves its whole context of addresses), else allocated whole
+        let page = gpu.page();
+        let stride = |c: usize| {
+            let (r, b) = rings[c];
+            let bytes = r * NKV * kv_row(b);
+            if page > 0 && !sliding[c] { bytes.div_ceil(page) * page } else { bytes }
+        };
+        let fixed: usize = (0..n_caches).map(|c| if sliding[c] { 2 * stride(c) } else { 0 } + 2 * KV_STATE * 4 + 2 * H_STATE * 4).sum();
+        let full_slot: usize = (0..n_caches).filter(|&c| !sliding[c]).map(|c| 2 * stride(c)).sum();
+        // the scratch below is about 0.6 GB at chunk 1024; keep 10% of the memory free
+        let (free, _) = gpu.free_memory();
+        let spare = (free as f64 * 0.9) as usize;
+        // and the sliding layers' shared prompt rings
+        let prompt_rings = sliding.iter().filter(|&&s| s).count() * 2 * pring * NKV * kv_row(16);
+        // and the backend's later copies of the matrices for prompts, with its staging buffer (power of two)
+        let later = if ops.copies_for_prompts() {
+            copied.get() + (chunk * H * 2 + 8 * chunk * (2 * C.inter + H) * 2).next_power_of_two()
+        } else {
+            0
+        };
+        let budget = spare.saturating_sub(chunk * 600_000 + vocab * 4 * 32 + prompt_rings + later);
         let slots = if slots > 0 {
             slots
+        } else if page > 0 {
+            // as many as fit with room for one whole context of full-attention pages
+            (budget.saturating_sub(full_slot) / fixed).clamp(1, 32)
         } else {
-            // the scratch below is about 0.6 GB at chunk 1024; keep 10% of the memory free
-            let (free, _) = gpu.free_memory();
-            let spare = (free as f64 * 0.9) as usize;
-            // and the sliding layers' shared prompt rings
-            let prompt_rings = rings.iter().filter(|r| r.1 == 16 && r.0 == WIN + SEQ_DIRECT).count() * 2 * pring * NKV * kv_row(16);
-            // and the backend's later copies of the matrices for prompts, with its staging buffer (power of two)
-            let later = if ops.copies_for_prompts() {
-                copied.get() + (chunk * H * 2 + 8 * chunk * (2 * C.inter + H) * 2).next_power_of_two()
-            } else {
-                0
-            };
-            (spare.saturating_sub(chunk * 600_000 + vocab * 4 * 32 + prompt_rings + later) / per_slot).clamp(1, 32)
+            (budget / (fixed + full_slot)).clamp(1, 32)
         };
+        let kv_pages = if page > 0 { budget.saturating_sub(slots * fixed).max(full_slot) / page } else { 0 };
         let mut caches = Vec::new();
         for (c, &(r, kvb)) in rings.iter().enumerate() {
             let l = if c < NL { c } else { LOOP0 + (c - NL) % (LOOP1 - LOOP0) };
             let pr = if layers[l].sliding { pring } else { 0 };
+            let paged = page > 0 && !sliding[c];
+            let alloc = |n: usize| if paged { gpu.reserve(n) } else { gpu.alloc(n) };
             caches.push(Cache {
-                kc: gpu.alloc(slots * r * NKV * kv_row(kvb))?,
-                vc: gpu.alloc(slots * r * NKV * kv_row(kvb))?,
+                kc: alloc(slots * stride(c))?,
+                vc: alloc(slots * stride(c))?,
                 ring: r,
+                stride: stride(c),
+                paged,
                 pk: if pr > 0 { gpu.alloc(pr * NKV * kv_row(16))? } else { 0 },
                 pv: if pr > 0 { gpu.alloc(pr * NKV * kv_row(16))? } else { 0 },
                 pring: pr,
@@ -611,6 +638,9 @@ impl Model {
             chunk,
             max_ctx,
             slots,
+            kv_page: page,
+            kv_pages,
+            kv_mapped: vec![0; slots],
             graphs: Default::default(),
             vision,
             ops,
@@ -618,7 +648,51 @@ impl Model {
         })
     }
 
-    /// Clears the conversation state (convolution states; caches are overwritten by position).
+    /// Maps the full-attention cache pages slot `slot` needs for positions < `upto` (KV_FULL: no pages left).
+    fn ensure(&mut self, slot: usize, upto: usize) -> crate::Result<()> {
+        if self.kv_page == 0 {
+            return Ok(());
+        }
+        let page = self.kv_page;
+        let (have, mut need) = (self.kv_mapped[slot], 0);
+        for c in self.caches.iter().filter(|c| c.paged) {
+            need = need.max((upto * NKV * kv_row(c.kvb)).div_ceil(page) * page).min(c.stride);
+        }
+        if need <= have {
+            return Ok(());
+        }
+        let n = self.caches.iter().filter(|c| c.paged).count();
+        let pages = 2 * n * (need - have) / page;
+        if pages > self.kv_pages {
+            return Err(crate::models::KV_FULL.into());
+        }
+        for c in self.caches.iter().filter(|c| c.paged) {
+            let o = (slot * c.stride + have) as u64;
+            self.dev.map(c.kc + o, need - have)?;
+            self.dev.map(c.vc + o, need - have)?;
+        }
+        self.kv_pages -= pages;
+        self.kv_mapped[slot] = need;
+        Ok(())
+    }
+
+    /// Gives back slot `slot`'s full-attention cache pages.
+    fn unmap_slot(&mut self, slot: usize) -> crate::Result<()> {
+        let have = std::mem::take(&mut self.kv_mapped[slot]);
+        if have == 0 {
+            return Ok(());
+        }
+        let mut n = 0;
+        for c in self.caches.iter().filter(|c| c.paged) {
+            let o = (slot * c.stride) as u64;
+            self.dev.unmap(c.kc + o, have)?;
+            self.dev.unmap(c.vc + o, have)?;
+            n += 2;
+        }
+        self.kv_pages += n * have / self.kv_page;
+        Ok(())
+    }
+
     /// Clears one slot's conversation state (convolution states; caches are overwritten by position).
     fn reset_slot(&self, slot: usize) -> crate::Result<()> {
         for c in &self.caches {
@@ -908,7 +982,10 @@ impl crate::models::Model for Model {
 
     fn eos(&self) -> u32 { EOS }
 
-    fn reset(&mut self, slot: usize) -> crate::Result<()> { self.reset_slot(slot) }
+    fn reset(&mut self, slot: usize) -> crate::Result<()> {
+        self.unmap_slot(slot)?;
+        self.reset_slot(slot)
+    }
 
     /// Reads `ids` at positions pos.. in chunks; the last token's logits stay on the device (row 0).
     fn prefill(&mut self, slot: usize, ids: &[u32], pos: usize, embeds: &[Embeds]) -> crate::Result<()> {
@@ -920,6 +997,7 @@ impl crate::models::Model for Model {
                 return Err("input embeddings do not fit the prompt".into());
             }
         }
+        self.ensure(slot, pos + ids.len())?;
         for (i, ch) in ids.chunks(self.chunk).enumerate() {
             let (c0, c1) = (i * self.chunk, i * self.chunk + ch.len());
             // the embeddings' rows within this chunk
@@ -968,6 +1046,9 @@ impl crate::models::Model for Model {
         if let Some(r) = rows.iter().find(|r| r.2 + 1 > self.max_ctx) {
             return Err(format!("context full: {} tokens", r.2).into());
         }
+        for r in rows {
+            self.ensure(r.0, r.2 + 1)?;
+        }
         self.write_ints(self.s.ids, &rows.iter().map(|r| r.1 as usize).collect::<Vec<_>>())?;
         self.write_ints(self.s.slotb, &rows.iter().map(|r| r.0).collect::<Vec<_>>())?;
         self.write_ints(self.s.posb, &rows.iter().map(|r| r.2).collect::<Vec<_>>())?;
@@ -977,6 +1058,10 @@ impl crate::models::Model for Model {
         match self.graphs.get(&n) {
             Some(&gid) => self.dev.replay(gid),
             None => {
+                // One plain run first: buffers the kernels grow on first use (staging, bf16 copies, Humming weights)
+                // are made outside the recording, where allocating and syncing are not allowed. Same inputs, so
+                // the cache rows it writes are the ones the replay writes again.
+                self.forward_t(n, Rows::Batch, &[])?;
                 self.dev.begin_record()?;
                 let r = self.forward_t(n, Rows::Batch, &[]);
                 let gid = self.dev.end_record()?;

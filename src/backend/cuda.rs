@@ -20,6 +20,19 @@ pub struct Cuda {
     /// programmatic dependent launch (compute capability 9.0+; LOKAL_PDL=0 turns it off): a kernel may start
     /// while the one before it finishes, and waits for it (griddepcontrol) before reading anything
     pdl: bool,
+    ordinal: i32,
+    /// virtual memory: pages mapped into reserved ranges on demand (`page` 0: not supported)
+    vmm: Mutex<Vmm>,
+}
+
+#[derive(Default)]
+struct Vmm {
+    page: usize,
+    /// physical pages not mapped (kept for reuse)
+    free: Vec<sys::CUmemGenericAllocationHandle>,
+    /// mapped pages by address
+    mapped: HashMap<Ptr, sys::CUmemGenericAllocationHandle>,
+    reserved: Vec<(Ptr, usize)>,
 }
 
 unsafe impl Send for Cuda {}
@@ -118,7 +131,29 @@ impl Cuda {
         let name = ctx.name()?;
         let prof = std::env::var_os("LOKAL_PROFILE").map(|_| Mutex::new(Default::default()));
         let pdl = cc.0 >= 9 && std::env::var("LOKAL_PDL").map(|v| v != "0").unwrap_or(true);
-        Ok(Self { ctx, stream, allocs: Mutex::new(Vec::new()), graphs: Mutex::new(Vec::new()), name, cc, prof, pdl })
+        let ordinal = ordinal as i32;
+        // the page of mappable memory (LOKAL_VMM=0: none, every range allocated whole)
+        let mut page = 0usize;
+        if std::env::var("LOKAL_VMM").map(|v| v != "0").unwrap_or(true) {
+            let prop = Self::page_prop(ordinal);
+            let ok = unsafe {
+                sys::cuMemGetAllocationGranularity(&mut page, &prop,
+                    sys::CUmemAllocationGranularity_flags::CU_MEM_ALLOC_GRANULARITY_MINIMUM)
+            };
+            if ok != sys::CUresult::CUDA_SUCCESS {
+                page = 0;
+            }
+        }
+        let vmm = Mutex::new(Vmm { page, ..Default::default() });
+        Ok(Self { ctx, stream, allocs: Mutex::new(Vec::new()), graphs: Mutex::new(Vec::new()), name, cc, prof, pdl, ordinal, vmm })
+    }
+
+    fn page_prop(ordinal: i32) -> sys::CUmemAllocationProp {
+        let mut prop: sys::CUmemAllocationProp = unsafe { std::mem::zeroed() };
+        prop.type_ = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = ordinal;
+        prop
     }
 
     /// Compiles (or takes from the cache) a model's kernel source and looks up `names`; the kernels
@@ -313,6 +348,25 @@ impl Drop for Cuda {
         self.profile_report();
         let _ = self.stream.synchronize();
         self.graphs.lock().unwrap().clear();
+        let mut v = self.vmm.lock().unwrap();
+        let page = v.page;
+        for (p, h) in v.mapped.drain().collect::<Vec<_>>() {
+            unsafe {
+                let _ = sys::cuMemUnmap(p, page);
+                let _ = sys::cuMemRelease(h);
+            }
+        }
+        for h in v.free.drain(..) {
+            unsafe {
+                let _ = sys::cuMemRelease(h);
+            }
+        }
+        for (p, n) in v.reserved.drain(..) {
+            unsafe {
+                let _ = sys::cuMemAddressFree(p, n);
+            }
+        }
+        drop(v);
         for p in self.allocs.lock().unwrap().drain(..) {
             unsafe {
                 let _ = result::free_sync(p);
@@ -323,6 +377,71 @@ impl Drop for Cuda {
 
 impl Device for Cuda {
     fn describe(&self) -> String { format!("{} (sm_{}{}, CUDA)", self.name, self.cc.0, self.cc.1) }
+
+    fn page(&self) -> usize { self.vmm.lock().unwrap().page }
+
+    fn reserve(&self, bytes: usize) -> crate::Result<Ptr> {
+        let mut v = self.vmm.lock().unwrap();
+        if v.page == 0 {
+            drop(v);
+            return self.alloc(bytes);
+        }
+        assert!(bytes % v.page == 0);
+        self.ctx.bind_to_thread()?;
+        let mut p: Ptr = 0;
+        unsafe { sys::cuMemAddressReserve(&mut p, bytes, v.page, 0, 0) }.result()?;
+        v.reserved.push((p, bytes));
+        Ok(p)
+    }
+
+    fn map(&self, p: Ptr, bytes: usize) -> crate::Result<()> {
+        let mut v = self.vmm.lock().unwrap();
+        if v.page == 0 || bytes == 0 {
+            return Ok(());
+        }
+        let page = v.page;
+        assert!(p % page as u64 == 0 && bytes % page == 0);
+        self.ctx.bind_to_thread()?;
+        let prop = Self::page_prop(self.ordinal);
+        for off in (0..bytes).step_by(page) {
+            let h = match v.free.pop() {
+                Some(h) => h,
+                None => {
+                    let mut h = 0;
+                    unsafe { sys::cuMemCreate(&mut h, page, &prop, 0) }.result().map_err(|e| {
+                        let (free, total) = self.ctx.mem_get_info().unwrap_or((0, 0));
+                        format!("GPU memory: could not map a {} MB page ({e:?}); {:.1} of {:.1} GB free", page >> 20,
+                                free as f64 / 1e9, total as f64 / 1e9)
+                    })?;
+                    h
+                }
+            };
+            unsafe { sys::cuMemMap(p + off as u64, page, 0, h, 0) }.result()?;
+            v.mapped.insert(p + off as u64, h);
+        }
+        let desc = sys::CUmemAccessDesc {
+            location: prop.location,
+            flags: sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+        };
+        unsafe { sys::cuMemSetAccess(p, bytes, &desc, 1) }.result()?;
+        Ok(())
+    }
+
+    fn unmap(&self, p: Ptr, bytes: usize) -> crate::Result<()> {
+        let mut v = self.vmm.lock().unwrap();
+        if v.page == 0 || bytes == 0 {
+            return Ok(());
+        }
+        let page = v.page;
+        self.stream.synchronize()?;
+        unsafe { sys::cuMemUnmap(p, bytes) }.result()?;
+        for off in (0..bytes).step_by(page) {
+            if let Some(h) = v.mapped.remove(&(p + off as u64)) {
+                v.free.push(h);
+            }
+        }
+        Ok(())
+    }
 
     fn free_memory(&self) -> (usize, usize) { self.ctx.mem_get_info().unwrap_or((0, 0)) }
 

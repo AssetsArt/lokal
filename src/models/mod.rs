@@ -73,6 +73,9 @@ pub struct Arch {
     pub load: fn(&Path, &Gpu, &Options) -> crate::Result<Box<dyn Model>>,
 }
 
+/// The error a model gives when its cache memory is used up (the engine then frees idle conversations and retries).
+pub const KV_FULL: &str = "cache memory full";
+
 pub const REGISTRY: &[Arch] = &[lokal_n1::ARCH];
 
 /// The architecture of the checkpoint in `dir`.

@@ -36,6 +36,15 @@ pub trait Device: Send + Sync {
 
     /// LOKAL_PROFILE: forget the kernel times so far (the report covers what follows).
     fn profile_reset(&self) {}
+
+    /// Bytes of one page of mappable memory (0: no virtual memory here; `reserve` then allocates everything).
+    fn page(&self) -> usize { 0 }
+    /// An address range of `bytes` (a multiple of `page`) with no memory behind it until `map`.
+    fn reserve(&self, bytes: usize) -> crate::Result<Ptr> { self.alloc(bytes) }
+    /// Puts memory behind [p, p + bytes) of a reserved range (page-aligned; pages given back by `unmap` are reused).
+    fn map(&self, _p: Ptr, _bytes: usize) -> crate::Result<()> { Ok(()) }
+    /// Takes the memory behind [p, p + bytes) away again (after the work queued so far is done).
+    fn unmap(&self, _p: Ptr, _bytes: usize) -> crate::Result<()> { Ok(()) }
 }
 
 /// The GPU found, by platform: a model picks its kernels for it (`models::<name>::ops`).

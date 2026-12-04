@@ -245,6 +245,34 @@ impl Engine {
         Ok(())
     }
 
+    /// Frees the cache memory of the conversation kept longest without use (not busy, not `except`); false: none.
+    fn evict(&mut self, except: &[usize]) -> crate::Result<bool> {
+        let Some(i) = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| !s.busy && !s.ids.is_empty() && !except.contains(i))
+            .min_by_key(|(_, s)| s.used)
+            .map(|(i, _)| i)
+        else {
+            return Ok(false);
+        };
+        self.slots[i].ids.clear();
+        self.slots[i].imgs.clear();
+        self.model.reset(i)?;
+        Ok(true)
+    }
+
+    /// Runs `f` again after freeing idle conversations while the model's cache memory is full.
+    fn with_room<T>(&mut self, busy: &[usize], mut f: impl FnMut(&mut Self) -> crate::Result<T>) -> crate::Result<T> {
+        loop {
+            match f(self) {
+                Err(e) if e.to_string() == crate::models::KV_FULL && self.evict(busy)? => continue,
+                r => return r,
+            }
+        }
+    }
+
     fn prefill_with_images(&mut self, slot: usize, prompt: &[u32], cached: usize, images: &[Image]) -> crate::Result<()> {
         // (first prompt index, rows) of each image with tokens not cached; an image partly cached from `cached` on
         let mut enc: Vec<(usize, Vec<f32>, usize)> = Vec::new();
@@ -261,7 +289,7 @@ impl Engine {
             enc.push((im.at + skip - cached, rows, skip * hid));
         }
         let embeds: Vec<Embeds> = enc.iter().map(|(at, rows, from)| Embeds { at: *at, rows: &rows[*from..] }).collect();
-        self.model.prefill(slot, &prompt[cached..], cached, &embeds)
+        self.with_room(&[slot], |e| e.model.prefill(slot, &prompt[cached..], cached, &embeds))
     }
 
     fn release(&mut self, slot: usize, keep: bool) {
@@ -375,7 +403,8 @@ impl Engine {
         // a reply still reading its prompt gives its next prompt token
         let tok = |q: &Seq| if q.ready() { q.next } else { q.pending[q.fed] };
         let rows: Vec<(usize, u32, usize)> = qs.iter().map(|q| (q.slot, tok(q), self.slots[q.slot].ids.len())).collect();
-        self.model.step(&rows)?;
+        let busy: Vec<usize> = rows.iter().map(|r| r.0).collect();
+        self.with_room(&busy, |e| e.model.step(&rows))?;
         for q in qs.iter_mut() {
             let t = tok(q);
             self.slots[q.slot].ids.push(t);
