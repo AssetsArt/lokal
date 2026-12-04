@@ -83,6 +83,7 @@ fn params(req: &Json, default_max: usize) -> Params {
             .unwrap_or(default_max),
         seed: req.get("seed").and_then(|v| v.as_u64()),
         stop,
+        ignore_eos: req.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false),
     }
 }
 
@@ -413,6 +414,11 @@ async fn handle(sh: &'static Shared, req: Request<Incoming>) -> Result<Response<
 /// Prompts of at most this many new tokens join running replies (read one token per step).
 const JOIN_MAX: usize = 32;
 
+/// JOIN_MAX, or LOKAL_JOIN_MAX (0: every prompt is read on its own).
+fn join_max() -> usize {
+    std::env::var("LOKAL_JOIN_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(JOIN_MAX)
+}
+
 fn worker(mut engine: Engine, jobs: mpsc::Receiver<Job>) {
     let mut active: Vec<(Seq, Job)> = Vec::new();
     loop {
@@ -429,7 +435,7 @@ fn worker(mut engine: Engine, jobs: mpsc::Receiver<Job>) {
                 }
             };
             // while other replies are written, a short prompt is read along with them
-            let join = if active.is_empty() { 0 } else { JOIN_MAX };
+            let join = if active.is_empty() { 0 } else { join_max() };
             match engine.start(&job.prompt, &job.images, job.params.clone(), join) {
                 Ok(q) => active.push((q, job)),
                 Err(e) => {

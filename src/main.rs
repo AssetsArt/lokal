@@ -404,9 +404,14 @@ fn bench(a: Args) -> Result<()> {
         let ids: Vec<u32> = e.encode(&filler)?.into_iter().take(128).collect();
         e.reset();
         let mut qs = Vec::new();
+        // LOKAL_BENCH_PROMPT: each reply's prompt from this text with {} as its number (else the filler and a
+        // token of its own)
+        let own = std::env::var("LOKAL_BENCH_PROMPT").ok();
         for i in 0..n {
-            let mut pi = ids.clone();
-            pi.push(i as u32 + 1000);
+            let pi = match &own {
+                Some(t) => e.encode(&t.replace("{}", &i.to_string()))?,
+                None => [ids.clone(), vec![i as u32 + 1000]].concat(),
+            };
             qs.push(e.start(&pi, &[], p.clone(), 0)?);
         }
         e.model.device().sync()?;

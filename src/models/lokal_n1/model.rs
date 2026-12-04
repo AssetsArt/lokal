@@ -874,6 +874,9 @@ impl Model {
         let ne = ly.n_p + ly.n_e;
         g.router(s.xn, ly.router, ne, s.scores, t)?;
         g.topk(s.scores, ly.bias, ne, s.idx, s.wt, t)?;
+        if matches!(rows, Rows::Batch) && std::env::var_os("LOKAL_ROUTE_STATS").is_some() {
+            self.route_stats(ly.n_p, t)?;
+        }
         if let Some((p4, lb)) = ly.p4lb {
             g.moe_p4lb(s.xn, s.idx, ne, ly.n_p, p4, lb, s.offs, s.pairs, s.a, s.lbt, s.lbx, s.ypair, t)?;
             conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt, 2)?;
@@ -982,6 +985,32 @@ impl Model {
         Ok(())
     }
 
+    /// LOKAL_ROUTE_STATS (writing several replies, no graphs): per layer pass, the distinct P and other experts
+    /// chosen and their pairs, summed and printed every 480 passes.
+    fn route_stats(&self, np: usize, t: usize) -> crate::Result<()> {
+        static ACC: std::sync::Mutex<[usize; 6]> = std::sync::Mutex::new([0; 6]);
+        let mut b = vec![0u8; t * 8 * 4];
+        self.dev.read(self.s.idx, &mut b)?;
+        let ids: Vec<usize> = b.chunks_exact(4).map(|c| i32::from_ne_bytes([c[0], c[1], c[2], c[3]]) as usize).collect();
+        let mut seen = std::collections::HashSet::new();
+        let (mut pp, mut pl) = (0, 0);
+        for &e in &ids {
+            seen.insert(e);
+            if e < np { pp += 1 } else { pl += 1 }
+        }
+        let dp = seen.iter().filter(|&&e| e < np).count();
+        let mut a = ACC.lock().unwrap();
+        for (i, v) in [1, dp, seen.len() - dp, pp, pl, t].into_iter().enumerate() {
+            a[i] += v;
+        }
+        if a[0] % 480 == 0 {
+            let n = a[0] as f64;
+            eprintln!("route stats over {} passes ({} tokens each): distinct P {:.1}, LB {:.1}; pairs P {:.1}, LB {:.1}",
+                      a[0], a[5] / a[0], a[1] as f64 / n, a[2] as f64 / n, a[3] as f64 / n, a[4] as f64 / n);
+        }
+        Ok(())
+    }
+
     fn write_ints(&self, dst: Ptr, v: &[usize]) -> crate::Result<()> {
         let b: Vec<u8> = v.iter().flat_map(|&i| (i as i32).to_ne_bytes()).collect();
         self.dev.write(dst, &b)
@@ -1067,7 +1096,8 @@ impl crate::models::Model for Model {
         self.write_ints(self.s.ids, &rows.iter().map(|r| r.1 as usize).collect::<Vec<_>>())?;
         self.write_ints(self.s.slotb, &rows.iter().map(|r| r.0).collect::<Vec<_>>())?;
         self.write_ints(self.s.posb, &rows.iter().map(|r| r.2).collect::<Vec<_>>())?;
-        if std::env::var_os("LOKAL_NO_GRAPH").is_some() || std::env::var_os("LOKAL_PROFILE").is_some() {
+        if std::env::var_os("LOKAL_NO_GRAPH").is_some() || std::env::var_os("LOKAL_PROFILE").is_some()
+            || std::env::var_os("LOKAL_ROUTE_STATS").is_some() {
             return self.forward_t(n, Rows::Batch, &[]);
         }
         match self.graphs.get(&n) {

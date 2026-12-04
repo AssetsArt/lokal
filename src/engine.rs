@@ -19,11 +19,13 @@ pub struct Params {
     pub max_tokens: usize,
     pub seed: Option<u64>,
     pub stop: Vec<String>,
+    /// keep writing past the end-of-text token (speed measurements; vLLM's ignore_eos)
+    pub ignore_eos: bool,
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Self { temperature: 1.0, top_p: 1.0, top_k: 0, max_tokens: 8192, seed: None, stop: Vec::new() }
+        Self { temperature: 1.0, top_p: 1.0, top_k: 0, max_tokens: 8192, seed: None, stop: Vec::new(), ignore_eos: false }
     }
 }
 
@@ -363,7 +365,7 @@ impl Engine {
         if !q.ready() {
             return (false, None);
         }
-        if q.next == self.model.eos() {
+        if q.next == self.model.eos() && !q.params.ignore_eos {
             return (false, Some("stop"));
         }
         q.out.push(q.next);
