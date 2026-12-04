@@ -3681,10 +3681,15 @@ struct P4Rows {
 struct OneScale {
     __device__ float operator[](int) const { return 1.f; }
 };
+// The column scales of a row of an LB second product: h[row] for path 0 (groups of 64 before r), h[n + row] for
+// path 1. Both are read once, when the row is set up, not at every k step.
 struct PathScale {
-    const bf16* h;
-    int n, r, row;
-    __device__ float operator[](int g) const { return bf(h[(g * 64 >= r ? n : 0) + row]); }
+    unsigned short s0, s1;
+    int r;
+    PathScale() = default;
+    __device__ PathScale(const bf16* h, int n, int r_, int row)
+        : s0(*(const unsigned short*)&h[row]), s1(*(const unsigned short*)&h[n + row]), r(r_) {}
+    __device__ float operator[](int g) const { return __uint_as_float((unsigned)(g * 64 >= r ? s1 : s0) << 16); }
 };
 
 // xg[pair, p] = in(pair) * g_p of the pair's low-rank expert (other pairs untouched). grid (K / 256, 2, 8T).
@@ -5218,9 +5223,7 @@ __device__ __forceinline__ unsigned bf2_mul(unsigned x, unsigned s) {
 // A scale's bf16 bits: element i of a bf16 row, or of OneScale / PathScale (kernels of the LB experts).
 __device__ __forceinline__ unsigned short sbits(const bf16* s, int i) { return *(const unsigned short*)&s[i]; }
 __device__ __forceinline__ unsigned short sbits(const OneScale&, int) { return 0x3F80; }
-__device__ __forceinline__ unsigned short sbits(const PathScale& s, int g) {
-    return *(const unsigned short*)&s.h[(g * 64 >= s.r ? s.n : 0) + s.row];
-}
+__device__ __forceinline__ unsigned short sbits(const PathScale& s, int g) { return g * 64 >= s.r ? s.s1 : s.s0; }
 template <int MT>
 struct __align__(16) Mx2SmemT {
     union {
