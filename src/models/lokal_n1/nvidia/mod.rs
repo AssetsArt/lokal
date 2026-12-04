@@ -1362,7 +1362,10 @@ impl Ops for Nvidia {
                 posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, rows: usize, kvb: usize)
                 -> crate::Result<()> {
         // several conversations: one block per key/value head and row (LOKAL_ATTN_OLD=1: per query head)
-        if rows >= 16 && std::env::var_os("LOKAL_ATTN_OLD").is_none() {
+        // from 4 rows (L4, power-capped: reading each key/value head once beats the per-head blocks by 2-3% at 4 and
+        // 8 replies; LOKAL_ATTN_G_MIN sets the threshold)
+        let g_min = std::env::var("LOKAL_ATTN_G_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);
+        if rows >= g_min && std::env::var_os("LOKAL_ATTN_OLD").is_none() {
             self.go("attend_g", (8, rows as u32, 1), 256, 0,
                     Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(slots).p(posb)
                         .l(kvs as i64).i(ring as i64).i(sliding as i64).p(out).p(outh).i(kvb as i64))?;
