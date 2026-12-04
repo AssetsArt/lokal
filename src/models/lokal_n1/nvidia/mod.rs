@@ -45,7 +45,7 @@ const KERNELS: &[&str] = &[
     "lb_v_swf1", "lb_v2_swf1", "lb_v_sw1", "lb_v2_sw1", "lb_u13_sw1", "lb_u2_sw1", "lb_v_sw2", "lb_v2_sw2", "lb_u13_sw2", "lb_u2_sw2", "lb_v_sw4", "lb_v2_sw4", "lb_u13_sw4", "lb_u2_sw4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8", "lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16",
-    "lb_scale", "moe_sum_mix", "kv_ring_copy", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "to_p32", "lb_v_mx", "lb_u13_mx2", "lb_u13_mx2p", "lb_u2_mx2",
+    "lb_scale", "moe_sum_mix", "kv_ring_copy", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "to_p32", "lb_v_mx", "lb_u13_mx2", "lb_u13_mx2p", "lb_u2_mx2", "lb_u2_mx2h",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
 const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "attend_fa", "attend_fa2", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "moe_up_few", "moe_down_few", "q4s_few",
@@ -295,8 +295,9 @@ impl Nvidia {
     /// weighted sum into `out`, or with out == 0 (n == np: the P experts only) each pair's down rows as bf16
     /// [8t, H] in the returned staged buffer (ypair unused).
     #[allow(clippy::too_many_arguments)]
+    /// `idx` (0: none): each pair's expert, for skipping the pairs of experts past np in the activation.
     fn moe_humming(&self, x: Ptr, wt: Ptr, n: usize, np: usize, p: Part, e: Part, offs: Ptr, pairs: Ptr, a: Ptr,
-                   ypair: Ptr, out: Ptr, t: usize) -> crate::Result<Option<Ptr>> {
+                   ypair: Ptr, out: Ptr, t: usize, idx: Ptr) -> crate::Result<Option<Ptr>> {
         let Some(h) = self.hum.as_ref() else { return Ok(None) };
         if self.hum_off.load(std::sync::atomic::Ordering::Relaxed) || std::env::var_os("LOKAL_HUMMING_OFF").is_some() {
             return Ok(None);
@@ -348,7 +349,8 @@ impl Nvidia {
                    ntp + (q * 4) as u64, t, 8, bm)?;
         }
         self.go("hum_act", (div(8 * t * ii, 256), 1, 1), 256, 0,
-                Args::default().p(gu).p(a).i((8 * t) as i64).i(ii as i64).f(c.gate_cap).f(c.up_cap))?;
+                Args::default().p(gu).p(a).i((8 * t) as i64).i(ii as i64).f(c.gate_cap).f(c.up_cap)
+                    .p(if n == np && std::env::var_os("LOKAL_HUM_ACT_ALL").is_none() { idx } else { 0 }).i(np as i64))?;
         for &(cnt, bits, q) in &parts {
             if cnt == 0 {
                 continue;
@@ -1083,7 +1085,7 @@ impl Ops for Nvidia {
             // Humming-style tiles (moe_up_hm / moe_down_hm) unless LOKAL_MOE_MX2
             let hm = mx2 && out != 0 && std::env::var_os("LOKAL_YPAIR_F32").is_none() && std::env::var_os("LOKAL_MOE_MX2").is_none()
                 && !tall && c.inter % 128 == 0 && c.hidden % 256 == 0 && c.hidden / 64 <= 36;
-            if hm && self.moe_humming(x, wt, n, np, p, e, offs, pairs, a, ypair, out, t)?.is_some() {
+            if hm && self.moe_humming(x, wt, n, np, p, e, offs, pairs, a, ypair, out, t, 0)?.is_some() {
                 return Ok(());
             }
             if hm {
@@ -1247,7 +1249,7 @@ impl Ops for Nvidia {
                 self.go("moe_down_few", (div(c.hidden, 64), np as u32, 1), 128 * moe_kh(), self.few_smem[4],
                         Args::default().p(ah).p(offs).p(pairs).i(np as i64).part(p).part(none).i(ni).p(ypair))?;
             }
-        } else if let Some(yh) = (np > 0 && t >= MMA_MIN).then(|| self.moe_humming(x, 0, np, np, p, none, offs, pairs, a, 0, 0, t))
+        } else if let Some(yh) = (np > 0 && t >= MMA_MIN).then(|| self.moe_humming(x, 0, np, np, p, none, offs, pairs, a, 0, 0, t, idx))
             .transpose()?.flatten()
         {
             ph = Some(yh);
@@ -1316,6 +1318,14 @@ impl Ops for Nvidia {
             }
             self.go(kv2, (2 * div(lb.r2 as usize, wv), n as u32, z), 256, 0,
                     Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(1 | fw).i(ni).p(lbt).i(ldt as i64))?;
+            // a prompt with P pairs on Humming: LB rows as bf16 into Humming's staged rows, then one bf16 sum
+            // (moe_sum_h, same order of sums as moe_sum_mix; LOKAL_LB_YH_OFF: f32 ypair + moe_sum_mix)
+            if let Some(yh) = ph.filter(|_| ku2 == "lb_u2_mx2" && std::env::var_os("LOKAL_LB_YH_OFF").is_none()) {
+                self.go("lb_u2_mx2h", (div(c.hidden, wu2), n as u32, z), 256, 0,
+                        Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(yh))?;
+                self.go("moe_sum_h", (t as u32, 1, 1), (c.hidden / 8) as u32, 0, Args::default().p(yh).p(wt).p(y))?;
+                return Ok(true);
+            }
             self.go(ku2, (div(c.hidden, wu2), n as u32, z), 256, 0,
                     Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair))?;
             return self.p3lb_sum(ph, ypair, idx, np, wt, y, t);

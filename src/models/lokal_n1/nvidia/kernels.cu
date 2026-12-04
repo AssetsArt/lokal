@@ -5583,7 +5583,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) lb_u13_mx2_m(const bf16* th
     lb_u13_mx2_body<2>(th, ldt, offs, pairs, np, B, I, gcap, ucap, a, sm);
 }
 // Second product of w2, unweighted: ypair[pair, row], 256 rows a block. grid (H / 256, n).
-template <int MT, typename SMT>
+// YH: ypair rows as bf16 (Humming's staged [8T, H] buffer of a p3lb prompt, LB pairs' rows; values are bf16 already).
+template <int MT, typename SMT, bool YH = false>
 __device__ __forceinline__ void lb_u2_mx2_body(const bf16* th, int ldt, const int* offs, const int* pairs, int np, const Lb& B,
                                                float* ypair, SMT& sm) {
     int e = blockIdx.y;
@@ -5607,6 +5608,13 @@ __device__ __forceinline__ void lb_u2_mx2_body(const bf16* th, int ldt, const in
             for (int h2 = 0; h2 < 2; h2++) {
                 int row = c0 + mt * 16 + g + h2 * 8;
                 if (row >= cnt) continue;
+                if (YH) {
+                    bf16* yr = (bf16*)ypair + (long)pairs[b + row] * H + col0;
+#pragma unroll
+                    for (int nt = 0; nt < 4; nt++)
+                        *(unsigned*)(yr + nt * 8 + 2 * t) = pack2h(acc[mt][nt][2 * h2], acc[mt][nt][2 * h2 + 1]);
+                    continue;
+                }
                 float* yr = ypair + (long)pairs[b + row] * H + col0;
 #pragma unroll
                 for (int nt = 0; nt < 4; nt++)
@@ -5618,6 +5626,11 @@ extern "C" __global__ void __launch_bounds__(256, 1) lb_u2_mx2(const bf16* th, i
                                                               Lb B, float* ypair) { pdl_start();
     __shared__ Mx2Smem sm;
     lb_u2_mx2_body<4>(th, ldt, offs, pairs, np, B, ypair, sm);
+}
+extern "C" __global__ void __launch_bounds__(256, 1) lb_u2_mx2h(const bf16* th, int ldt, const int* offs, const int* pairs, int np,
+                                                               Lb B, float* ypair) { pdl_start();
+    __shared__ Mx2Smem sm;
+    lb_u2_mx2_body<4, Mx2Smem, true>(th, ldt, offs, pairs, np, B, ypair, sm);
 }
 extern "C" __global__ void __launch_bounds__(256, 2) lb_u2_mx2_s(const bf16* th, int ldt, const int* offs, const int* pairs, int np,
                                                                 Lb B, float* ypair) { pdl_start();
@@ -6744,10 +6757,12 @@ extern "C" __global__ void hum_align(const int* offs, const int* pairs, int np, 
     }
 }
 // SwiGLU of Humming's gate_up rows (gate columns, then up) into bf16 activations. grid ceil(rows I / 256).
-extern "C" __global__ void hum_act(const bf16* gu, bf16* a, int rows, int I, float gcap, float ucap) { pdl_start();
+// pidx != 0: only pairs of the first np experts (pidx[pair] < np; the others are not Humming's).
+extern "C" __global__ void hum_act(const bf16* gu, bf16* a, int rows, int I, float gcap, float ucap, const int* pidx, int np) { pdl_start();
     long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (long)rows * I) return;
     long r = idx / I;
+    if (pidx && pidx[r] >= np) return;
     int j = (int)(idx % I);
     float g = bf(gu[r * 2 * I + j]), u = bf(gu[r * 2 * I + I + j]);
     a[idx] = tobf((tanhf(g / gcap) * gcap) * sigm(g) * (tanhf(u / ucap) * ucap));
