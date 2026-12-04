@@ -34,6 +34,8 @@ pub struct Humming {
     pub rp2: Kernels,
     pub rp3: Kernels,
     pub rp4: Kernels,
+    /// the expert GEMMs with 96 or 64 block rows by (up, bits, rows), compiled on first use, with their shared memory
+    moe_bm: std::sync::Mutex<std::collections::HashMap<(bool, u32, usize), (Kernels, u32)>>,
     /// dense 4-bit GEMMs (group 32) by (N, K), compiled on first use, with their dynamic shared memory
     dense: std::sync::Mutex<std::collections::HashMap<(usize, usize), (Kernels, u32)>>,
     inc: String,
@@ -86,18 +88,32 @@ impl Humming {
         }
         let locks = gpu.alloc(2048 * 4)?;
         gpu.zero(locks, 2048 * 4)?;
-        Ok(Self { up2, up3, dn2, dn3, rp2, rp3, rp4, dense: Default::default(), inc: inc.to_string(), smem, sms: gpu.sm_count(), locks })
+        Ok(Self { up2, up3, dn2, dn3, rp2, rp3, rp4, moe_bm: Default::default(), dense: Default::default(), inc: inc.to_string(), smem, sms: gpu.sm_count(), locks })
     }
 
-    /// The indexed GEMM: C rows (pair ids) = A rows (id / top_k) . W(expert)^T for the part's sorted ids.
+    /// The indexed GEMM: C rows (pair ids) = A rows (id / top_k) . W(expert)^T for the part's sorted ids, padded to
+    /// `bm`-row blocks (128, or 96 / 64: the same kernel with fewer block rows, made from the 128-row source).
     #[allow(clippy::too_many_arguments)]
     pub fn gemm(&self, gpu: &Cuda, up: bool, bits: u32, a: Ptr, w: Ptr, c: Ptr, scales: Ptr, sorted: Ptr, eids: Ptr,
-                ntp: Ptr, shape_m: usize, top_k: usize) -> crate::Result<()> {
-        let ks = match (up, bits) { (true, 2) => &self.up2, (true, _) => &self.up3, (false, 2) => &self.dn2, (false, _) => &self.dn3 };
+                ntp: Ptr, shape_m: usize, top_k: usize, bm: usize) -> crate::Result<()> {
         let k = if up { "up" } else { "dn" };
         let args = Args::default().p(a).p(w).p(c).p(0).p(0).p(scales).p(0).p(0).p(0).p(sorted).p(eids).p(ntp).p(0).p(0)
             .p(self.locks).i(shape_m as i64).i(top_k as i64).i(0);
-        gpu.launch_with(ks, k, (self.sms, 1, 1), 256, self.smem, args, false)
+        if bm == 128 {
+            let ks = match (up, bits) { (true, 2) => &self.up2, (true, _) => &self.up3, (false, 2) => &self.dn2, (false, _) => &self.dn3 };
+            return gpu.launch_with(ks, k, (self.sms, 1, 1), 256, self.smem, args, false);
+        }
+        let mut map = self.moe_bm.lock().unwrap();
+        let key = (up, if bits == 2 { 2 } else { 3 }, bm);
+        if !map.contains_key(&key) {
+            let name = format!("moe_k{}_u{}", if up { 2304 } else { 1152 }, key.1);
+            let (ks, sm) = compile_rows(gpu, &self.inc, &name, k, bm)?;
+            let sm = sm.ok_or("no SMEM_SIZE in a Humming MoE module")?;
+            gpu.set_smem(&ks, k, sm)?;
+            map.insert(key, (ks, sm));
+        }
+        let (ks, sm) = &map[&key];
+        gpu.launch_with(ks, k, (self.sms, 1, 1), 256, *sm, args, false)
     }
 
     /// The dense GEMM C [M, N] (bf16) = A [M, K] (bf16) . W^T for 4-bit W (group 32) in Humming's layout:
@@ -124,6 +140,33 @@ impl Humming {
         let args = Args::default().p(src).p(dst).p(0).i(nn as i64).i(kk as i64).i(nn as i64).i(kk as i64).i(3);
         gpu.launch_with(ks, "rp", ((nn / 64) as u32, (kk / 64) as u32, n as u32), 32, 0, args, false)
     }
+}
+
+/// A generated 128-row MoE source with `bm` block rows (warps of bm / 2 rows): the only lines Humming's generator
+/// changes between these tunings (compared with the vLLM fork's JIT cache on an L4).
+fn compile_rows(gpu: &Cuda, inc: &str, name: &str, key: &'static str, bm: usize) -> crate::Result<(Kernels, Option<u32>)> {
+    let one = |s: &str, from: &str, to: &str| -> crate::Result<String> {
+        if s.matches(from).count() != 1 {
+            return Err(format!("{name}: '{from}' is not in the source once").into());
+        }
+        Ok(s.replacen(from, to, 1))
+    };
+    let wm = bm / 2;
+    let mut src = gen(&format!("{name}.cu")).to_string();
+    src = one(&src, "#define HUMMING_BLOCK_SHAPE_M 128", &format!("#define HUMMING_BLOCK_SHAPE_M {bm}"))?;
+    src = one(&src, "Shape<128, 256, 64>,\n    Shape<64, 64, 64>,", &format!("Shape<{bm}, 256, 64>,\n    Shape<{wm}, 64, 64>,"))?;
+    src = one(&src, "BLOCK_SHAPE_M = 128;", &format!("BLOCK_SHAPE_M = {bm};"))?;
+    src = one(&src, "WARP_SHAPE_M = 64;", &format!("WARP_SHAPE_M = {wm};"))?;
+    let expr = one(gen(&format!("{name}.expr")).trim(), "Shape<128, 256, 64>, Shape<64, 64, 64>", &format!("Shape<{bm}, 256, 64>, Shape<{wm}, 64, 64>"))?;
+    let mut opts: Vec<String> = gen(&format!("{name}.flags")).lines()
+        .filter(|l| !l.starts_with("-I") && *l != "-no-cache" && !l.trim().is_empty())
+        .map(String::from).collect();
+    opts.push(format!("-I{inc}"));
+    let cccl = format!("{inc}/cccl");
+    if std::path::Path::new(&cccl).exists() {
+        opts.push(format!("-I{cccl}"));
+    }
+    gpu.kernels_named(&format!("humming-{name}-m{bm}"), &src, &opts, HEADERS, &[(key, &expr)], 0)
 }
 
 /// One generated Humming source (third_party/humming/gen/NAME.{cu,expr,flags}) built by NVRTC, its kernel under `key`;

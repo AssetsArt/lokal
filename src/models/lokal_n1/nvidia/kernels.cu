@@ -5953,26 +5953,26 @@ extern "C" __global__ void hum_scales(const bf16* in, bf16* out, int n, int N, i
     out[idx] = in[((long)e * N + 64 * a + 8 * j + i) * G + g];
 }
 // Humming's sorted ids for the two parts (P: experts < np, E: the rest) from moe_sort's offs / pairs: each expert's
-// pairs padded to whole 128-row blocks (pads: T * 8), one part-local expert id per block, the padded total.
-// sorted [2][cap], eids [2][cap / 128], ntp [2]. grid 1, block 1024.
+// pairs padded to whole bm-row blocks (bm: the GEMM's block rows, 128 / 96 / 64; pads: T * 8), one part-local expert
+// id per block, the padded total. sorted [2][cap], eids [2][cap / bm], ntp [2]. grid 1, block 1024.
 extern "C" __global__ void hum_align(const int* offs, const int* pairs, int np, int n, int T, int cap, unsigned* sorted,
-                                     unsigned* eids, unsigned* ntp) { pdl_start();
+                                     unsigned* eids, unsigned* ntp, int bm) { pdl_start();
     __shared__ int base[132];
     if (threadIdx.x == 0) {
         for (int q = 0; q < 2; q++) {
             int acc = 0;
-            for (int e = q ? np : 0; e < (q ? n : np); e++) { base[e] = acc; acc += (offs[e + 1] - offs[e] + 127) / 128 * 128; }
+            for (int e = q ? np : 0; e < (q ? n : np); e++) { base[e] = acc; acc += (offs[e + 1] - offs[e] + bm - 1) / bm * bm; }
             ntp[q] = acc;
         }
     }
     __syncthreads();
     for (int e = 0; e < n; e++) {
-        int q = e >= np, cnt = offs[e + 1] - offs[e], padded = (cnt + 127) / 128 * 128;
+        int q = e >= np, cnt = offs[e + 1] - offs[e], padded = (cnt + bm - 1) / bm * bm;
         unsigned* so = sorted + (long)q * cap;
         for (int r = threadIdx.x; r < padded; r += blockDim.x) {
             int pos = base[e] + r;
             so[pos] = r < cnt ? (unsigned)pairs[offs[e] + r] : (unsigned)(T * 8);
-            if (r % 128 == 0) eids[(long)q * (cap / 128) + pos / 128] = e - (q ? np : 0);
+            if (r % bm == 0) eids[(long)q * (cap / bm) + pos / bm] = e - (q ? np : 0);
         }
     }
 }

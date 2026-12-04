@@ -13,6 +13,21 @@ const SRC: &str = include_str!("kernels.cu");
 const WARP: u32 = 32;
 /// From this many tokens on, matrices run on tensor cores (sm_80+).
 const MMA_MIN: usize = 16;
+/// Rows from which the prompt-only paths run (one warp per token mix_w, tiled message gates with the fused norms, the
+/// tiled router): built for long prompts, they are slower than the tensor-core paths for replies written together
+/// (at most 32 rows; on a G4, 32 replies 1,524 tok/s with them, 2,864 without).
+const PROMPT_MIN: usize = 64;
+
+/// Block rows of Humming's MoE GEMM for a prompt chunk of t tokens: 96 up to 2048 tokens, else 128 (L4, best of
+/// 15 reads alternating: 1K 299.5 -> 292.5 ms with 96; 4K 1148 / 1159 / 1186 ms and 8K 2348 / 2358 / 2423 ms for
+/// 128 / 96 / 64). Humming's own heuristic for vLLM picked worse here (1K 300.3, 4K 1177, 8K 2396 ms).
+/// LOKAL_HM_BM=128|96|64 forces one.
+fn hum_block_m(t: usize, _n: usize) -> usize {
+    if let Some(b) = std::env::var("LOKAL_HM_BM").ok().and_then(|v| v.parse::<usize>().ok()).filter(|b| [64, 96, 128].contains(b)) {
+        return b;
+    }
+    if t <= 2048 { 96 } else { 128 }
+}
 /// K parts of q4seg_split.
 /// Most K splits of the few-token dense matrices (the model's partial-sum scratch holds this many).
 pub const MAX_SPLITS: usize = 8;
@@ -290,11 +305,12 @@ impl Nvidia {
                 return Ok(false);
             }
         };
-        let cap = (8 * t + n * 127).div_ceil(128) * 128;
+        let bm = hum_block_m(t, n);
+        let cap = (8 * t + n * (bm - 1)).div_ceil(bm) * bm;
         let xb_b = t * hh * 2;
         let gu_b = 8 * t * 2 * ii * 2;
         let so_b = 2 * cap * 4;
-        let ei_b = 2 * (cap / 128) * 4;
+        let ei_b = 2 * (cap / bm) * 4;
         let base = self.stage(xb_b + gu_b + so_b + ei_b + 64)?;
         let xb = base;
         let gu = xb + xb_b as u64;
@@ -303,15 +319,15 @@ impl Nvidia {
         let ntp = ei + ei_b as u64;
         let xb = self.bf16_in(x, t, hh, xb)?;
         self.go("hum_align", (1, 1, 1), 1024, 0,
-                Args::default().p(offs).p(pairs).i(np as i64).i(n as i64).i(t as i64).i(cap as i64).p(so).p(ei).p(ntp))?;
+                Args::default().p(offs).p(pairs).i(np as i64).i(n as i64).i(t as i64).i(cap as i64).p(so).p(ei).p(ntp).i(bm as i64))?;
         let parts = [(np, 3u32, 0usize), (ne, 2u32, 1usize)];
         for &(cnt, bits, q) in &parts {
             if cnt == 0 {
                 continue;
             }
             let (wc, ws) = w[q];
-            h.gemm(&self.gpu, true, bits, xb, wc, gu, ws, so + (q * cap * 4) as u64, ei + (q * (cap / 128) * 4) as u64,
-                   ntp + (q * 4) as u64, t, 8)?;
+            h.gemm(&self.gpu, true, bits, xb, wc, gu, ws, so + (q * cap * 4) as u64, ei + (q * (cap / bm) * 4) as u64,
+                   ntp + (q * 4) as u64, t, 8, bm)?;
         }
         self.go("hum_act", (div(8 * t * ii, 256), 1, 1), 256, 0,
                 Args::default().p(gu).p(a).i((8 * t) as i64).i(ii as i64).f(c.gate_cap).f(c.up_cap))?;
@@ -320,8 +336,8 @@ impl Nvidia {
                 continue;
             }
             let (wc, ws) = w[2 + q];
-            h.gemm(&self.gpu, false, bits, a, wc, ypair, ws, so + (q * cap * 4) as u64, ei + (q * (cap / 128) * 4) as u64,
-                   ntp + (q * 4) as u64, 8 * t, 1)?;
+            h.gemm(&self.gpu, false, bits, a, wc, ypair, ws, so + (q * cap * 4) as u64, ei + (q * (cap / bm) * 4) as u64,
+                   ntp + (q * 4) as u64, 8 * t, 1, bm)?;
         }
         self.go("moe_sum_h", (t as u32, 1, 1), (hh / 8) as u32, 0, Args::default().p(ypair).p(wt).p(out))?;
         Ok(true)
@@ -663,8 +679,8 @@ impl Ops for Nvidia {
         }
         self.stale(out);
         let outh = if norm != 0 && t >= MMA_MIN && self.hum_live() { self.twin(out, t * C.hidden * 2)? } else { 0 };
-        if std::env::var_os("LOKAL_MIX_OLD").is_none() {
-            // one warp per token (kernels.cu mix_w)
+        if t >= PROMPT_MIN && std::env::var_os("LOKAL_MIX_OLD").is_none() {
+            // a prompt: one warp per token (kernels.cu mix_w); replies (few tokens) keep a whole block per token
             return self.go("mix_w", (div(t, 8), 1, 1), 256, 0, a.i(states.len() as i64).p(q).i(m as i64).p(out).i(t as i64).p(norm).p(outh).i(if last_f32 { states.len() as i64 - 1 } else { -1 }));
         }
         self.go("mix", (t as u32, 1, 1), 768, 0, a.i(states.len() as i64).p(q).i(m as i64).p(out).i(t as i64).p(norm).p(outh).i(if last_f32 { states.len() as i64 - 1 } else { -1 }))
@@ -682,7 +698,7 @@ impl Ops for Nvidia {
         let rows = 256 / WARP as usize;
         let n = g.len() as u32;
         let h = C.hidden;
-        if t >= MMA_MIN && std::env::var_os("LOKAL_GATE_OLD").is_none() {
+        if t >= PROMPT_MIN && std::env::var_os("LOKAL_GATE_OLD").is_none() {
             // a prompt: 64 tokens per block (kernels.cu gate_z_t, gate_out_t)
             self.go("gate_z_mma", (1, n, div(t, 16)), 128, 0, Args::default().raw(b.clone()).i(t as i64))?;
             return self.go("gate_out_t", (div(h, 64), n, div(t, 64)), 256, 0, Args::default().raw(b).i(t as i64));
@@ -698,7 +714,7 @@ impl Ops for Nvidia {
     }
 
     fn gates_rms(&self, g: &[GateIo], z: Ptr, n: &[(Ptr, Ptr)], t: usize) -> crate::Result<bool> {
-        if t < MMA_MIN || g.len() != n.len() || std::env::var_os("LOKAL_GATE_RMS_OFF").is_some()
+        if t < PROMPT_MIN || g.len() != n.len() || std::env::var_os("LOKAL_GATE_RMS_OFF").is_some()
             || std::env::var_os("LOKAL_GATE_OLD").is_some() || C.hidden % 128 != 0 {
             return Ok(false);
         }
@@ -926,7 +942,7 @@ impl Ops for Nvidia {
     }
 
     fn router(&self, x: Ptr, rw: Ptr, n: usize, scores: Ptr, t: usize) -> crate::Result<()> {
-        if t >= MMA_MIN && std::env::var_os("LOKAL_ROUTER_OLD").is_none() {
+        if t >= PROMPT_MIN && std::env::var_os("LOKAL_ROUTER_OLD").is_none() {
             // tensor cores with bf16 inputs as the reference (LOKAL_ROUTER_F32: f32 tiles)
             if std::env::var_os("LOKAL_ROUTER_F32").is_none() {
                 return self.go("router_mma", (div(n, 64), div(t, 64), 1), 128, 0,
