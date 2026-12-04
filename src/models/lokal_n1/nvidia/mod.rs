@@ -44,7 +44,7 @@ const KERNELS: &[&str] = &[
     "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "gate_rms", "sink_lg", "mix_w", "widen", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8", "lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16",
-    "lb_scale", "ypair_from_h", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "lb_v_mx", "lb_u13_mx", "lb_u2_mx",
+    "lb_scale", "moe_sum_mix", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "lb_v_mx", "lb_u13_mx", "lb_u2_mx",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
 const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "attend_fa", "attend_fa2", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "moe_up_few", "moe_down_few", "q4s_few",
@@ -275,6 +275,16 @@ impl Nvidia {
                 Args::default().p(scales).p(ds).i(n as i64).i(nn as i64).i(g as i64))?;
         m.insert(codes, (dc, ds));
         Ok((dc, ds))
+    }
+
+    /// p3lb: with the P experts' rows on Humming (ph), the experts' weighted sum into y (true); else nothing (false:
+    /// ypair holds every pair).
+    #[allow(clippy::too_many_arguments)]
+    fn p3lb_sum(&self, ph: Option<Ptr>, ypair: Ptr, idx: Ptr, np: usize, wt: Ptr, y: Ptr, t: usize) -> crate::Result<bool> {
+        let Some(yh) = ph else { return Ok(false) };
+        self.go("moe_sum_mix", (div(C.hidden, 256), t as u32, 1), 256, 0,
+                Args::default().p(ypair).p(yh).p(idx).i(np as i64).p(wt).p(y))?;
+        Ok(true)
     }
 
     /// The experts of a prompt on Humming (None: not available or out of memory; lokal's kernels then run): the
@@ -1145,7 +1155,7 @@ impl Ops for Nvidia {
     }
 
     fn moe_p3lb(&self, x: Ptr, idx: Ptr, n: usize, np: usize, p: Part, lb: Lb, offs: Ptr, pairs: Ptr, a: Ptr, lbt: Ptr,
-                lbx: Ptr, ypair: Ptr, t: usize, batch: Option<(Ptr, Ptr)>) -> crate::Result<()> {
+                lbx: Ptr, ypair: Ptr, t: usize, batch: Option<(Ptr, Ptr)>, wt: Ptr, y: Ptr) -> crate::Result<bool> {
         let c = &C;
         let rows = 256 / WARP as usize;
         let ldt = 2 * lb.r13.max(lb.r2) as usize;
@@ -1162,10 +1172,13 @@ impl Ops for Nvidia {
             self.moe_down8(a, idx, np, p, none, ypair, t)?;
             self.go("lb_v8", (div(2 * lb.r2 as usize, rows), 8, tt), 256, 0,
                     Args::default().p(a).p(idx).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbt).i(ldt as i64))?;
-            return self.go("lb_u2_8", (div(c.hidden, rows), 8, tt), 256, 0,
-                           Args::default().p(lbt).i(ldt as i64).p(idx).i(np as i64).raw(lb_bytes(lb)).p(ypair));
+            self.go("lb_u2_8", (div(c.hidden, rows), 8, tt), 256, 0,
+                    Args::default().p(lbt).i(ldt as i64).p(idx).i(np as i64).raw(lb_bytes(lb)).p(ypair))?;
+            return Ok(false);
         }
         self.go("moe_sort", (1, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(offs).p(pairs))?;
+        // a prompt's P experts on Humming: their bf16 down rows, read by the weighted sum (moe_sum_mix) at the end
+        let mut ph = None;
         // P experts over the P experts only (grid y = np): as moe_batch when writing several replies, else the
         // grouped tensor-core kernels
         if let Some((xh, ah)) = batch {
@@ -1181,9 +1194,7 @@ impl Ops for Nvidia {
         } else if let Some(yh) = (np > 0 && t >= MMA_MIN).then(|| self.moe_humming(x, 0, np, np, p, none, offs, pairs, a, 0, 0, t))
             .transpose()?.flatten()
         {
-            // a prompt: P experts on Humming (bf16 rows), into ypair's P rows
-            self.go("ypair_from_h", (div(c.hidden, 256), (8 * t) as u32, 1), 256, 0,
-                    Args::default().p(yh).p(idx).i(np as i64).p(ypair))?;
+            ph = Some(yh);
         } else {
             self.go("moe_up_mma16", (div(c.inter, 32), np as u32, 1), 128, 0,
                     Args::default().p(x).p(offs).p(pairs).i(np as i64).part(p).part(none).i(ni).f(c.gate_cap).f(c.up_cap).p(a))?;
@@ -1195,19 +1206,20 @@ impl Ops for Nvidia {
         if batch.is_none() && t >= MMA_MIN && std::env::var_os("LOKAL_LB_TILE").is_none() {
             // a prompt: weights straight to registers (kernels.cu lb_v_mx), bf16 inputs in the P32 order
             let t8 = (8 * t) as u32;
-            self.go("lb_scale_h", (div(c.hidden, 256), 2, t8), 256, 0,
+            self.go("lb_scale_h", (div(c.hidden, 512), t8, 1), 256, 0,
                     Args::default().p(x).p(idx).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbx))?;
             self.go("lb_v_mx", (2 * div(lb.r13 as usize, 128), n as u32, 1), 256, 0,
                     Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbt).i(ldt as i64))?;
             self.go("lb_u13_mx", (div(c.inter, 64), n as u32, 1), 256, 0,
                     Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(ni)
                         .f(c.gate_cap).f(c.up_cap).p(a))?;
-            self.go("lb_scale_h", (div(c.inter, 256), 2, t8), 256, 0,
+            self.go("lb_scale_h", (div(c.inter, 512), t8, 1), 256, 0,
                     Args::default().p(a).p(idx).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbx))?;
             self.go("lb_v_mx", (2 * div(lb.r2 as usize, 128), n as u32, 1), 256, 0,
                     Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbt).i(ldt as i64))?;
-            return self.go("lb_u2_mx", (div(c.hidden, 128), n as u32, 1), 256, 0,
-                           Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair));
+            self.go("lb_u2_mx", (div(c.hidden, 128), n as u32, 1), 256, 0,
+                    Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair))?;
+            return self.p3lb_sum(ph, ypair, idx, np, wt, y, t);
         }
         // (LOKAL_LB_TILE=1: tile_gemm for a prompt, LOKAL_LB_NARROW=1: its 64-row kernels instead of the 128-row ones)
         let (kv, ku13, ku2, nb) = if batch.is_some() || t < MMA_MIN {
@@ -1231,7 +1243,8 @@ impl Ops for Nvidia {
         self.go(kv, (2 * div(lb.r2 as usize, nb), n as u32, 1), th, 0,
                 Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbt).i(ldt as i64))?;
         self.go(ku2, (div(c.hidden, nb), n as u32, 1), th, 0,
-                Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair))
+                Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair))?;
+        self.p3lb_sum(ph, ypair, idx, np, wt, y, t)
     }
 
     fn argmax(&self, z: Ptr, n: usize, out: Ptr, rows: usize) -> crate::Result<()> {

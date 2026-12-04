@@ -4643,13 +4643,19 @@ using MxSmem = MxSmemT<4>;
 // LB experts of a prompt on mx_gemm (1-bit rows, weights straight to registers). Inputs: bf16 rows in the P32 order.
 // Position of value j of a row in the P32 order (within each 32: (0, 16), (1, 17), ... side by side).
 __device__ __forceinline__ int p32(int j) { return (j & ~31) + 2 * (j & 15) + ((j >> 4) & 1); }
-// lb_scale's xg as bf16 in the P32 order. grid (K / 256, 2, 8T).
+// lb_scale's xg as bf16 in the P32 order, both paths: a thread makes word j of a 32 (values j, j + 16).
+// grid (K / 512, 8T), block 256.
 extern "C" __global__ void lb_scale_h(const float* in, const int* idx, int np, Lb B, int which, int I, bf16* xg) { pdl_start();
-    int q = blockIdx.z, p = blockIdx.y, k = blockIdx.x * blockDim.x + threadIdx.x;
-    int e = idx[q], K = which ? I : H;
-    if (e < np || k >= K) return;
-    const bf16* g = (which ? B.g2 : B.g13) + ((long)(e - np) * 2 + p) * K;
-    xg[((long)q * 2 + p) * K + p32(k)] = tobf(in[(long)(which ? q : q / 8) * K + k] * bf(g[k]));
+    int q = blockIdx.y, e = idx[q], K = which ? I : H;
+    int k32 = (blockIdx.x * blockDim.x + threadIdx.x) / 16 * 32, j = threadIdx.x % 16;
+    if (e < np || k32 >= K) return;
+    const float* x = in + (long)(which ? q : q / 8) * K + k32;
+    float x0 = x[j], x1 = x[j + 16];
+#pragma unroll
+    for (int p = 0; p < 2; p++) {
+        const bf16* g = (which ? B.g2 : B.g13) + ((long)(e - np) * 2 + p) * K + k32;
+        *(unsigned*)(xg + ((long)q * 2 + p) * K + k32 + 2 * j) = pack2h(x0 * bf(g[j]), x1 * bf(g[j + 16]));
+    }
 }
 // First product: th[pair, p32(j)] = bf16(l_p * (V[j] . xg[pair, p])), 128 rank rows of one path a block (warp w: 16).
 // grid (2 ceil(rmax / 128), n), block 256.
@@ -5522,11 +5528,18 @@ extern "C" __global__ void __launch_bounds__(128) router_mma(const float* x, con
 }
 
 // moe_sum over bf16 pairs (moe_down_mx2h), same order of sums. grid T, block H / 8 (8 values per thread).
-// The P pairs' rows (idx < np) of Humming's bf16 down rows yh [8T, H] into ypair (f32). grid (H / 256, 8T).
-extern "C" __global__ void ypair_from_h(const bf16* yh, const int* idx, int np, float* ypair) { pdl_start();
-    long q = blockIdx.y;
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < H && idx[q] < np) ypair[q * H + i] = bf(yh[q * H + i]);
+// The experts' weighted sum of a p3lb prompt: P pairs' rows (idx < np) from Humming's bf16 yh, LB ones from ypair,
+// as moe_sum. grid (H / 256, T).
+extern "C" __global__ void moe_sum_mix(const float* ypair, const bf16* yh, const int* idx, int np, const float* wt,
+                                       float* out) { pdl_start();
+    int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= H) return;
+    float acc = 0.f;
+    for (int k = 0; k < 8; k++) {
+        long q = (long)t * 8 + k;
+        acc += (idx[q] < np ? bf(yh[q * H + i]) : ypair[q * H + i]) * wt[q];
+    }
+    out[(long)t * H + i] = rbf(acc);
 }
 extern "C" __global__ void moe_sum_h(const bf16* ypair, const float* wt, float* out) { pdl_start();
     int t = blockIdx.x, i = threadIdx.x * 8;

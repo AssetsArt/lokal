@@ -127,9 +127,9 @@ pub trait Ops: Send + Sync {
                 lbx: Ptr, ypair: Ptr, t: usize) -> crate::Result<()>;
     /// The experts of a p3lb layer (3-bit P experts as in lean files, ids < np; binary low-rank after): as
     /// moe_p4lb, each pair's unweighted down rows into ypair [8t, H]. `batch`: one token of each of t replies (xh, ah
-    /// as for moe_batch).
+    /// as for moe_batch). True: the experts' weighted sum (weights wt [t, 8]) is in y [t, H] instead.
     fn moe_p3lb(&self, x: Ptr, idx: Ptr, n: usize, np: usize, p: Part, lb: Lb, offs: Ptr, pairs: Ptr, a: Ptr, lbt: Ptr,
-                lbx: Ptr, ypair: Ptr, t: usize, batch: Option<(Ptr, Ptr)>) -> crate::Result<()>;
+                lbx: Ptr, ypair: Ptr, t: usize, batch: Option<(Ptr, Ptr)>, wt: Ptr, y: Ptr) -> crate::Result<bool>;
     /// The index of the largest value of each of `rows` rows of z [rows, n] into out [rows].
     fn argmax(&self, z: Ptr, n: usize, out: Ptr, rows: usize) -> crate::Result<()>;
 
