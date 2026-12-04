@@ -44,7 +44,7 @@ const KERNELS: &[&str] = &[
     "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "gate_rms", "sink_lg", "mix_w", "widen", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8", "lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16",
-    "lb_scale", "ypair_from_h", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma",
+    "lb_scale", "ypair_from_h", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "lb_v_mx", "lb_u13_mx", "lb_u2_mx",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
 const BIG_SMEM: &[&str] = &["q4mv", "q4seg", "moe_down", "attend_tile", "attend_fa", "attend_fa2", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "moe_up_few", "moe_down_few", "q4s_few",
@@ -1112,7 +1112,7 @@ impl Ops for Nvidia {
                     Args::default().p(x).p(offs).p(pairs).i(np as i64).raw(p4_bytes(p)).i(ni).f(c.gate_cap).f(c.up_cap).p(a))?;
             self.go("lb_scale", (div(c.hidden, 256), 2, t8), 256, 0,
                     Args::default().p(x).p(idx).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbx))?;
-            self.go("lb_v_mma", (div(2 * lb.r13 as usize, 64), n as u32, 1), 128, 0,
+            self.go("lb_v_mma", (2 * div(lb.r13 as usize, 64), n as u32, 1), 128, 0,
                     Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbt).i(ldt as i64))?;
             self.go("lb_u13_mma", (div(c.inter, 32), n as u32, 1), 128, 0,
                     Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(ni)
@@ -1121,7 +1121,7 @@ impl Ops for Nvidia {
                     Args::default().p(a).p(offs).p(pairs).i(np as i64).raw(p4_bytes(p)).i(ni).p(ypair))?;
             self.go("lb_scale", (div(c.inter, 256), 2, t8), 256, 0,
                     Args::default().p(a).p(idx).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbx))?;
-            self.go("lb_v_mma", (div(2 * lb.r2 as usize, 64), n as u32, 1), 128, 0,
+            self.go("lb_v_mma", (2 * div(lb.r2 as usize, 64), n as u32, 1), 128, 0,
                     Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbt).i(ldt as i64))?;
             return self.go("lb_u2_mma", (div(c.hidden, 64), n as u32, 1), 128, 0,
                            Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair));
@@ -1192,24 +1192,45 @@ impl Ops for Nvidia {
         }
         // LB experts grouped by expert on tensor cores (each expert's weights read once), the low-rank inputs scaled
         // per column first: 64-token tiles for a prompt, 16 when an expert has few of the step's tokens
-        let (kv, ku13, ku2) = if batch.is_none() && t >= MMA_MIN {
-            ("lb_v_mma", "lb_u13_mma", "lb_u2_mma")
+        if batch.is_none() && t >= MMA_MIN && std::env::var_os("LOKAL_LB_TILE").is_none() {
+            // a prompt: weights straight to registers (kernels.cu lb_v_mx), bf16 inputs in the P32 order
+            let t8 = (8 * t) as u32;
+            self.go("lb_scale_h", (div(c.hidden, 256), 2, t8), 256, 0,
+                    Args::default().p(x).p(idx).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbx))?;
+            self.go("lb_v_mx", (2 * div(lb.r13 as usize, 128), n as u32, 1), 256, 0,
+                    Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbt).i(ldt as i64))?;
+            self.go("lb_u13_mx", (div(c.inter, 64), n as u32, 1), 256, 0,
+                    Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(ni)
+                        .f(c.gate_cap).f(c.up_cap).p(a))?;
+            self.go("lb_scale_h", (div(c.inter, 256), 2, t8), 256, 0,
+                    Args::default().p(a).p(idx).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbx))?;
+            self.go("lb_v_mx", (2 * div(lb.r2 as usize, 128), n as u32, 1), 256, 0,
+                    Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbt).i(ldt as i64))?;
+            return self.go("lb_u2_mx", (div(c.hidden, 128), n as u32, 1), 256, 0,
+                           Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair));
+        }
+        // (LOKAL_LB_TILE=1: tile_gemm for a prompt, LOKAL_LB_NARROW=1: its 64-row kernels instead of the 128-row ones)
+        let (kv, ku13, ku2, nb) = if batch.is_some() || t < MMA_MIN {
+            ("lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16", 64)
+        } else if std::env::var_os("LOKAL_LB_NARROW").is_some() {
+            ("lb_v_mma", "lb_u13_mma", "lb_u2_mma", 64)
         } else {
-            ("lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16")
+            ("lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", 128)
         };
+        let th = 2 * nb as u32;
         let t8 = (8 * t) as u32;
         self.go("lb_scale", (div(c.hidden, 256), 2, t8), 256, 0,
                 Args::default().p(x).p(idx).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbx))?;
-        self.go(kv, (div(2 * lb.r13 as usize, 64), n as u32, 1), 128, 0,
+        self.go(kv, (2 * div(lb.r13 as usize, nb), n as u32, 1), th, 0,
                 Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(0).i(ni).p(lbt).i(ldt as i64))?;
-        self.go(ku13, (div(c.inter, 32), n as u32, 1), 128, 0,
+        self.go(ku13, (div(2 * c.inter, nb), n as u32, 1), th, 0,
                 Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(ni)
                     .f(c.gate_cap).f(c.up_cap).p(a))?;
         self.go("lb_scale", (div(c.inter, 256), 2, t8), 256, 0,
                 Args::default().p(a).p(idx).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbx))?;
-        self.go(kv, (div(2 * lb.r2 as usize, 64), n as u32, 1), 128, 0,
+        self.go(kv, (2 * div(lb.r2 as usize, nb), n as u32, 1), th, 0,
                 Args::default().p(lbx).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).i(1).i(ni).p(lbt).i(ldt as i64))?;
-        self.go(ku2, (div(c.hidden, 64), n as u32, 1), 128, 0,
+        self.go(ku2, (div(c.hidden, nb), n as u32, 1), th, 0,
                 Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(ypair))
     }
 

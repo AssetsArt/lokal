@@ -3701,18 +3701,29 @@ extern "C" __global__ void __launch_bounds__(128, 3) p4_down_mma(const float* a,
     }
 }
 
-// Low-rank first product: t[pair, j] = l_p * (V[j] . xg[pair, p]) for the 64 rank rows j of this block (one path).
-// grid (2 rmax / TN, n), block 128.
-template <int MT, typename SM>
+// Wide tiles (256 threads, 128 weight rows a block): each input tile serves twice the rows (prompts).
+union __align__(16) GemmSmemW {
+    struct {
+        bf16 Xs[TM][LDS];
+        bf16 Ws[2 * TN][LDS];
+        float Ss[2 * TN][4];
+    } in;
+    float Cs[TM][2 * TN + 4];
+};
+
+// Low-rank first product: t[pair, j] = l_p * (V[j] . xg[pair, p]) for NB rank rows j of one path p a block (rows
+// past the path's r are zero). grid (2 ceil(rmax / NB), n), block 2 NB.
+template <int MT, int NB, typename SM>
 __device__ __forceinline__ void lb_v_mma_t(const float* xg, const int* offs, const int* pairs, int np, Lb B,
-                                                             int which, int I, float* t, int ldt, SM& sm) {
-    float (*Cs)[TN + 4] = sm.Cs;
+                                           int which, int I, float* t, int ldt, SM& sm) {
+    float (*Cs)[NB + 4] = sm.Cs;
     int e = blockIdx.y;
     if (e < np) return;
     int b = offs[e], cnt = offs[e + 1] - b;
-    int r = (int)(which ? B.r2 : B.r13), r0 = blockIdx.x * TN;
-    if (cnt == 0 || r0 >= 2 * r) return;
-    int le = e - np, K = which ? I : H, p = r0 < r ? 0 : 1;
+    int r = (int)(which ? B.r2 : B.r13), bpp = (r + NB - 1) / NB, p = blockIdx.x / bpp;
+    if (cnt == 0 || p > 1) return;
+    int j0 = (blockIdx.x % bpp) * NB, r0 = p * r + j0;  // j0: row within the path
+    int le = e - np, K = which ? I : H;
     const u8* V = (which ? B.v2 : B.v13) + (long)le * 2 * r * (K / 8);
     const bf16* L = (which ? B.l2 : B.l13) + ((long)le * 2 + p) * r;
     for (int c0 = 0; c0 < cnt; c0 += 16 * MT) {
@@ -3720,14 +3731,14 @@ __device__ __forceinline__ void lb_v_mma_t(const float* xg, const int* offs, con
         tile_gemm<MT>(
             1, 64, K,
             [&](int i) -> const float* { return c0 + i < cnt ? xg + ((long)pairs[b + c0 + i] * 2 + p) * K : (const float*)0; },
-            [&](int i) -> const u8* { return V + (long)(r0 + i) * (K / 8); },
+            [&](int i) -> const u8* { return j0 + i < r ? V + (long)(r0 + i) * (K / 8) : (const u8*)0; },
             [&](int) -> OneScale { return OneScale{}; },
             sm.in.Xs, sm.in.Ws, sm.in.Ss, acc);
-        store_tile<MT>(acc, Cs);
+        store_tile<MT, NB + 4>(acc, Cs);
         __syncthreads();
-        for (int q = threadIdx.x; q < 16 * MT * TN; q += blockDim.x) {
-            int m = q / TN, j = q % TN;
-            if (c0 + m < cnt) t[(long)pairs[b + c0 + m] * ldt + r0 + j] = rbf(Cs[m][j] * bf(L[r0 + j - p * r]));
+        for (int q = threadIdx.x; q < 16 * MT * NB; q += blockDim.x) {
+            int m = q / NB, j = q % NB;
+            if (c0 + m < cnt && j0 + j < r) t[(long)pairs[b + c0 + m] * ldt + r0 + j] = rbf(Cs[m][j] * bf(L[j0 + j]));
         }
         __syncthreads();
     }
@@ -3735,24 +3746,31 @@ __device__ __forceinline__ void lb_v_mma_t(const float* xg, const int* offs, con
 extern "C" __global__ void __launch_bounds__(128, 3) lb_v_mma(const float* xg, const int* offs, const int* pairs, int np, Lb B,
                                                              int which, int I, float* t, int ldt) { pdl_start();
     __shared__ GemmSmem sm;
-    lb_v_mma_t<4>(xg, offs, pairs, np, B, which, I, t, ldt, sm);
+    lb_v_mma_t<4, TN>(xg, offs, pairs, np, B, which, I, t, ldt, sm);
 }
 // as lb_v_mma, 16-token tiles (writing several replies: an expert has few of the step's tokens)
 extern "C" __global__ void __launch_bounds__(128, 6) lb_v_mma16(const float* xg, const int* offs, const int* pairs, int np, Lb B,
-                                                             int which, int I, float* t, int ldt) { pdl_start();
+                                                               int which, int I, float* t, int ldt) { pdl_start();
     __shared__ GemmSmem16 sm;
-    lb_v_mma_t<1>(xg, offs, pairs, np, B, which, I, t, ldt, sm);
+    lb_v_mma_t<1, TN>(xg, offs, pairs, np, B, which, I, t, ldt, sm);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) lb_v_mmaw(const float* xg, const int* offs, const int* pairs, int np, Lb B,
+                                                              int which, int I, float* t, int ldt) { pdl_start();
+    __shared__ GemmSmemW sm;
+    lb_v_mma_t<4, 2 * TN>(xg, offs, pairs, np, B, which, I, t, ldt, sm);
 }
 
-template <int MT, typename SM>
+// Second product of w13 and SwiGLU: NB / 2 gate rows and their up rows a block. grid (2 I / NB, n), block 2 NB.
+template <int MT, int NB, typename SM>
 __device__ __forceinline__ void lb_u13_mma_t(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
-                                                               int I, float gcap, float ucap, float* a, SM& sm) {
-    float (*Cs)[TN + 4] = sm.Cs;
+                                             int I, float gcap, float ucap, float* a, SM& sm) {
+    constexpr int HB = NB / 2;
+    float (*Cs)[NB + 4] = sm.Cs;
     int e = blockIdx.y;
     if (e < np) return;
     int b = offs[e], cnt = offs[e + 1] - b;
     if (cnt == 0) return;
-    int le = e - np, r = (int)B.r13, n = 2 * I, r0 = blockIdx.x * 32;
+    int le = e - np, r = (int)B.r13, n = 2 * I, r0 = blockIdx.x * HB;
     const u8* U = B.u13 + (long)le * n * (2 * r / 8);
     const bf16* hh = B.h13 + (long)le * 2 * n;
     for (int c0 = 0; c0 < cnt; c0 += 16 * MT) {
@@ -3760,15 +3778,15 @@ __device__ __forceinline__ void lb_u13_mma_t(const float* t, int ldt, const int*
         tile_gemm<MT>(
             1, 64, 2 * r,
             [&](int i) -> const float* { return c0 + i < cnt ? t + (long)pairs[b + c0 + i] * ldt : (const float*)0; },
-            [&](int i) -> const u8* { return U + (long)(r0 + i % 32 + (i / 32) * I) * (2 * r / 8); },
-            [&](int i) -> PathScale { return PathScale{hh, n, r, r0 + i % 32 + (i / 32) * I}; },
+            [&](int i) -> const u8* { return U + (long)(r0 + i % HB + (i / HB) * I) * (2 * r / 8); },
+            [&](int i) -> PathScale { return PathScale{hh, n, r, r0 + i % HB + (i / HB) * I}; },
             sm.in.Xs, sm.in.Ws, sm.in.Ss, acc);
-        store_tile<MT>(acc, Cs);
+        store_tile<MT, NB + 4>(acc, Cs);
         __syncthreads();
-        for (int q = threadIdx.x; q < 16 * MT * 32; q += blockDim.x) {
-            int m = q / 32, j = q % 32;
+        for (int q = threadIdx.x; q < 16 * MT * HB; q += blockDim.x) {
+            int m = q / HB, j = q % HB;
             if (c0 + m < cnt) {
-                float g = rbf(Cs[m][j]), u = rbf(Cs[m][32 + j]);
+                float g = rbf(Cs[m][j]), u = rbf(Cs[m][HB + j]);
                 a[(long)pairs[b + c0 + m] * I + r0 + j] = rbf((tanhf(g / gcap) * gcap) * sigm(g) * (tanhf(u / ucap) * ucap));
             }
         }
@@ -3778,24 +3796,30 @@ __device__ __forceinline__ void lb_u13_mma_t(const float* t, int ldt, const int*
 extern "C" __global__ void __launch_bounds__(128, 3) lb_u13_mma(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
                                                                int I, float gcap, float ucap, float* a) { pdl_start();
     __shared__ GemmSmem sm;
-    lb_u13_mma_t<4>(t, ldt, offs, pairs, np, B, I, gcap, ucap, a, sm);
+    lb_u13_mma_t<4, TN>(t, ldt, offs, pairs, np, B, I, gcap, ucap, a, sm);
 }
 // as lb_u13_mma, 16-token tiles (writing several replies: an expert has few of the step's tokens)
 extern "C" __global__ void __launch_bounds__(128, 6) lb_u13_mma16(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
-                                                               int I, float gcap, float ucap, float* a) { pdl_start();
+                                                                 int I, float gcap, float ucap, float* a) { pdl_start();
     __shared__ GemmSmem16 sm;
-    lb_u13_mma_t<1>(t, ldt, offs, pairs, np, B, I, gcap, ucap, a, sm);
+    lb_u13_mma_t<1, TN>(t, ldt, offs, pairs, np, B, I, gcap, ucap, a, sm);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) lb_u13_mmaw(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
+                                                                int I, float gcap, float ucap, float* a) { pdl_start();
+    __shared__ GemmSmemW sm;
+    lb_u13_mma_t<4, 2 * TN>(t, ldt, offs, pairs, np, B, I, gcap, ucap, a, sm);
 }
 
-template <int MT, typename SM>
+// Second product of w2, unweighted: ypair[pair, row]. grid (H / NB, n), block 2 NB.
+template <int MT, int NB, typename SM>
 __device__ __forceinline__ void lb_u2_mma_t(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
-                                                              float* ypair, SM& sm) {
-    float (*Cs)[TN + 4] = sm.Cs;
+                                            float* ypair, SM& sm) {
+    float (*Cs)[NB + 4] = sm.Cs;
     int e = blockIdx.y;
     if (e < np) return;
     int b = offs[e], cnt = offs[e + 1] - b;
     if (cnt == 0) return;
-    int le = e - np, r = (int)B.r2, r0 = blockIdx.x * TN;
+    int le = e - np, r = (int)B.r2, r0 = blockIdx.x * NB;
     const u8* U = B.u2 + (long)le * H * (2 * r / 8);
     const bf16* hh = B.h2 + (long)le * 2 * H;
     for (int c0 = 0; c0 < cnt; c0 += 16 * MT) {
@@ -3806,10 +3830,10 @@ __device__ __forceinline__ void lb_u2_mma_t(const float* t, int ldt, const int* 
             [&](int i) -> const u8* { return U + (long)(r0 + i) * (2 * r / 8); },
             [&](int i) -> PathScale { return PathScale{hh, H, r, r0 + i}; },
             sm.in.Xs, sm.in.Ws, sm.in.Ss, acc);
-        store_tile<MT>(acc, Cs);
+        store_tile<MT, NB + 4>(acc, Cs);
         __syncthreads();
-        for (int q = threadIdx.x; q < 16 * MT * TN; q += blockDim.x) {
-            int m = q / TN, j = q % TN;
+        for (int q = threadIdx.x; q < 16 * MT * NB; q += blockDim.x) {
+            int m = q / NB, j = q % NB;
             if (c0 + m < cnt) ypair[(long)pairs[b + c0 + m] * H + r0 + j] = rbf(Cs[m][j]);
         }
         __syncthreads();
@@ -3818,13 +3842,18 @@ __device__ __forceinline__ void lb_u2_mma_t(const float* t, int ldt, const int* 
 extern "C" __global__ void __launch_bounds__(128, 3) lb_u2_mma(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
                                                               float* ypair) { pdl_start();
     __shared__ GemmSmem sm;
-    lb_u2_mma_t<4>(t, ldt, offs, pairs, np, B, ypair, sm);
+    lb_u2_mma_t<4, TN>(t, ldt, offs, pairs, np, B, ypair, sm);
 }
 // as lb_u2_mma, 16-token tiles (writing several replies: an expert has few of the step's tokens)
 extern "C" __global__ void __launch_bounds__(128, 6) lb_u2_mma16(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
-                                                              float* ypair) { pdl_start();
+                                                                float* ypair) { pdl_start();
     __shared__ GemmSmem16 sm;
-    lb_u2_mma_t<1>(t, ldt, offs, pairs, np, B, ypair, sm);
+    lb_u2_mma_t<1, TN>(t, ldt, offs, pairs, np, B, ypair, sm);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) lb_u2_mmaw(const float* t, int ldt, const int* offs, const int* pairs, int np, Lb B,
+                                                               float* ypair) { pdl_start();
+    __shared__ GemmSmemW sm;
+    lb_u2_mma_t<4, 2 * TN>(t, ldt, offs, pairs, np, B, ypair, sm);
 }
 
 // ---------------------------------------------------------------------------
@@ -4445,6 +4474,9 @@ __device__ __forceinline__ void bq_load(const u8* row, int kofs, unsigned raw[4]
     } else if (BITS == 3) {
         const unsigned* p = (const unsigned*)(row + kofs * 3 / 8);
         raw[0] = p[0]; raw[1] = p[1]; raw[2] = p[2];
+    } else if (BITS == 1) {
+        raw[0] = *(const unsigned*)(row + kofs / 8);
+        raw[1] = raw[2] = 0u;
     } else {
         uint2 w = *(const uint2*)(row + kofs / 4);
         raw[0] = w.x; raw[1] = w.y; raw[2] = 0u;
@@ -4463,6 +4495,10 @@ __device__ __forceinline__ void bq_words(const unsigned raw[4], int t, unsigned 
             unsigned v = u[k] >> (3 * t);
             w[k] = bf2_sub((v & 7u) | ((v << 4) & 0x70000u) | 0x43004300u, 0xC304C304u);
         }
+    } else if (BITS == 1) {
+        // signs (bit 1 = +1) in the P32 order: word k pairs codes 4 k + t and 4 k + t + 16
+#pragma unroll
+        for (int k = 0; k < 4; k++) w[k] = 0xBF80BF80u ^ (((raw[0] >> (4 * k + t)) & 0x00010001u) << 15);
     } else {
         // P8 order (pairs (8 j + p, 8 j + p + 4)) from the file's 2-bit words, where code 16 j + r sits at bit 2 r
         // (r < 8) or 16 + 2 (r - 8) of word j
@@ -4511,10 +4547,10 @@ __device__ __forceinline__ void mx_gemm(int K, XR xrow, WR wrow, SR srow, MxSmem
     const int tid = threadIdx.x, lane = tid % 32, g = lane / 4, t = lane % 4;
     const u8* wr0 = wrow(g);
     const u8* wr1 = wrow(8 + g);
-    const bf16* sr0 = srow(2 * t);
-    const bf16* sr1 = srow(2 * t + 1);
-    const bf16* sr2 = srow(8 + 2 * t);
-    const bf16* sr3 = srow(8 + 2 * t + 1);
+    const auto sr0 = srow(2 * t);
+    const auto sr1 = srow(2 * t + 1);
+    const auto sr2 = srow(8 + 2 * t);
+    const auto sr3 = srow(8 + 2 * t + 1);
     const bf16* xs[CPT];
 #pragma unroll
     for (int c = 0; c < CPT; c++) xs[c] = xrow((tid + 256 * c) / 8);
@@ -4533,7 +4569,7 @@ __device__ __forceinline__ void mx_gemm(int K, XR xrow, WR wrow, SR srow, MxSmem
 #pragma unroll
         for (int q = 0; q < NG; q++) {
             int gi = k0 / GROUP + q;
-            sn[q][0] = bf(sr0[gi]); sn[q][1] = bf(sr1[gi]); sn[q][2] = bf(sr2[gi]); sn[q][3] = bf(sr3[gi]);
+            sn[q][0] = sval(sr0[gi]); sn[q][1] = sval(sr1[gi]); sn[q][2] = sval(sr2[gi]); sn[q][3] = sval(sr3[gi]);
         }
     };
     issue(0, 0);
@@ -4602,6 +4638,108 @@ extern "C" __global__ void to_p8(const float* x, int ldx, bf16* y, int K) { pdl_
     *(uint4*)(y + (long)t * K + k8) = make_uint4(pack2h(a.x, b.x), pack2h(a.y, b.y), pack2h(a.z, b.z), pack2h(a.w, b.w));
 }
 using MxSmem = MxSmemT<4>;
+
+// ---------------------------------------------------------------------------
+// LB experts of a prompt on mx_gemm (1-bit rows, weights straight to registers). Inputs: bf16 rows in the P32 order.
+// Position of value j of a row in the P32 order (within each 32: (0, 16), (1, 17), ... side by side).
+__device__ __forceinline__ int p32(int j) { return (j & ~31) + 2 * (j & 15) + ((j >> 4) & 1); }
+// lb_scale's xg as bf16 in the P32 order. grid (K / 256, 2, 8T).
+extern "C" __global__ void lb_scale_h(const float* in, const int* idx, int np, Lb B, int which, int I, bf16* xg) { pdl_start();
+    int q = blockIdx.z, p = blockIdx.y, k = blockIdx.x * blockDim.x + threadIdx.x;
+    int e = idx[q], K = which ? I : H;
+    if (e < np || k >= K) return;
+    const bf16* g = (which ? B.g2 : B.g13) + ((long)(e - np) * 2 + p) * K;
+    xg[((long)q * 2 + p) * K + p32(k)] = tobf(in[(long)(which ? q : q / 8) * K + k] * bf(g[k]));
+}
+// First product: th[pair, p32(j)] = bf16(l_p * (V[j] . xg[pair, p])), 128 rank rows of one path a block (warp w: 16).
+// grid (2 ceil(rmax / 128), n), block 256.
+extern "C" __global__ void __launch_bounds__(256, 2) lb_v_mx(const bf16* xg, const int* offs, const int* pairs, int np, Lb B,
+                                                            int which, int I, bf16* th, int ldt) { pdl_start();
+    __shared__ MxSmem sm;
+    int e = blockIdx.y;
+    if (e < np) return;
+    int b = offs[e], cnt = offs[e + 1] - b;
+    int r = (int)(which ? B.r2 : B.r13), bpp = (r + TN2 - 1) / TN2, p = blockIdx.x / bpp;
+    if (cnt == 0 || p > 1) return;
+    int j0 = (blockIdx.x % bpp) * TN2, w = threadIdx.x / 32, K = which ? I : H, le = e - np;
+    const u8* V = (which ? B.v2 : B.v13) + ((long)le * 2 * r + p * r) * (K / 8);
+    const bf16* L = (which ? B.l2 : B.l13) + ((long)le * 2 + p) * r;
+    for (int c0 = 0; c0 < cnt; c0 += 64) {
+        float acc[4][2][4] = {};
+        mx_gemm<1, 64, 4>(
+            K,
+            [&](int i) -> const bf16* { return c0 + i < cnt ? xg + ((long)pairs[b + c0 + i] * 2 + p) * K : (const bf16*)0; },
+            [&](int j) -> const u8* { return V + (long)min(j0 + 16 * w + j, r - 1) * (K / 8); },
+            [&](int) -> OneScale { return OneScale{}; }, sm, acc);
+        store_tile<4, TN2 + 4>(acc, sm.Cs);
+        __syncthreads();
+        for (int q = threadIdx.x; q < 64 * TN2; q += blockDim.x) {
+            int m = q / TN2, j = q % TN2;
+            if (c0 + m < cnt && j0 + j < r)
+                th[(long)pairs[b + c0 + m] * ldt + p32(p * r + j0 + j)] = tobf(sm.Cs[m][j] * bf(L[j0 + j]));
+        }
+        __syncthreads();
+    }
+}
+// Second product of w13 and SwiGLU: 64 gate rows (warps 0-3) and their up rows (warps 4-7) a block, a[pair, i] (f32).
+// grid (I / 64, n), block 256.
+extern "C" __global__ void __launch_bounds__(256, 2) lb_u13_mx(const bf16* th, int ldt, const int* offs, const int* pairs, int np,
+                                                              Lb B, int I, float gcap, float ucap, float* a) { pdl_start();
+    __shared__ MxSmem sm;
+    int e = blockIdx.y;
+    if (e < np) return;
+    int b = offs[e], cnt = offs[e + 1] - b;
+    if (cnt == 0) return;
+    int le = e - np, r = (int)B.r13, n = 2 * I, r0 = blockIdx.x * 64, w = threadIdx.x / 32;
+    int col0 = w < 4 ? r0 + 16 * w : I + r0 + 16 * (w - 4);
+    const u8* U = B.u13 + (long)le * n * (2 * r / 8);
+    const bf16* hh = B.h13 + (long)le * 2 * n;
+    for (int c0 = 0; c0 < cnt; c0 += 64) {
+        float acc[4][2][4] = {};
+        mx_gemm<1, 64, 4>(
+            2 * r,
+            [&](int i) -> const bf16* { return c0 + i < cnt ? th + (long)pairs[b + c0 + i] * ldt : (const bf16*)0; },
+            [&](int j) -> const u8* { return U + (long)(col0 + j) * (2 * r / 8); },
+            [&](int j) -> PathScale { return PathScale{hh, n, r, col0 + j}; }, sm, acc);
+        store_tile<4, TN2 + 4>(acc, sm.Cs);
+        __syncthreads();
+        for (int q = threadIdx.x; q < 64 * 64; q += blockDim.x) {
+            int m = q / 64, j = q % 64;
+            if (c0 + m < cnt) {
+                float g = rbf(sm.Cs[m][j]), u = rbf(sm.Cs[m][64 + j]);
+                a[(long)pairs[b + c0 + m] * I + r0 + j] = rbf((tanhf(g / gcap) * gcap) * sigm(g) * (tanhf(u / ucap) * ucap));
+            }
+        }
+        __syncthreads();
+    }
+}
+// Second product of w2, unweighted: ypair[pair, row], 128 rows a block. grid (H / 128, n), block 256.
+extern "C" __global__ void __launch_bounds__(256, 2) lb_u2_mx(const bf16* th, int ldt, const int* offs, const int* pairs, int np,
+                                                             Lb B, float* ypair) { pdl_start();
+    __shared__ MxSmem sm;
+    int e = blockIdx.y;
+    if (e < np) return;
+    int b = offs[e], cnt = offs[e + 1] - b;
+    if (cnt == 0) return;
+    int le = e - np, r = (int)B.r2, r0 = blockIdx.x * TN2, col0 = r0 + 16 * (threadIdx.x / 32);
+    const u8* U = B.u2 + (long)le * H * (2 * r / 8);
+    const bf16* hh = B.h2 + (long)le * 2 * H;
+    for (int c0 = 0; c0 < cnt; c0 += 64) {
+        float acc[4][2][4] = {};
+        mx_gemm<1, 64, 4>(
+            2 * r,
+            [&](int i) -> const bf16* { return c0 + i < cnt ? th + (long)pairs[b + c0 + i] * ldt : (const bf16*)0; },
+            [&](int j) -> const u8* { return U + (long)(col0 + j) * (2 * r / 8); },
+            [&](int j) -> PathScale { return PathScale{hh, H, r, col0 + j}; }, sm, acc);
+        store_tile<4, TN2 + 4>(acc, sm.Cs);
+        __syncthreads();
+        for (int q = threadIdx.x; q < 64 * TN2; q += blockDim.x) {
+            int m = q / TN2, j = q % TN2;
+            if (c0 + m < cnt) ypair[(long)pairs[b + c0 + m] * H + r0 + j] = rbf(sm.Cs[m][j]);
+        }
+        __syncthreads();
+    }
+}
 
 // Up: 64 gate rows (warps 0-3) and the matching 64 up rows (warps 4-7), 16 MT tokens per tile.
 // moe_up_mx (MT 4): grid (I / 64, n experts), block 256.
