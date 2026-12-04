@@ -78,6 +78,9 @@ pub trait Ops: Send + Sync {
     fn hint_keys(&self, _keys: usize) {}
     /// Whether prompts copy the matrices into another layout on first use (memory to keep free when sizing caches).
     fn copies_for_prompts(&self) -> bool { false }
+    /// Frees those copies and makes no more (prompts then run on the backend's own kernels): when the caches need
+    /// the memory. True when anything was given up.
+    fn drop_copies(&self) -> crate::Result<bool> { Ok(false) }
     fn embed(&self, ids: Ptr, codes: Ptr, scale: Ptr, norm: Ptr, out: Ptr, t: usize) -> crate::Result<()>;
     fn rms_w(&self, x: Ptr, w: Ptr, out: Ptr, t: usize, c: usize) -> crate::Result<()>;
     /// `norm` != 0 (m == 1): the output is RMS-normed with that weight and rounded to bf16.

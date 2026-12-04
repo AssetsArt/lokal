@@ -34,6 +34,9 @@ pub trait Model: Send {
     fn logits(&self, row: usize) -> crate::Result<Vec<f32>>;
     /// The largest logit's index of rows 0..rows.
     fn argmax(&self, rows: usize) -> crate::Result<Vec<u32>>;
+    /// Gives memory the model keeps for speed (e.g. prompt-speed weight copies) back to the caches; true when
+    /// anything was given (KV_FULL may then pass on a retry).
+    fn shrink(&mut self) -> crate::Result<bool> { Ok(false) }
 }
 
 /// Input embeddings in place of the token table's rows: ids[at..] take `rows` (whole rows of the hidden size).

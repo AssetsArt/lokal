@@ -273,7 +273,8 @@ impl Engine {
     fn with_room<T>(&mut self, busy: &[usize], mut f: impl FnMut(&mut Self) -> crate::Result<T>) -> crate::Result<T> {
         loop {
             match f(self) {
-                Err(e) if e.to_string() == crate::models::KV_FULL && self.evict(busy)? => continue,
+                // idle conversations first, then memory kept for prompt speed
+                Err(e) if e.to_string() == crate::models::KV_FULL && (self.evict(busy)? || self.model.shrink()?) => continue,
                 r => return r,
             }
         }

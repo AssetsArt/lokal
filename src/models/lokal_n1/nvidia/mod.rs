@@ -82,6 +82,8 @@ pub struct Nvidia {
     hum: Option<humming::Humming>,
     hum_w: std::sync::Mutex<std::collections::HashMap<Ptr, (Ptr, Ptr)>>,
     hum_off: std::sync::atomic::AtomicBool,
+    /// the copies above were given up for cache memory (Ops::drop_copies): none are made again
+    copies_off: std::sync::atomic::AtomicBool,
     /// dense matrices sharing an input, concatenated in Humming's layout (codes, scales, padded rows), by their codes
     hum_d: std::sync::Mutex<std::collections::HashMap<Vec<Ptr>, (Ptr, Ptr, usize)>>,
     /// bf16 outputs of the last prompt's dense matrices on Humming (grow-only buffer)
@@ -116,6 +118,7 @@ impl Nvidia {
                   hum,
                   hum_w: std::sync::Mutex::new(std::collections::HashMap::new()),
                   hum_off: std::sync::atomic::AtomicBool::new(false),
+                  copies_off: std::sync::atomic::AtomicBool::new(false),
                   hum_d: std::sync::Mutex::new(std::collections::HashMap::new()),
                   hum_out: std::sync::Mutex::new((0, 0)),
                   hum_out2: std::sync::Mutex::new((0, 0)),
@@ -645,6 +648,9 @@ impl Nvidia {
     /// The 3-bit expert weights at `src` (rows x k codes) as nibbles, made once (kernels.cu p3to4).
     fn p4of(&self, src: Ptr, rows: usize, k: usize) -> crate::Result<Ptr> {
         use crate::backend::Device;
+        if self.copies_off.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(0);  // the file's 3-bit rows (as LOKAL_P3_FILE)
+        }
         let mut m = self.p4.lock().unwrap();
         if let Some(&d) = m.get(&src) {
             return Ok(d);
@@ -677,6 +683,35 @@ impl Ops for Nvidia {
     }
 
     fn copies_for_prompts(&self) -> bool { self.hum_live() }
+
+    fn drop_copies(&self) -> crate::Result<bool> {
+        use crate::backend::Device;
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.copies_off.swap(true, Relaxed) {
+            return Ok(false);
+        }
+        self.hum_off.store(true, Relaxed);
+        self.gpu.sync()?;
+        let mut freed = 0usize;
+        let mut free = |p: Ptr| {
+            if p != 0 && self.gpu.free(p).is_ok() {
+                freed += 1;
+            }
+        };
+        for (_, (c, sc)) in self.hum_w.lock().unwrap().drain() { free(c); free(sc); }
+        for (_, (c, sc, _)) in self.hum_d.lock().unwrap().drain() { free(c); free(sc); }
+        for (_, d) in self.p4.lock().unwrap().drain() { free(d); }
+        for (_, (t, _)) in self.twins.lock().unwrap().drain() { free(t); }
+        for o in [&self.hum_out, &self.hum_out2] {
+            let mut o = o.lock().unwrap();
+            free(o.0);
+            *o = (0, 0);
+        }
+        self.hview.lock().unwrap().clear();
+        self.fresh.lock().unwrap().clear();
+        eprintln!("lokal: cache memory full; freed {freed} prompt-speed weight copies (prompts now read on lokal's own kernels)");
+        Ok(true)
+    }
 
     fn embed(&self, ids: Ptr, codes: Ptr, scale: Ptr, norm: Ptr, out: Ptr, t: usize) -> crate::Result<()> {
         self.go("embed", (t as u32, 1, 1), 256, 0, Args::default().p(ids).p(codes).p(scale).p(norm).p(out))

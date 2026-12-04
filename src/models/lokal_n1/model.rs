@@ -265,6 +265,8 @@ pub struct Model {
     kv_page: usize,
     kv_pages: usize,
     kv_mapped: Vec<usize>,
+    /// bytes of the budget kept for the backend's prompt copies (given to the caches by `shrink`)
+    kept: usize,
     /// recorded writing steps, by number of conversations
     graphs: std::collections::HashMap<usize, usize>,
     /// the image encoder (None: the checkpoint has none)
@@ -640,6 +642,7 @@ impl Model {
             slots,
             kv_page: page,
             kv_pages,
+            kept: if ops.copies_for_prompts() { copied.get() } else { 0 },
             kv_mapped: vec![0; slots],
             graphs: Default::default(),
             vision,
@@ -1018,6 +1021,14 @@ impl Model {
 }
 
 impl crate::models::Model for Model {
+    fn shrink(&mut self) -> crate::Result<bool> {
+        if self.kv_page == 0 || self.kept == 0 || !self.ops.drop_copies()? {
+            return Ok(false);
+        }
+        self.kv_pages += std::mem::take(&mut self.kept) / self.kv_page;
+        Ok(true)
+    }
+
     fn device(&self) -> &dyn Device { &*self.dev }
 
     fn max_ctx(&self) -> usize { self.max_ctx }
