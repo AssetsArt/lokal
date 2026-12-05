@@ -5540,6 +5540,269 @@ extern "C" __global__ void __launch_bounds__(FW * 32) attend_fa2(const float* q,
 }
 
 
+// attend_fa2 for verify steps (slots != null, T <= 16 rows a conversation): 16 rows a block (one warp per query
+// head) and tiles of 32 keys, so a block needs ~40 KB of shared memory and 3 fit an SM (attend_fa2's 101 KB: one,
+// with 3 of its 12 warps holding rows). Same arguments and results.
+// dynamic shared memory: (4 * VK * KLD + VW * 16 * VBLD) * 2 + VW * 16 * 4 bytes = 39616 (nvidia/mod.rs FV_SMEM)
+#define VQ 16
+#define VK 32
+#define VW (3 * VQ / 16)
+#define VBLD (VK + 16)
+// slots != null (speculative verify): blockIdx.y is a conversation of T (<= VQ) rows at consecutive positions, rows
+// [y T, y T + T) of every row-indexed input and output; its caches at kc / vc + slots[y T] * kvs, its first position
+// posp[y T]. The splits' po / pml / psk rows are then indexed over all gridDim.y * T rows.
+extern "C" __global__ void __launch_bounds__(VW * 32) attend_fv(const float* q, const float* r, const bf16* proj,
+        const float* hq, const bf16* sink_w, const float* gatev, const u8* kc, const u8* vc, const int* posp, int ring,
+        int sliding, float* out, int T, int kvb, int nsplit, float* po, float* pml, float* psk, const bf16* gh, int gld,
+        const float* sink, const int* slots, long kvs) { pdl_start();
+    extern __shared__ unsigned char smraw[];
+    bf16* KV = (bf16*)smraw;                     // [2 buffers][K, V][VK][KLD], both row-major by key
+    bf16* bt = KV + 4 * VK * KLD;                // [VW][16][VBLD]: bias by (row, distance - dbase)
+    float* sks = (float*)(bt + VW * 16 * VBLD);   // [VW][16]: sink logits
+    const int gb = slots ? blockIdx.y * T : 0, TT = slots ? gridDim.y * T : T, ny = slots ? 1 : gridDim.y;
+    const int yb = slots ? 0 : blockIdx.y;
+    if (slots) {
+        q += (long)gb * NH * HD; r += (long)gb * NH * DREL; hq += (long)gb * H; gatev += (long)gb * NH * HD;
+        out += (long)gb * NH * HD; posp += gb;
+        if (sink) sink += (long)gb * NH;
+        kc += slots[gb] * kvs; vc += slots[gb] * kvs;
+    }
+    // the last tokens first: under the causal mask their blocks have the most keys, so the long blocks start in the
+    // first wave and the short ones fill the gaps (FA2_FWD=1: in order)
+#ifdef FA2_FWD
+    const int kvh = blockIdx.x, t0 = yb * VQ, sp = blockIdx.z;
+#else
+    const int kvh = blockIdx.x, t0 = (ny - 1 - yb) * VQ, sp = blockIdx.z;
+#endif
+    const int lane = threadIdx.x % WARP, w = threadIdx.x / WARP, g = lane / 4, tq = lane % 4;
+    const int qh = kvh * (NH / NKV) + w / (VQ / 16);
+    const int tw = t0 + (w % (VQ / 16)) * 16;    // the warp's first token
+    const int pos0 = *posp, P0 = pos0 + tw;
+    const int last = min(T, t0 + VQ) - 1;
+    const int rb = kv_rb(kvb);
+    bf16* mybt = bt + w * 16 * VBLD;
+    if (sink) {
+        // the sink logits made beforehand (sink_lg)
+        if (lane < 16 && (nsplit == 1 || sp == 0)) sks[w * 16 + lane] = tw + lane <= last ? sink[(long)(tw + lane) * NH + qh] : 0.f;
+    } else {
+        for (int i = 0; i < 16 && (nsplit == 1 || sp == 0); i++) {
+            int tk = tw + i;
+            float sd = 0.f;
+            if (tk <= last)
+                for (int k = lane; k < H; k += WARP) sd += hq[(long)tk * H + k] * bf(sink_w[(long)qh * H + k]);
+            sd = warp_sum(sd);
+            if (lane == 0) sks[w * 16 + i] = rbf(sd);
+        }
+    }
+    // A fragments: q of rows g and g + 8 (8 steps of 16 dims), r (one step of 16)
+    const int ta = tw + g, tb = tw + g + 8;
+    auto pk = [&](const float* base, int tk, int stride, int d) -> unsigned {
+        if (tk > last) return 0u;
+        const float* p = base + (long)tk * NH * stride + qh * stride + d;
+        return pack2h(p[0], p[1]);
+    };
+    unsigned qa[8][4];
+#pragma unroll
+    for (int ks = 0; ks < 8; ks++) {
+        int d = ks * 16 + 2 * tq;
+        qa[ks][0] = pk(q, ta, HD, d); qa[ks][1] = pk(q, tb, HD, d); qa[ks][2] = pk(q, ta, HD, d + 8); qa[ks][3] = pk(q, tb, HD, d + 8);
+    }
+    const unsigned ra[4] = {pk(r, ta, DREL, 2 * tq), pk(r, tb, DREL, 2 * tq), pk(r, ta, DREL, 2 * tq + 8), pk(r, tb, DREL, 2 * tq + 8)};
+    float m[2] = {-1e30f, -1e30f}, l[2] = {0.f, 0.f};
+    float o[16][4];
+#pragma unroll
+    for (int nt = 0; nt < 16; nt++) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
+    const int klo = sliding ? max(0, pos0 + t0 - (WIN - 1)) : 0;
+    const int khi = pos0 + last;
+    const float scale = rsqrtf((float)HD);
+    const int kstep = nsplit * VK;
+    // tile k0 into buffer b: 16-bit caches by cp.async (zero rows past khi), others decoded here
+    auto load = [&](int k0, int b) {
+        bf16* Kd = KV + b * 2 * VK * KLD;
+        bf16* Vd = Kd + VK * KLD;
+        for (int i = threadIdx.x; i < VK * HD / 8; i += blockDim.x) {
+            int kk = i / (HD / 8), d8 = i % (HD / 8);
+            int p = k0 + kk;
+            long row = ((long)(min(p, khi) % ring) * NKV + kvh) * rb;
+            if (kvb == 16) {
+                cp16(Kd + kk * KLD + d8 * 8, kc + row + d8 * 16, p <= khi);
+                cp16(Vd + kk * KLD + d8 * 8, vc + row + d8 * 16, p <= khi);
+            } else {
+                uint4 kv = make_uint4(0u, 0u, 0u, 0u), vv = kv;
+                if (p <= khi) { kv = kv_get8(kc + row, d8, kvb); vv = kv_get8(vc + row, d8, kvb); }
+                *(uint4*)(Kd + kk * KLD + d8 * 8) = kv;
+                *(uint4*)(Vd + kk * KLD + d8 * 8) = vv;
+            }
+        }
+    };
+    const int kfirst = klo + sp * VK;
+    if (kfirst <= khi) load(kfirst, 0);
+    cp_commit();
+    const int lmi = lane / 8, lr8 = lane % 8;
+    int buf = 0;
+    for (int k0 = kfirst; k0 <= khi; k0 += kstep, buf ^= 1) {
+        if (k0 + kstep <= khi) {
+            load(k0 + kstep, buf ^ 1);
+            cp_commit();
+            cp_wait1();
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        }
+        __syncthreads();
+        const bf16* Ks = KV + buf * 2 * VK * KLD;
+        const bf16* Vs = Ks + VK * KLD;
+        // nothing visible to this warp's rows in this tile
+        if (!(tw > last || k0 > P0 + 15 || (sliding && k0 + VK - 1 < P0 - (WIN - 1)))) {
+        const int dbase = P0 - (k0 + VK - 1);    // distance of bias column 0 (row 0, last key)
+        if (dbase < REL) {
+#pragma unroll
+            for (int nt = 0; nt < VBLD / 8; nt++) {
+                int dc = min(max(dbase + nt * 8 + g, 0), REL - 1);
+                unsigned b0 = (unsigned)proj[(2 * tq) * REL + dc] | ((unsigned)proj[(2 * tq + 1) * REL + dc] << 16);
+                unsigned b1 = (unsigned)proj[(2 * tq + 8) * REL + dc] | ((unsigned)proj[(2 * tq + 9) * REL + dc] << 16);
+                float c[4] = {0.f, 0.f, 0.f, 0.f};
+                mma16816(c, ra[0], ra[1], ra[2], ra[3], b0, b1);
+                int col = nt * 8 + 2 * tq;
+                mybt[g * VBLD + col] = tobf(c[0]); mybt[g * VBLD + col + 1] = tobf(c[1]);
+                mybt[(g + 8) * VBLD + col] = tobf(c[2]); mybt[(g + 8) * VBLD + col + 1] = tobf(c[3]);
+            }
+            __syncwarp();
+        }
+        float s[VK / 8][4];
+#pragma unroll
+        for (int nt = 0; nt < VK / 8; nt++) {
+            s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+#pragma unroll
+            for (int ks = 0; ks < 8; ks += 2) {
+                unsigned b0, b1, b2, b3;
+                ldm_x4(Ks + (nt * 8 + lr8) * KLD + (ks + lmi / 2) * 16 + (lmi % 2) * 8, b0, b1, b2, b3);
+                mma16816(s[nt], qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b0, b1);
+                mma16816(s[nt], qa[ks + 1][0], qa[ks + 1][1], qa[ks + 1][2], qa[ks + 1][3], b2, b3);
+            }
+        }
+        float mx[2] = {-1e30f, -1e30f};
+        // every key of the tile visible to all 16 rows (behind the first row, inside the window, rows all real):
+        // no masks; and no bias when every distance is >= REL, or no distance test when all are < REL
+        // (FA2_NOFAST: the general path for every tile)
+#ifndef FA2_NOFAST
+        const bool inside = k0 + VK - 1 <= P0 && tw + 15 <= last && (!sliding || P0 + 15 - k0 < WIN);
+#else
+        const bool inside = false;
+#endif
+        if (inside && dbase >= REL) {
+#pragma unroll
+            for (int nt = 0; nt < VK / 8; nt++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    float x = s[nt][e] * scale;
+                    s[nt][e] = x;
+                    mx[e >> 1] = fmaxf(mx[e >> 1], x);
+                }
+        } else if (inside && dbase + VK - 1 + 15 < REL) {
+#pragma unroll
+            for (int nt = 0; nt < VK / 8; nt++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    int i = g + (e >> 1) * 8, j = nt * 8 + 2 * tq + (e & 1);
+                    float x = s[nt][e] * scale + bf(mybt[i * VBLD + i - j + VK - 1]);
+                    s[nt][e] = x;
+                    mx[e >> 1] = fmaxf(mx[e >> 1], x);
+                }
+        } else {
+#pragma unroll
+        for (int nt = 0; nt < VK / 8; nt++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                int i = g + (e >> 1) * 8, j = nt * 8 + 2 * tq + (e & 1);
+                int p = k0 + j, dist = P0 + i - p;
+                float x = -1e30f;
+                if (p <= khi && dist >= 0 && (!sliding || dist < WIN) && tw + i <= last) {
+                    x = s[nt][e] * scale;
+                    if (dist < REL) x += bf(mybt[i * VBLD + i - j + VK - 1]);
+                }
+                s[nt][e] = x;
+                mx[e >> 1] = fmaxf(mx[e >> 1], x);
+            }
+        }
+        float sum[2] = {0.f, 0.f}, corr[2];
+#pragma unroll
+        for (int h2 = 0; h2 < 2; h2++) {
+            mx[h2] = fmaxf(mx[h2], SHFL_XOR(mx[h2], 1));
+            mx[h2] = fmaxf(mx[h2], SHFL_XOR(mx[h2], 2));
+            float nm = fmaxf(m[h2], mx[h2]);
+            corr[h2] = __expf(m[h2] - nm);
+            m[h2] = nm;
+        }
+#pragma unroll
+        for (int nt = 0; nt < VK / 8; nt++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                float x = s[nt][e];
+                float pe = x > -1e29f ? __expf(x - m[e >> 1]) : 0.f;
+                s[nt][e] = pe;
+                sum[e >> 1] += pe;
+            }
+#pragma unroll
+        for (int h2 = 0; h2 < 2; h2++) {
+            sum[h2] += SHFL_XOR(sum[h2], 1);
+            sum[h2] += SHFL_XOR(sum[h2], 2);
+            l[h2] = l[h2] * corr[h2] + sum[h2];
+        }
+#pragma unroll
+        for (int nt = 0; nt < 16; nt++) {
+            o[nt][0] *= corr[0]; o[nt][1] *= corr[0]; o[nt][2] *= corr[1]; o[nt][3] *= corr[1];
+        }
+#pragma unroll
+        for (int kk = 0; kk < VK / 16; kk++) {
+            unsigned a0 = pack2h(s[2 * kk][0], s[2 * kk][1]), a1 = pack2h(s[2 * kk][2], s[2 * kk][3]);
+            unsigned a2 = pack2h(s[2 * kk + 1][0], s[2 * kk + 1][1]), a3 = pack2h(s[2 * kk + 1][2], s[2 * kk + 1][3]);
+#pragma unroll
+            for (int nt = 0; nt < 16; nt += 2) {
+                unsigned b0, b1, b2, b3;
+                ldm_x4t(Vs + (kk * 16 + (lmi % 2) * 8 + lr8) * KLD + (nt + lmi / 2) * 8, b0, b1, b2, b3);
+                mma16816(o[nt], a0, a1, a2, a3, b0, b1);
+                mma16816(o[nt + 1], a0, a1, a2, a3, b2, b3);
+            }
+        }
+        }
+        __syncthreads();
+    }
+    __syncwarp();
+    if (nsplit > 1) {
+#pragma unroll
+        for (int h2 = 0; h2 < 2; h2++) {
+            int i = g + h2 * 8, tk = tw + i;
+            if (tk > last) continue;
+            long row = ((long)sp * TT + gb + tk) * NH + qh;
+#pragma unroll
+            for (int nt = 0; nt < 16; nt++)
+                *(float2*)(po + row * HD + nt * 8 + 2 * tq) = make_float2(o[nt][2 * h2], o[nt][2 * h2 + 1]);
+            if (tq == 0) {
+                pml[row * 2] = m[h2]; pml[row * 2 + 1] = l[h2];
+                if (sp == 0) psk[(long)(gb + tk) * NH + qh] = sks[w * 16 + i];
+            }
+        }
+        return;
+    }
+#pragma unroll
+    for (int h2 = 0; h2 < 2; h2++) {
+        int i = g + h2 * 8, tk = tw + i;
+        if (tk > last) continue;
+        float sk = sks[w * 16 + i];
+        float M = fmaxf(sk, m[h2]);
+        float f = __expf(m[h2] - M) / (__expf(sk - M) + l[h2] * __expf(m[h2] - M));
+#pragma unroll
+        for (int nt = 0; nt < 16; nt++)
+#pragma unroll
+            for (int c = 0; c < 2; c++) {
+                long oi = (long)tk * NH * HD + qh * HD + nt * 8 + 2 * tq + c;
+                float v = o[nt][2 * h2 + c] * f;
+                out[oi] = kvb < 16 ? v : rbf(rbf(v) * sigm(gate_at(gatev, gh, gld, tk, oi)));
+            }
+    }
+}
+
+
 // ---------------------------------------------------------------------------
 // Register-fed matrices, wide warps: warp w covers 64 tokens x 32 columns (4 n tiles), so each A fragment from
 // ldmatrix feeds 4 mma and 16 accumulator chains run side by side. The decoded weights are multiplied by their

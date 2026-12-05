@@ -17,6 +17,12 @@ pub const DF_PART: usize = 1 << 22;
 const FAR_ROWS: usize = 1024;
 /// From this many tokens on, matrices run on tensor cores (sm_80+).
 const MMA_MIN: usize = 16;
+/// Verify attention on attend_fv (LOKAL_VATT2=0: attend_fa2 as before).
+fn vatt2_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LOKAL_VATT2").map(|v| v != "0").unwrap_or(true))
+}
+
 /// Rows from which the drafter's matrices run on tensor cores (df_mmt; LOKAL_DFMMA_MIN, 0 = never).
 fn df_mmt_min() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -66,7 +72,7 @@ const KERNELS: &[&str] = &[
     "lb_v_swf1", "lb_v2_swf1", "lb_v_sw1", "lb_v2_sw1", "lb_u13_sw1", "lb_u2_sw1", "lb_v_sw2", "lb_v2_sw2", "lb_u13_sw2", "lb_u2_sw2", "lb_v_sw4", "lb_v2_sw4", "lb_u13_sw4", "lb_u2_sw4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8", "lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16",
-    "conv_commit", "attend_far", "att_h", "df_mm", "df_mmt", "df_mmr", "df_rms", "df_conv", "df_qk", "df_kv_put", "df_attend", "df_swiglu", "df_top16", "df_top16m", "df_sel", "df_lse", "df_gather", "df_sample", "df_feat", "df_rows",
+    "conv_commit", "attend_far", "att_h", "attend_fv", "df_mm", "df_mmt", "df_mmr", "df_rms", "df_conv", "df_qk", "df_kv_put", "df_attend", "df_swiglu", "df_top16", "df_top16m", "df_sel", "df_lse", "df_gather", "df_sample", "df_feat", "df_rows",
     "lb_scale", "moe_sum_mix", "kv_ring_copy", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "to_p32", "lb_v_mx", "lb_u13_mx2", "lb_u13_mx2p", "lb_u2_mx2", "lb_u2_mx2h",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
@@ -80,6 +86,8 @@ const ATT_HD: usize = 128;
 const FA_SMEM: u32 = 67328;
 /// Dynamic shared memory of attend_fa2 (kernels.cu).
 const FA2_SMEM: u32 = 101120;
+/// attend_fv's dynamic shared memory (kernels.cu)
+const FV_SMEM: u32 = 39616;
 /// Dynamic shared memory of moe_up_mxt / moe_down_mxt (kernels.cu MXT_SMEM: 3 * 128 * 72 * 2).
 const MXT_SMEM: u32 = 55296;
 /// Dynamic shared memory of moe_up_hm / moe_down_hm (kernels.cu HM_SMEM).
@@ -277,6 +285,40 @@ fn segs_bytes(segs: &[Seg], tile: usize) -> (Vec<u8>, u32) {
 }
 
 impl Nvidia {
+    /// attend_conv's attention (attend_fv or attend_fa2, the split merge): out before att_h / kv_unrot.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_conv_k(&self, fv: bool, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, slots: Ptr,
+                     posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, convs: usize, per: usize, kvb: usize)
+                     -> crate::Result<()> {
+        let t = convs * per;
+        // attend_fv: 3 blocks an SM, and up to 64 splits (few conversations, long ones: each split's keys one after
+        // another in a 3-warp block, so it needs more of them than attend_fa2)
+        let (per_sm, most) = if fv { (3, 64) } else { (1, 16) };
+        let ns = (2 * per_sm * self.gpu.sm_count() as usize / (8 * convs)).clamp(1, most).min((960 / t).max(1));
+        let sb = t * ATT_NH * 4;
+        let rows = ns * t * ATT_NH;
+        assert!(sb * 2 + rows * (ATT_HD * 4 + 8) <= FAR_ROWS * ATT_NH * (ATT_HD + 2) * 4);
+        let sink = self.far;
+        let (po, pml, psk) = if ns > 1 {
+            let po = self.far + sb as u64;
+            let pml = po + (rows * ATT_HD * 4) as u64;
+            (po, pml, pml + (rows * 8) as u64)
+        } else {
+            (0, 0, 0)
+        };
+        self.go("sink_lg", (div(t, 8), 1, 1), (ATT_NH * 32) as u32, 0, Args::default().p(hq).p(sink_w).p(sink).i(t as i64))?;
+        let (kn, threads, smem) = if fv { ("attend_fv", 96, FV_SMEM) } else { ("attend_fa2", 384, FA2_SMEM) };
+        self.go(kn, (8, convs as u32, ns as u32), threads, smem,
+                Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(posb).i(ring as i64)
+                    .i(sliding as i64).p(out).i(per as i64).i(kvb as i64).i(ns as i64).p(po).p(pml).p(psk).p(0).i(0).p(sink)
+                    .p(slots).l(kvs as i64))?;
+        if ns > 1 {
+            self.go("attend_merge", (ATT_NH as u32, t as u32, 1), ATT_HD as u32, 0,
+                    Args::default().p(po).p(pml).p(psk).p(gatev).p(out).i(t as i64).i(ns as i64).i(kvb as i64).p(0).i(0))?;
+        }
+        Ok(())
+    }
+
     /// df_mm on CUDA cores (few rows).
     fn df_mm_fma(&self, x: Ptr, xbf: bool, ldx: usize, w: Ptr, n: usize, k: usize, y: Ptr, ldy: usize, t: usize, part: Ptr)
                  -> crate::Result<()> {
@@ -1634,26 +1676,31 @@ impl Ops for Nvidia {
         // waves fill the GPU (long conversations: each split a range of them). Buffers in self.far (fixed: graphs).
         let t = convs * per;
         assert!(per <= 64);
-        let ns = (2 * self.gpu.sm_count() as usize / (8 * convs)).clamp(1, 16).min((960 / t).max(1));
-        let sb = t * ATT_NH * 4;
-        let rows = ns * t * ATT_NH;
-        assert!(sb * 2 + rows * (ATT_HD * 4 + 8) <= FAR_ROWS * ATT_NH * (ATT_HD + 2) * 4);
-        let sink = self.far;
-        let (po, pml, psk) = if ns > 1 {
-            let po = self.far + sb as u64;
-            let pml = po + (rows * ATT_HD * 4) as u64;
-            (po, pml, pml + (rows * 8) as u64)
+        // attend_fv (16 rows a block, ~40 KB: 3 blocks an SM) for 8+ conversations of up to 16 rows (LOKAL_VATT2=0:
+        // never). Fewer conversations keep attend_fa2: G4 4 conversations even, 1 at 73K tokens 176 vs 172 tok/s.
+        let fv = per <= 16 && convs >= 8 && vatt2_on();
+        let run = |fv: bool| self.attend_conv_k(fv, q, r, proj, hq, sink_w, gatev, kc, vc, slots, posb, kvs, ring, sliding, out,
+                                                convs, per, kvb);
+        if fv && std::env::var_os("LOKAL_VATT2_CHECK").is_some() {
+            // test (with LOKAL_NO_GRAPH): attend_fv's outputs against attend_fa2's
+            use crate::backend::Device;
+            let get = || -> crate::Result<Vec<f32>> {
+                let mut b = vec![0u8; t * ATT_NH * ATT_HD * 4];
+                self.gpu.read(out, &mut b)?;
+                Ok(b.chunks(4).map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect())
+            };
+            run(true)?;
+            let a = get()?;
+            run(false)?;
+            let r = get()?;
+            let (mut dmax, mut rmax) = (0f32, 0f32);
+            for (x, y) in a.iter().zip(&r) {
+                dmax = dmax.max((x - y).abs());
+                rmax = rmax.max(y.abs());
+            }
+            eprintln!("attend_fv check convs {convs} per {per} sliding {sliding} kvb {kvb}: max |diff| {dmax:.3e} max |ref| {rmax:.3e}");
         } else {
-            (0, 0, 0)
-        };
-        self.go("sink_lg", (div(t, 8), 1, 1), (ATT_NH * 32) as u32, 0, Args::default().p(hq).p(sink_w).p(sink).i(t as i64))?;
-        self.go("attend_fa2", (8, convs as u32, ns as u32), 384, FA2_SMEM,
-                Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(posb).i(ring as i64)
-                    .i(sliding as i64).p(out).i(per as i64).i(kvb as i64).i(ns as i64).p(po).p(pml).p(psk).p(0).i(0).p(sink)
-                    .p(slots).l(kvs as i64))?;
-        if ns > 1 {
-            self.go("attend_merge", (ATT_NH as u32, t as u32, 1), ATT_HD as u32, 0,
-                    Args::default().p(po).p(pml).p(psk).p(gatev).p(out).i(t as i64).i(ns as i64).i(kvb as i64).p(0).i(0))?;
+            run(fv)?;
         }
         if kvb < 16 {
             self.kv_unrot(out, gatev, outh, kvb, t, 0, 0)
@@ -1663,6 +1710,7 @@ impl Ops for Nvidia {
             Ok(())
         }
     }
+
 
     fn sconv_b(&self, x: Ptr, w: Ptr, state: Ptr, slots: Ptr, sts: usize, out: Ptr, rows: usize, c: usize, round: bool,
                add: Ptr, wt: Ptr, fmt: u32, seg: Ptr, nseg: usize, hist: Ptr) -> crate::Result<()> {
@@ -1753,10 +1801,13 @@ impl Ops for Nvidia {
     }
 
     fn df_top16(&self, z: Ptr, ld: usize, v: usize, ids: Ptr, vals: Ptr, part: Ptr, rows: usize) -> crate::Result<()> {
-        const NCH: usize = 32;
-        let (pi, pv) = (part, part + (rows * NCH * 16 * 4) as u64);
-        self.go("df_top16", (rows as u32, NCH as u32, 1), 256, 0, Args::default().p(z).i(ld as i64).i(v as i64).p(pi).p(pv))?;
-        self.go("df_top16m", (rows as u32, 1, 1), 256, 0, Args::default().p(pi).p(pv).i((NCH * 16) as i64).p(ids).p(vals))
+        // chunks of each row: ~2048 blocks in all (32 at most: the part buffer; each block's 16 merge rounds cost more
+        // than its reads, so many rows take fewer, longer chunks; LOKAL_TOP_NCH forces a count)
+        let nch = std::env::var("LOKAL_TOP_NCH").ok().and_then(|x| x.parse().ok()).unwrap_or((2048 / rows.max(1)).clamp(4, 32))
+            .clamp(1, 32);
+        let (pi, pv) = (part, part + (rows * nch * 16 * 4) as u64);
+        self.go("df_top16", (rows as u32, nch as u32, 1), 256, 0, Args::default().p(z).i(ld as i64).i(v as i64).p(pi).p(pv))?;
+        self.go("df_top16m", (rows as u32, 1, 1), 256, 0, Args::default().p(pi).p(pv).i((nch * 16) as i64).p(ids).p(vals))
     }
 
     fn df_sel(&self, z: Ptr, cand: Ptr, vals: Ptr, anchor: Ptr, pcb: Ptr, scb: Ptr, s: Ptr, blocks: usize) -> crate::Result<()> {
