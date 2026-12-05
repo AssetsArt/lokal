@@ -46,7 +46,7 @@ impl Config {
         }
         let mut c = f.text_config;
         if c.hidden_size != 2304 || c.num_hidden_layers != 24 || c.intermediate_size != 1152 || c.experts.len() != 24 {
-            return Err("config.json does not describe lokal-n1-18B-A3B".into());
+            return Err("config.json does not describe a lokal-n1 model".into());
         }
         if let Some(v) = &f.vision_config {
             let want = VisionConfig {

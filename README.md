@@ -1,26 +1,27 @@
 # lokal
 
-**Run [lokal-n1](https://huggingface.co/assetsart/lokal-n1-18B-A3B) on your own GPU, fast.**
+**Run [lokal-n1-inkling-2-mini](https://huggingface.co/assetsart/lokal-n1-inkling-2-mini) on your own GPU, fast.**
 
 One Rust binary: it downloads the model you name, runs it on an NVIDIA GPU with its own CUDA kernels,
 and serves it with an OpenAI-compatible API (tool calls, reasoning, streaming) or chats in the terminal.
 Supported models: lokal-n1 (more to come).
 
-lokal-n1 is an 18B mixture-of-experts model (about 2.6B active per token) for tool calls, code and
-agents, stored in 2 to 4 bits: 6.5 GB of weights, so it fits a 12 GB GPU with room for context.
+lokal-n1 is a 26B mixture-of-experts model built from Inkling 2 Mini (about 2.6B active per token) for tool
+calls, code, web work and agents, stored in 1 to 4 bits: 6.5 GB of weights, so it fits a 12 GB GPU with room
+for context.
 
 ## Quickstart
 
 ```sh
 cargo build --release
-./target/release/lokal chat  -m assetsart/lokal-n1-18B-A3B          # terminal chat (downloads the model once)
-./target/release/lokal chat  -m assetsart/lokal-n1-18B-A3B --bash   # with a bash tool; every command asks y/N first
-./target/release/lokal serve -m assetsart/lokal-n1-18B-A3B --port 8000   # OpenAI-compatible server
+./target/release/lokal chat  -m assetsart/lokal-n1-inkling-2-mini          # terminal chat (downloads the model once)
+./target/release/lokal chat  -m assetsart/lokal-n1-inkling-2-mini --bash   # with a bash tool; every command asks y/N first
+./target/release/lokal serve -m assetsart/lokal-n1-inkling-2-mini --port 8000   # OpenAI-compatible server
 ```
 
 ```sh
 curl http://127.0.0.1:8000/v1/chat/completions -H 'content-type: application/json' -d '{
-  "model": "assetsart/lokal-n1-18B-A3B",
+  "model": "assetsart/lokal-n1-inkling-2-mini",
   "messages": [{"role": "user", "content": "What is 17 times 23?"}],
   "reasoning_effort": "low",
   "stream": true
@@ -34,11 +35,12 @@ together (256 tokens each, the average of three runs), next to the vLLM fork wit
 
 | | 1 request | 8 requests | 32 requests |
 |---|---|---|---|
-| lokal | 200 | 1,159 | 2,804 |
-| vLLM (fork) | 179 | 999 | 2,775 |
+| lokal | 187 | 893 | 2,100 |
+| vLLM (fork) | 133 | 819 | 2,050 |
 
-A prompt is read at about 4,400 tokens/s (1K tokens). GPU memory is about 9 GB for one conversation at the
-default 32K context; each conversation held at once (`--parallel`) adds its own cache.
+A prompt is read at about 12,000 tokens/s (1K tokens) and 15,700 tokens/s (4K); vLLM 12,600 and 16,200.
+GPU memory starts at about 11 GB; each conversation's cache is mapped as it grows (`--kv-bits 8` or `4`
+make it smaller).
 
 ## Requirements
 
@@ -76,6 +78,7 @@ Options: `--host` (default 127.0.0.1), `--port`, `--ctx` (context length, defaul
 (conversations held at once, default as many as fit in GPU memory, up to 32), `--name` (the model
 name the server reports, default the `-m` value),
 `--api-key KEY` or `LOKAL_API_KEY` (require `Authorization: Bearer KEY`), `--cors ORIGIN` (allow browser pages), `--allow-image-urls` (fetch http(s) image URLs).
+`--kv-bits 16|8|4` (cache size of the full-attention layers), `--effort X` (thinking effort for requests without `reasoning_effort`).
 
 ## Commands
 

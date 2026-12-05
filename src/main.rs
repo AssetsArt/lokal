@@ -29,7 +29,7 @@ Usage:
   lokal run   -m MODEL [options] -p TEXT  one reply to TEXT (-p -: TEXT from stdin)
   lokal bench -m MODEL [options]          prompt-reading and writing speed
 
-  e.g. lokal serve -m assetsart/lokal-n1-18B-A3B
+  e.g. lokal serve -m assetsart/lokal-n1-inkling-2-mini
 
 Options:
   -m, --model REPO|DIR   Hugging Face repo or local folder (required)
@@ -138,7 +138,7 @@ fn args() -> Result<Args> {
         a.cmd = "chat".into();
     }
     if a.model.is_empty() {
-        return Err(format!("no model given: use -m REPO|DIR, e.g. lokal {} -m assetsart/lokal-n1-18B-A3B", a.cmd).into());
+        return Err(format!("no model given: use -m REPO|DIR, e.g. lokal {} -m assetsart/lokal-n1-inkling-2-mini", a.cmd).into());
     }
     if a.name.is_empty() {
         a.name = a.model.clone();
