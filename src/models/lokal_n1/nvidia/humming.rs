@@ -1,5 +1,5 @@
 //! Experts of a prompt on Humming's indexed MoE GEMM (vLLM's kernel; third_party/humming, Apache-2.0, v0.1.20,
-//! commit 0832818, sources as Humming's JIT generated them for an L4). Needs sm_89 and a CUDA toolkit include folder
+//! commit 0832818, sources as Humming's JIT generated them for an L4). Needs sm_89 or sm_12x and a CUDA toolkit include folder
 //! (cuda_bf16.h, cccl); anything missing leaves lokal's own kernels in charge.
 
 use crate::backend::cuda::{Args, Cuda, Kernels};
@@ -48,7 +48,7 @@ pub struct Humming {
 
 impl Humming {
     pub fn new(gpu: &Cuda) -> Option<Self> {
-        if std::env::var("LOKAL_HUMMING").ok().as_deref() == Some("0") || gpu.cc() != (8, 9) {
+        if std::env::var("LOKAL_HUMMING").ok().as_deref() == Some("0") || !matches!(gpu.cc(), (8, 9) | (12, _)) {
             if std::env::var_os("LOKAL_HUMMING_LOG").is_some() { eprintln!("lokal: Humming off (cc {:?})", gpu.cc()); }
             return None;
         }
@@ -158,15 +158,24 @@ fn compile_rows(gpu: &Cuda, inc: &str, name: &str, key: &'static str, bm: usize)
     src = one(&src, "BLOCK_SHAPE_M = 128;", &format!("BLOCK_SHAPE_M = {bm};"))?;
     src = one(&src, "WARP_SHAPE_M = 64;", &format!("WARP_SHAPE_M = {wm};"))?;
     let expr = one(gen(&format!("{name}.expr")).trim(), "Shape<128, 256, 64>, Shape<64, 64, 64>", &format!("Shape<{bm}, 256, 64>, Shape<{wm}, 64, 64>"))?;
+    let opts = flags(gpu, inc, name);
+    gpu.kernels_named(&format!("humming-{name}-m{bm}"), &src, &opts, HEADERS, &[(key, &expr)], 0)
+}
+
+/// The generated module's NVRTC options for this GPU: the L4's flags with this GPU's architecture (sm_120 runs the
+/// same mma.sync code; the source's SM version only steers Stream-K and atomics, neither used here) and the include folders.
+fn flags(gpu: &Cuda, inc: &str, name: &str) -> Vec<String> {
+    let (ma, mi) = gpu.cc();
     let mut opts: Vec<String> = gen(&format!("{name}.flags")).lines()
         .filter(|l| !l.starts_with("-I") && *l != "-no-cache" && !l.trim().is_empty())
-        .map(String::from).collect();
+        .map(|l| if l.starts_with("--gpu-architecture=") { format!("--gpu-architecture=sm_{ma}{mi}") } else { l.to_string() })
+        .collect();
     opts.push(format!("-I{inc}"));
     let cccl = format!("{inc}/cccl");
     if std::path::Path::new(&cccl).exists() {
         opts.push(format!("-I{cccl}"));
     }
-    gpu.kernels_named(&format!("humming-{name}-m{bm}"), &src, &opts, HEADERS, &[(key, &expr)], 0)
+    opts
 }
 
 /// One generated Humming source (third_party/humming/gen/NAME.{cu,expr,flags}) built by NVRTC, its kernel under `key`;
@@ -175,14 +184,7 @@ fn compile(gpu: &Cuda, inc: &str, name: &str, key: &'static str, n: Option<usize
     let fill = |s: &str| match n { Some(n) => s.replace("@N@", &n.to_string()), None => s.to_string() };
     let src = fill(gen(&format!("{name}.cu")));
     let expr = fill(gen(&format!("{name}.expr")).trim());
-    let mut opts: Vec<String> = gen(&format!("{name}.flags")).lines()
-        .filter(|l| !l.starts_with("-I") && *l != "-no-cache" && !l.trim().is_empty())
-        .map(String::from).collect();
-    opts.push(format!("-I{inc}"));
-    let cccl = format!("{inc}/cccl");
-    if std::path::Path::new(&cccl).exists() {
-        opts.push(format!("-I{cccl}"));
-    }
+    let opts = flags(gpu, inc, name);
     let tag = match n { Some(n) => format!("humming-{name}-{n}"), None => format!("humming-{name}") };
     gpu.kernels_named(&tag, &src, &opts, HEADERS, &[(key, &expr)], 0)
 }
