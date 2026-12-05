@@ -1137,7 +1137,15 @@ impl Ops for Nvidia {
             // Humming-style tiles (moe_up_hm / moe_down_hm) unless LOKAL_MOE_MX2
             let hm = mx2 && out != 0 && std::env::var_os("LOKAL_YPAIR_F32").is_none() && std::env::var_os("LOKAL_MOE_MX2").is_none()
                 && !tall && c.inter % 128 == 0 && c.hidden % 256 == 0 && c.hidden / 64 <= 36;
-            if hm && self.moe_humming(x, wt, n, np, p, e, offs, pairs, a, ypair, out, t, 0)?.is_some() {
+            // the experts' weighted sum made in the convolution that reads `out` next (sconv_ws, as for p3lb;
+            // LOKAL_WSUM_OFF: moe_sum_h here)
+            let ws = hm && !self.views_off.load(std::sync::atomic::Ordering::Relaxed) && std::env::var_os("LOKAL_WSUM_OFF").is_none();
+            if ws {
+                if let Some(yh) = self.moe_humming(x, wt, n, np, p, e, offs, pairs, a, ypair, 0, t, 0)? {
+                    *self.wsum.lock().unwrap() = Some((out, yh, wt, t));
+                    return Ok(());
+                }
+            } else if hm && self.moe_humming(x, wt, n, np, p, e, offs, pairs, a, ypair, out, t, 0)?.is_some() {
                 return Ok(());
             }
             if hm {
