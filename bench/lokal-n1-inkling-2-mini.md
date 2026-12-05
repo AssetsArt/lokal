@@ -50,4 +50,4 @@ Prompt reading: about 12,000 tokens/s at 1K tokens, 15,700 at 4K (vLLM 12,600 an
 | Date | lokal | Notes |
 |---|---|---|
 | 2026-12-05 | `ec24582` | DFlash2 `--draft`; split far-key attention for long conversations |
-| 2026-12-06 | next | verify attention on tensor cores (long prompts with `--draft`) |
+| 2026-12-06 | `7e82191` | verify attention on tensor cores (long prompts with `--draft`) |
