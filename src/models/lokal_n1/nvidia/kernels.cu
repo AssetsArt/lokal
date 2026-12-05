@@ -1894,6 +1894,43 @@ extern "C" __global__ void moe_down(const float* a, const int* idx, const float*
 // Experts for many tokens (prompt reading): the (token, slot) pairs are grouped by expert so each
 // expert's weights are read once per 8 of its tokens.
 
+// moe_sort for a prompt over many blocks: moe_hist counts each expert's pairs into cnt [n] (zeroed before), then
+// moe_scatter makes offs from cnt (in every block; block 0 writes it) and puts each pair in its expert's range: a
+// block reserves places per expert (cur [n], zeroed before) and ranks its pairs by shared atomics. Within an expert
+// the order is not fixed (every pair's rows are computed alone). grid ceil(8T / 1024), block 1024. n <= 128.
+extern "C" __global__ void moe_hist(const int* idx, int n, int T, int* cnt) { pdl_start();
+    __shared__ int c[128];
+    for (int e = threadIdx.x; e < n; e += blockDim.x) c[e] = 0;
+    __syncthreads();
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p < T * 8) atomicAdd(&c[idx[p]], 1);
+    __syncthreads();
+    for (int e = threadIdx.x; e < n; e += blockDim.x) if (c[e]) atomicAdd(&cnt[e], c[e]);
+}
+extern "C" __global__ void moe_scatter(const int* idx, int n, int T, const int* cnt, int* cur, int* offs, int* pairs) { pdl_start();
+    __shared__ int base[129], c[128], r0[128];
+    if (threadIdx.x < 32) {
+        int lane = threadIdx.x, v[4], s = 0;
+#pragma unroll
+        for (int j = 0; j < 4; j++) { int e = lane * 4 + j; v[j] = e < n ? cnt[e] : 0; s += v[j]; }
+        int inc = s;
+        for (int o = 1; o < 32; o <<= 1) { int u = __shfl_up_sync(0xffffffffu, inc, o); if (lane >= o) inc += u; }
+        int acc = inc - s;
+#pragma unroll
+        for (int j = 0; j < 4; j++) { int e = lane * 4 + j; if (e < n) base[e] = acc; acc += v[j]; }
+        if (lane == 31) base[n] = inc;
+    }
+    for (int e = threadIdx.x; e < n; e += blockDim.x) c[e] = 0;
+    __syncthreads();
+    if (blockIdx.x == 0) for (int e = threadIdx.x; e <= n; e += blockDim.x) offs[e] = base[e];
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    int e = p < T * 8 ? idx[p] : -1, r = 0;
+    if (e >= 0) r = atomicAdd(&c[e], 1);
+    __syncthreads();
+    for (int x = threadIdx.x; x < n; x += blockDim.x) if (c[x]) r0[x] = atomicAdd(&cur[x], c[x]);
+    __syncthreads();
+    if (e >= 0) pairs[base[e] + r0[e] + r] = p;
+}
 // Groups the pairs: offs[e]..offs[e+1] index into pairs (= t * 8 + k). grid 1, block 1024. n <= 128.
 extern "C" __global__ void moe_sort(const int* idx, int n, int T, int* offs, int* pairs) { pdl_start();
     __shared__ int cnt[129];
@@ -6857,6 +6894,33 @@ extern "C" __global__ void hum_align(const int* offs, const int* pairs, int np, 
             so[pos] = r < cnt ? (unsigned)pairs[offs[e] + r] : (unsigned)(T * 8);
             if (r % bm == 0) eids[(long)q * (cap / bm) + pos / bm] = e - (q ? np : 0);
         }
+    }
+}
+// hum_align over blocks: block e (an expert) finds its padded base in its part by a warp sum, fills its sorted ids and
+// block expert ids; the last expert of a part writes the part's padded total (block 0 writes 0 for an empty part).
+// grid n, block 256.
+extern "C" __global__ void hum_align_b(const int* offs, const int* pairs, int np, int n, int T, int cap, unsigned* sorted,
+                                       unsigned* eids, unsigned* ntp, int bm) { pdl_start();
+    __shared__ int sb;
+    int e = blockIdx.x, q = e >= np, f0 = q ? np : 0;
+    int cnt = offs[e + 1] - offs[e], padded = (cnt + bm - 1) / bm * bm;
+    if (threadIdx.x < 32) {
+        int acc = 0;
+        for (int f = f0 + threadIdx.x; f < e; f += 32) acc += (offs[f + 1] - offs[f] + bm - 1) / bm * bm;
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        if (threadIdx.x == 0) {
+            sb = acc;
+            if (e == (q ? n - 1 : np - 1)) ntp[q] = acc + padded;
+            if (e == 0 && np == 0) ntp[0] = 0;
+            if (e == 0 && n == np) ntp[1] = 0;
+        }
+    }
+    __syncthreads();
+    unsigned* so = sorted + (long)q * cap;
+    for (int r = threadIdx.x; r < padded; r += blockDim.x) {
+        int pos = sb + r;
+        so[pos] = r < cnt ? (unsigned)pairs[offs[e] + r] : (unsigned)(T * 8);
+        if (r % bm == 0) eids[(long)q * (cap / bm) + pos / bm] = e - f0;
     }
 }
 // SwiGLU of Humming's gate_up rows (gate columns, then up) into bf16 activations. grid ceil(rows I / 256).

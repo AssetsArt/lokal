@@ -46,7 +46,7 @@ const SPLIT_BELOW: usize = 100;
 const KERNELS: &[&str] = &[
     "embed", "rms_w", "mix", "gate_z", "gate_out", "gate_out8", "rms3", "q4mv", "q4seg", "attn_prep", "attn_prep_par", "sconv_par", "conv_state", "attend_tile", "bmv", "qr_prep", "sconv", "kv_store", "attend", "gate_mul", "add",
     "router", "topk", "moe_up", "moe_down", "moe_down8", "moe_sort", "moe_up_g", "moe_down_g", "moe_sum", "q4seg_mma", "q4mm", "moe_up_mma", "moe_down_mma", "argmax",
-    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "gate_z_mma8", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "sconv_ws", "conv_state_ws", "gate_rms", "sink_lg", "mix_w", "widen", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4", "router_b", "gate_outb", "lb_v2_mx", "lb_v_mx_s", "lb_v2_mx_s", "lb_u13_mx2_s", "lb_u2_mx2_s", "lb_v_mx_m", "lb_v2_mx_m", "lb_u13_mx2_m", "lb_u2_mx2_m",
+    "attn_prep_b", "attend_b", "kv_unrot", "attend_fa", "attend_fa2", "attend_merge", "moe_up_mma2", "moe_down_mma2", "router_t", "router_t16", "router_mma", "gate_z_t", "gate_out_t", "gate_z_mma", "gate_z_mma8", "q4seg_mma2", "q4mm2", "moe_up_mx", "moe_down_mx", "q4seg_mx", "q4mm_mx", "to_p8", "to_p16", "p3to4", "hum_scales", "hum_align", "hum_act", "hum_bf16", "conv_state_h", "sconv_ws", "conv_state_ws", "gate_rms", "sink_lg", "mix_w", "widen", "moe_up_mx2", "moe_down_mx2", "moe_down_mx2h", "moe_sum_h", "moe_up_mxt", "moe_down_mxt", "moe_up_hm", "moe_down_hm", "q4seg_hm", "q4mm_hm", "q4seg_mx2", "q4mm_mx2", "sconv_b", "moe_up_d", "moe_down_d", "moe_up_mma16", "moe_down_mma16", "q4s_mma16", "seg_reduce", "moe_up_few", "moe_down_few", "q4s_few", "q4s_few16", "to_perm", "rms3p", "gate_out32", "attend_g", "few_smem_size", "moe_hist", "moe_scatter", "hum_align_b", "q4s_fewh", "q4s_fewh2", "q4s_few16h", "q4s_few16h2", "to_perm4", "router_b", "gate_outb", "lb_v2_mx", "lb_v_mx_s", "lb_v2_mx_s", "lb_u13_mx2_s", "lb_u2_mx2_s", "lb_v_mx_m", "lb_v2_mx_m", "lb_u13_mx2_m", "lb_u2_mx2_m",
     "lb_v_swf1", "lb_v2_swf1", "lb_v_sw1", "lb_v2_sw1", "lb_u13_sw1", "lb_u2_sw1", "lb_v_sw2", "lb_v2_sw2", "lb_u13_sw2", "lb_u2_sw2", "lb_v_sw4", "lb_v2_sw4", "lb_u13_sw4", "lb_u2_sw4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8", "lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16",
@@ -104,6 +104,8 @@ pub struct Nvidia {
     /// bf16 copies written by rms3 / mix next to their f32 outputs (Humming's inputs), by f32 buffer, and which are current
     twins: std::sync::Mutex<std::collections::HashMap<Ptr, (Ptr, usize)>>,
     fresh: std::sync::Mutex<Vec<Ptr>>,
+    /// per-expert counts and cursors of moe_hist / moe_scatter (2 x 128 ints)
+    sortc: Ptr,
 }
 
 /// Tile counters held for the split few-token matrices.
@@ -122,6 +124,7 @@ impl Nvidia {
         gpu.zero(cnt, 20)?;
         let few_smem = [0, 1, 2, 3, 4].map(|i| u32::from_ne_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]));
         let hum = humming::Humming::new(&gpu);
+        let sortc = gpu.alloc(256 * 4)?;
         Ok(Self { gpu, ks, few_smem, cnt, stage: std::sync::Mutex::new((0, 0)), keys: std::sync::atomic::AtomicUsize::new(0),
                   p4: std::sync::Mutex::new(std::collections::HashMap::new()),
                   hum,
@@ -135,7 +138,7 @@ impl Nvidia {
                   hum_out2: std::sync::Mutex::new((0, 0)),
                   hview: std::sync::Mutex::new(Vec::new()),
                   twins: std::sync::Mutex::new(std::collections::HashMap::new()),
-                  fresh: std::sync::Mutex::new(Vec::new()) })
+                  fresh: std::sync::Mutex::new(Vec::new()), sortc })
     }
 
     /// Dynamic shared memory of a few-token kernel.
@@ -252,6 +255,20 @@ fn segs_bytes(segs: &[Seg], tile: usize) -> (Vec<u8>, u32) {
 
 impl Nvidia {
     /// The staging buffer, at least `bytes` (grown when needed; prompts only, outside CUDA graphs).
+    /// Pairs grouped by expert (offs / pairs, kernels.cu moe_sort): for a prompt over many blocks (moe_hist +
+    /// moe_scatter; LOKAL_SORT_OLD: one block; G4 4K prompt: 66 us -> ~10 us a pass).
+    fn moe_sort(&self, idx: Ptr, n: usize, t: usize, offs: Ptr, pairs: Ptr) -> crate::Result<()> {
+        use crate::backend::Device;
+        if t >= PROMPT_MIN && n <= 128 && std::env::var_os("LOKAL_SORT_OLD").is_none() {
+            let g = div(8 * t, 1024);
+            self.gpu.zero(self.sortc, 256 * 4)?;
+            self.go("moe_hist", (g, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(self.sortc))?;
+            return self.go("moe_scatter", (g, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(self.sortc)
+                .p(self.sortc + 128 * 4).p(offs).p(pairs));
+        }
+        self.go("moe_sort", (1, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(offs).p(pairs))
+    }
+
     fn stage(&self, bytes: usize) -> crate::Result<Ptr> {
         use crate::backend::Device;
         let mut st = self.stage.lock().unwrap();
@@ -348,7 +365,9 @@ impl Nvidia {
         let ntp = ei + ei_b as u64;
         let ypair = if out == 0 { (ntp + 64 + 255) & !255 } else { ypair };
         let xb = self.bf16_in(x, t, hh, xb)?;
-        self.go("hum_align", (1, 1, 1), 1024, 0,
+        // one block per expert (LOKAL_ALIGN_OLD: one block for all)
+        let (ka, ga, ba) = if std::env::var_os("LOKAL_ALIGN_OLD").is_some() { ("hum_align", 1, 1024) } else { ("hum_align_b", n as u32, 256) };
+        self.go(ka, (ga, 1, 1), ba, 0,
                 Args::default().p(offs).p(pairs).i(np as i64).i(n as i64).i(t as i64).i(cap as i64).p(so).p(ei).p(ntp).i(bm as i64))?;
         let parts = [(np, 3u32, 0usize), (ne, 2u32, 1usize)];
         let mut early = false; // the first GEMM reads the tables hum_align is writing
@@ -1094,7 +1113,7 @@ impl Ops for Nvidia {
                    a: Ptr, ypair: Ptr, out: Ptr, t: usize, few: bool) -> crate::Result<()> {
         let c = &C;
         let rows = 256 / WARP as usize;
-        self.go("moe_sort", (1, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(offs).p(pairs))?;
+        self.moe_sort(idx, n, t, offs, pairs)?;
         if few && std::env::var_os("LOKAL_FEW_D").is_some() {
             self.go("moe_up_d", (div(c.inter, 2 * rows), n as u32, 1), 256, 0,
                     Args::default().p(x).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(a))?;
@@ -1205,7 +1224,7 @@ impl Ops for Nvidia {
             return self.go("lb_u2_8", (div(c.hidden, rows), 8, tt), 256, 0,
                            Args::default().p(lbt).i(ldt as i64).p(idx).i(np as i64).raw(lb_bytes(lb)).p(ypair));
         }
-        self.go("moe_sort", (1, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(offs).p(pairs))?;
+        self.moe_sort(idx, n, t, offs, pairs)?;
         if t >= MMA_MIN && std::env::var_os("LOKAL_P4LB_GROUPED").is_none() {
             // a prompt's tokens: tensor cores, the low-rank inputs scaled per column first
             let (ni, t8) = (c.inter as i64, (8 * t) as u32);
@@ -1277,7 +1296,7 @@ impl Ops for Nvidia {
             self.gpu.join_side()?;
             return Ok(false);
         }
-        self.go("moe_sort", (1, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(offs).p(pairs))?;
+        self.moe_sort(idx, n, t, offs, pairs)?;
         // a prompt's P experts on Humming: their bf16 down rows, read by the weighted sum (moe_sum_mix) at the end
         let mut ph = None;
         // P experts over the P experts only (grid y = np): as moe_batch when writing several replies (up to 8: on the
@@ -1494,7 +1513,7 @@ impl Ops for Nvidia {
                  ah: Ptr, ypair: Ptr, t: usize) -> crate::Result<()> {
         let c = &C;
         let x16 = xh + (t * c.hidden * 2) as u64;
-        self.go("moe_sort", (1, 1, 1), 1024, 0, Args::default().p(idx).i(n as i64).i(t as i64).p(offs).p(pairs))?;
+        self.moe_sort(idx, n, t, offs, pairs)?;
         self.go("to_perm", (div(c.hidden, 256), t as u32, 1), 256, 0, Args::default().p(x).p(xh).p(x16))?;
         self.go("moe_up_few", (div(c.inter, 32), n as u32, 1), 128 * moe_kh(), self.few_smem[3],
                 Args::default().p(xh).p(x16).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).f(c.gate_cap).f(c.up_cap).p(ah))?;
