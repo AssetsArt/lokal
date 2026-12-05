@@ -12,11 +12,21 @@ mod humming;
 const SRC: &str = include_str!("kernels.cu");
 const WARP: u32 = 32;
 /// Floats of df_mm's split-K partial sums (ops.rs df_mm `part`).
-pub const DF_PART: usize = 1 << 17;
+pub const DF_PART: usize = 1 << 22;
 /// attend_far: (split, row) pairs its buffer holds (12.8 MB)
 const FAR_ROWS: usize = 1024;
 /// From this many tokens on, matrices run on tensor cores (sm_80+).
 const MMA_MIN: usize = 16;
+/// Rows from which the drafter's matrices run on tensor cores (df_mmt; LOKAL_DFMMA_MIN, 0 = never).
+fn df_mmt_min() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| match std::env::var("LOKAL_DFMMA_MIN").ok().and_then(|v| v.parse().ok()) {
+        Some(0) => usize::MAX,
+        Some(v) => v,
+        None => 32,
+    })
+}
+
 /// Rows from which the prompt-only paths run (one warp per token mix_w, tiled message gates with the fused norms, the
 /// tiled router): built for long prompts, they are slower than the tensor-core paths for replies written together
 /// (at most 32 rows; on a G4, 32 replies 1,524 tok/s with them, 2,864 without).
@@ -56,7 +66,7 @@ const KERNELS: &[&str] = &[
     "lb_v_swf1", "lb_v2_swf1", "lb_v_sw1", "lb_v2_sw1", "lb_u13_sw1", "lb_u2_sw1", "lb_v_sw2", "lb_v2_sw2", "lb_u13_sw2", "lb_u2_sw2", "lb_v_sw4", "lb_v2_sw4", "lb_u13_sw4", "lb_u2_sw4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8", "lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16",
-    "conv_commit", "attend_far", "att_h", "df_mm", "df_mmr", "df_rms", "df_conv", "df_qk", "df_kv_put", "df_attend", "df_swiglu", "df_top16", "df_top16m", "df_sel", "df_lse", "df_gather", "df_sample", "df_feat", "df_rows",
+    "conv_commit", "attend_far", "att_h", "df_mm", "df_mmt", "df_mmr", "df_rms", "df_conv", "df_qk", "df_kv_put", "df_attend", "df_swiglu", "df_top16", "df_top16m", "df_sel", "df_lse", "df_gather", "df_sample", "df_feat", "df_rows",
     "lb_scale", "moe_sum_mix", "kv_ring_copy", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "to_p32", "lb_v_mx", "lb_u13_mx2", "lb_u13_mx2p", "lb_u2_mx2", "lb_u2_mx2h",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
@@ -267,6 +277,22 @@ fn segs_bytes(segs: &[Seg], tile: usize) -> (Vec<u8>, u32) {
 }
 
 impl Nvidia {
+    /// df_mm on CUDA cores (few rows).
+    fn df_mm_fma(&self, x: Ptr, xbf: bool, ldx: usize, w: Ptr, n: usize, k: usize, y: Ptr, ldy: usize, t: usize, part: Ptr)
+                 -> crate::Result<()> {
+        // K split over blocks when the outputs alone give fewer than ~2 waves of blocks
+        let blocks = n.div_ceil(16) * t.div_ceil(8);
+        let ks = if blocks >= 300 || part == 0 { 1 } else { 300usize.div_ceil(blocks).min(k / 256).min(16) };
+        assert!(ks == 1 || ks * t * n <= DF_PART);
+        self.go("df_mm", (div(n, 16), div(t, 8), ks as u32), 256, 0,
+                Args::default().p(x).i(xbf as i64).i(ldx as i64).p(w).i(n as i64).i(k as i64).p(y).i(ldy as i64).i(t as i64).p(part))?;
+        if ks > 1 {
+            self.go("df_mmr", (div(n * t, 256), 1, 1), 256, 0,
+                    Args::default().p(part).i(ks as i64).i(n as i64).i(t as i64).p(y).i(ldy as i64))?;
+        }
+        Ok(())
+    }
+
     /// t rows take the prompt paths of the small steps (mix_w, tiled gates, router_mma): not for replies
     fn prompt_rows(&self, t: usize) -> bool {
         t >= PROMPT_MIN && !self.reply.load(std::sync::atomic::Ordering::Relaxed)
@@ -1653,17 +1679,49 @@ impl Ops for Nvidia {
     fn df_mm(&self, x: Ptr, xbf: bool, ldx: usize, w: Ptr, n: usize, k: usize, y: Ptr, ldy: usize, t: usize, part: Ptr)
              -> crate::Result<()> {
         assert!(k % 256 == 0);
-        // K split over blocks when the outputs alone give fewer than ~2 waves of blocks
-        let blocks = n.div_ceil(16) * t.div_ceil(8);
-        let ks = if blocks >= 300 || part == 0 { 1 } else { 300usize.div_ceil(blocks).min(k / 256).min(16) };
-        assert!(ks == 1 || ks * t * n <= DF_PART);
-        self.go("df_mm", (div(n, 16), div(t, 8), ks as u32), 256, 0,
-                Args::default().p(x).i(xbf as i64).i(ldx as i64).p(w).i(n as i64).i(k as i64).p(y).i(ldy as i64).i(t as i64).p(part))?;
-        if ks > 1 {
-            self.go("df_mmr", (div(n * t, 256), 1, 1), 256, 0,
-                    Args::default().p(part).i(ks as i64).i(n as i64).i(t as i64).p(y).i(ldy as i64))?;
+        if t >= df_mmt_min() {
+            // tensor cores (df_mmt): 64 x 128 tiles, K split while the tiles give fewer than ~300 blocks
+            let blocks = n.div_ceil(128) * t.div_ceil(64);
+            let mut ks = if blocks >= 300 || part == 0 { 1 } else { 300usize.div_ceil(blocks).min(k / 128).min(8) };
+            while ks > 1 && ks * t * n > DF_PART {
+                ks -= 1;
+            }
+            self.go("df_mmt", (div(n, 128), div(t, 64), ks as u32), 256, 0,
+                    Args::default().p(x).i(xbf as i64).i(ldx as i64).p(w).i(n as i64).i(k as i64).p(y).i(ldy as i64).i(t as i64).p(part))?;
+            if ks > 1 {
+                self.go("df_mmr", (div(n * t, 256), 1, 1), 256, 0,
+                        Args::default().p(part).i(ks as i64).i(n as i64).i(t as i64).p(y).i(ldy as i64))?;
+            }
+            if std::env::var_os("LOKAL_DFMMA_CHECK").is_some() {
+                // test (with LOKAL_NO_GRAPH): df_mmt's outputs against df_mm's
+                use crate::backend::Device;
+                let get = |v: &mut Vec<f32>| -> crate::Result<()> {
+                    let mut b = vec![0u8; t * ldy * 4];
+                    self.gpu.read(y, &mut b)?;
+                    *v = b.chunks(4).map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    Ok(())
+                };
+                let (mut a, mut r) = (Vec::new(), Vec::new());
+                get(&mut a)?;
+                self.df_mm_fma(x, xbf, ldx, w, n, k, y, ldy, t, part)?;
+                get(&mut r)?;
+                let (mut dmax, mut rmax, mut off) = (0f32, 0f32, 0usize);
+                for i in 0..t {
+                    for j in 0..n {
+                        let (p, q) = (a[i * ldy + j], r[i * ldy + j]);
+                        let d = (p - q).abs();
+                        dmax = dmax.max(d);
+                        rmax = rmax.max(q.abs());
+                        if d > q.abs() * 0.0079 + 1e-6 {
+                            off += 1;
+                        }
+                    }
+                }
+                eprintln!("df_mmt check t {t} n {n} k {k} ks {ks}: max |diff| {dmax:.3e} max |ref| {rmax:.3e}, over 1 bf16 ulp {off} of {}", t * n);
+            }
+            return Ok(());
         }
-        Ok(())
+        self.df_mm_fma(x, xbf, ldx, w, n, k, y, ldy, t, part)
     }
 
     fn df_rms(&self, x: Ptr, res: Ptr, w: Ptr, out: Ptr, t: usize, add: bool) -> crate::Result<()> {

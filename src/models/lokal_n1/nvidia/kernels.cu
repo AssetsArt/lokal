@@ -7171,6 +7171,119 @@ extern "C" __global__ void df_mmr(const float* part, int ks, int N, int T, float
     y[t * ldy + n] = rbf(v);
 }
 
+// df_mm on tensor cores for many rows: y[t, n] = bf16(x[t] . w[n]), the same arguments (K % 32 == 0). Block tile
+// 64 rows x 128 columns, 8 warps of 32 x 32 (2 x 4 mma m16n8k16 per 16 of K), K in steps of 32 through a 3-stage
+// pipeline: w rows by cp.async, x rows (f32: loaded to registers during the step before and stored as bf16 after
+// it; bf16: cp.async). grid (ceil(N / 128), ceil(T / 64), ks); ks > 1 as df_mm (partial sums, df_mmr).
+#define DMT_M 64
+#define DMT_N 128
+#define DMT_K 32
+#define DMT_L (DMT_K + 8)
+template <bool XBF>
+__device__ __forceinline__ void df_mmt_body(const void* x, int ldx, const bf16* w, int N, int K, float* y, int ldy,
+                                            int T, float* part, bf16 (*As)[DMT_M][DMT_L], bf16 (*Bs)[DMT_N][DMT_L]) {
+    const int tid = threadIdx.x, lane = tid % WARP, wid = tid / WARP, wm = wid / 4, wn = wid % 4;
+    const int n0 = blockIdx.x * DMT_N, t0 = blockIdx.y * DMT_M;
+    const int nk = K / DMT_K, ks = gridDim.z;
+    const int c0 = blockIdx.z * nk / ks, c1 = (blockIdx.z + 1) * nk / ks, cn = c1 - c0;
+    float4 ar[2];
+    auto loadB = [&](int c, int st) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            int idx = tid + i * 256, r = idx / 4, ch = idx % 4;
+            bool ok = n0 + r < N;
+            cp16(&Bs[st][r][ch * 8], w + (long)(ok ? n0 + r : 0) * K + c * DMT_K + ch * 8, ok);
+        }
+    };
+    auto loadA = [&](int c, int st) {
+        if (XBF) {
+            int r = tid / 4, ch = tid % 4;
+            bool ok = t0 + r < T;
+            cp16(&As[st][r][ch * 8], (const bf16*)x + (long)(ok ? t0 + r : 0) * ldx + c * DMT_K + ch * 8, ok);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                int idx = tid + i * 256, r = idx / 8, ch = idx % 8;
+                ar[i] = t0 + r < T ? *(const float4*)((const float*)x + (long)(t0 + r) * ldx + c * DMT_K + ch * 4)
+                                   : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        }
+    };
+    auto storeA = [&](int st) {
+        if (!XBF) {
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                int idx = tid + i * 256, r = idx / 8, ch = idx % 8;
+                *(uint2*)&As[st][r][ch * 4] = make_uint2(pack2(ar[i].x, ar[i].y), pack2(ar[i].z, ar[i].w));
+            }
+        }
+    };
+    float acc[2][4][4];
+#pragma unroll
+    for (int a = 0; a < 2; a++)
+#pragma unroll
+        for (int b = 0; b < 4; b++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) acc[a][b][e] = 0.f;
+    pdl_start();
+#pragma unroll
+    for (int s = 0; s < 2; s++) {
+        if (s < cn) {
+            loadB(c0 + s, s);
+            loadA(c0 + s, s);
+            storeA(s);
+        }
+        cp_commit();
+    }
+    for (int i = 0; i < cn; i++) {
+        asm volatile("cp.async.wait_group 1;");
+        __syncthreads();
+        const bool more = i + 2 < cn;
+        if (more) {
+            loadB(c0 + i + 2, (i + 2) % 3);
+            loadA(c0 + i + 2, (i + 2) % 3);
+        }
+        cp_commit();
+        const int st = i % 3;
+#pragma unroll
+        for (int kk = 0; kk < DMT_K; kk += 16) {
+            unsigned a[2][4], b[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; mt++)
+                ldm_x4(&As[st][wm * 32 + mt * 16 + (lane % 16)][kk + (lane / 16) * 8], a[mt][0], a[mt][1], a[mt][2], a[mt][3]);
+#pragma unroll
+            for (int np = 0; np < 2; np++)
+                ldm_x4(&Bs[st][wn * 32 + np * 16 + (lane % 8) + (lane / 16) * 8][kk + ((lane / 8) % 2) * 8],
+                       b[np][0], b[np][1], b[np][2], b[np][3]);
+#pragma unroll
+            for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+                for (int nt = 0; nt < 4; nt++)
+                    mma16816(acc[mt][nt], a[mt][0], a[mt][1], a[mt][2], a[mt][3], b[nt / 2][(nt % 2) * 2],
+                             b[nt / 2][(nt % 2) * 2 + 1]);
+        }
+        if (more) storeA((i + 2) % 3);
+    }
+#pragma unroll
+    for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+        for (int nt = 0; nt < 4; nt++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                int t = t0 + wm * 32 + mt * 16 + lane / 4 + (e / 2) * 8, n = n0 + wn * 32 + nt * 8 + (lane % 4) * 2 + e % 2;
+                if (t >= T || n >= N) continue;
+                if (ks == 1) y[(long)t * ldy + n] = rbf(acc[mt][nt][e]);
+                else part[((long)blockIdx.z * T + t) * N + n] = acc[mt][nt][e];
+            }
+}
+extern "C" __global__ void __launch_bounds__(256) df_mmt(const void* x, int xbf, int ldx, const bf16* w, int N, int K,
+                                                         float* y, int ldy, int T, float* part) {
+    __shared__ __align__(16) bf16 As[3][DMT_M][DMT_L];
+    __shared__ __align__(16) bf16 Bs[3][DMT_N][DMT_L];
+    if (xbf) df_mmt_body<true>(x, ldx, w, N, K, y, ldy, T, part, As, Bs);
+    else df_mmt_body<false>(x, ldx, w, N, K, y, ldy, T, part, As, Bs);
+}
+
 // s = x (mode 0) or x + res (mode 1); res = bf16(s); out = bf16(rms(s) * w). grid T, block 256.
 extern "C" __global__ void df_rms(const float* x, float* res, const bf16* w, float* out, int mode) {
     pdl_start();
