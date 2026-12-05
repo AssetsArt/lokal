@@ -36,7 +36,7 @@ Options:
       --ctx N            context length in tokens [32768]
       --kv-bits N        bits per cached key/value of the full-attention layers: 16, 8 or 4 [16]
                          (4: about 1/4 of the memory per token, e.g. --ctx 1048576 in ~8 GB)
-      --effort X         thinking effort: 0-0.99 or none|low|medium|high|max [0.7]
+      --effort X         thinking effort: 0-0.99 or none|low|medium|high|max [0.7] (serve: for requests without reasoning_effort)
   -t, --temp X           temperature [1.0]  (0 = greedy)
       --top-p X          [1.0]
   -n, --max-tokens N     [8192]
@@ -626,7 +626,7 @@ fn main() {
         "serve" => {
             let (e, tpl) = load(&a)?;
             crate::media::allow_remote(a.allow_image_urls);
-            server::serve(e, tpl, a.name.clone(), &a.host, a.port, a.api_key.clone(), a.cors.clone())
+            server::serve(e, tpl, a.name.clone(), &a.host, a.port, a.api_key.clone(), a.cors.clone(), chat::effort_value(&a.effort))
         }
         other => Err(format!("unknown command {other}\n\n{USAGE}").into()),
     });

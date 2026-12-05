@@ -40,6 +40,8 @@ struct Shared {
     max_ctx: usize,
     /// how images enter the model's prompts (None: text only)
     image: Option<ImageTokens>,
+    /// thinking effort for requests that name none (--effort)
+    effort: serde_json::Value,
 }
 
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
@@ -188,7 +190,9 @@ async fn chat_completions(sh: &'static Shared, req: Json) -> Response<Body> {
     let effort = req
         .get("reasoning_effort")
         .or_else(|| req.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")))
-        .cloned();
+        .cloned()
+        // a request without one thinks at the server's --effort (the template alone would use 0.9)
+        .or_else(|| Some(sh.effort.clone()));
     let tools = req.get("tools").filter(|_| req.get("tool_choice").and_then(|c| c.as_str()) != Some("none"));
     let text = match sh.template.render(messages, tools, effort.as_ref()) {
         Ok(t) => t,
@@ -478,14 +482,14 @@ fn worker(mut engine: Engine, jobs: mpsc::Receiver<Job>) {
 }
 
 pub fn serve(engine: Engine, template: Template, name: String, host: &str, port: u16, api_key: Option<String>,
-             cors: Option<String>) -> crate::Result<()> {
+             cors: Option<String>, effort: serde_json::Value) -> crate::Result<()> {
     let _ = CORS.set(cors);
     let (jtx, jrx) = mpsc::channel::<Job>();
     let tok = engine.tok.clone();
     let max_ctx = engine.model.max_ctx();
     let image = engine.image;
     std::thread::spawn(move || worker(engine, jrx));
-    let sh: &'static Shared = Box::leak(Box::new(Shared { jobs: jtx, api_key, template, tok, name, max_ctx, image }));
+    let sh: &'static Shared = Box::leak(Box::new(Shared { jobs: jtx, api_key, template, tok, name, max_ctx, image, effort }));
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let addr: std::net::SocketAddr = format!("{host}:{port}").parse()?;
     rt.block_on(async move {
