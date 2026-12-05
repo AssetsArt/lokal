@@ -25,6 +25,8 @@ One Rust binary with its own CUDA kernels · OpenAI-compatible server · termina
 |---|---|---|
 | lokal-n1-inkling-2-mini | [`assetsart/lokal-n1-inkling-2-mini`](https://huggingface.co/assetsart/lokal-n1-inkling-2-mini) | [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) |
 
+Measured speeds: [bench/](bench/).
+
 ## Install
 
 Linux with an NVIDIA GPU (Ampere or newer) and a CUDA 12 or 13 driver, plus Rust 1.80+:
