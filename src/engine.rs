@@ -11,8 +11,9 @@ use rand::{Rng, SeedableRng};
 use std::time::Instant;
 use tokenizers::Tokenizer;
 
-/// Greedy steps with a drafter only while at most this many replies share a step (LOKAL_SPEC=N overrides, 0 = off)
-const SPEC_MAX_DEFAULT: usize = 16;
+/// Greedy steps with a drafter only while at most this many replies share a step (LOKAL_SPEC=N sets one, 0 = off;
+/// none by default)
+const SPEC_MAX_DEFAULT: usize = usize::MAX;
 /// ... and while every conversation holds fewer tokens than this (LOKAL_SPEC_CTX=N sets one; none by default)
 const SPEC_CTX_DEFAULT: usize = usize::MAX;
 
@@ -433,10 +434,10 @@ impl Engine {
     /// prompts in order), else one.
     pub fn step(&mut self, qs: &mut [&mut Seq]) -> crate::Result<()> {
         // speculative steps when a drafter is loaded and every reply is writing with plain sampling; when all of
-        // them are greedy, only while at most LOKAL_SPEC replies share the step (0: never draft). Past that many
-        // greedy replies the target's batch is wide enough on its own: verifying 8 rows per reply costs more than
-        // the accepted tokens give back (G4 lb3 chat: +4% at 16, -4% at 24, -14% at 32). Sampled replies gain at
-        // every width measured (+31-39% at 12-32), so they draft whenever drafting is on.
+        // them are greedy, optionally only while at most LOKAL_SPEC replies share the step (0: never draft). No
+        // limit by default: with verify steps of many rows on their own kernels, greedy chat gains at every width
+        // measured (G4 lb3, plain -> --draft tok/s: 16 users 1,104 -> 1,376, 24 1,524 -> 1,810, 32 1,925 -> 2,158,
+        // 48 2,074 -> 2,254, 64 2,180 -> 2,887). Sampled replies gain at every width as well.
         // Optionally only while every conversation is shorter than LOKAL_SPEC_CTX tokens (verify steps attend with
         // attend_conv, which reads each key once for a conversation's 8 rows: G4 lb3, 1 reply, 73K tokens 103 -> 178
         // tok/s, so there is no limit by default).
