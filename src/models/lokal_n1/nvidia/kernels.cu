@@ -1326,6 +1326,12 @@ __device__ __forceinline__ void attend_one(const float* q, const float* r, const
     }
 }
 
+// outh as attend_b writes it (bf16, columns permuted for the few-token matrices) from out. grid (NH, T), block HD.
+extern "C" __global__ void att_h(const float* out, bf16* outh) { pdl_start();
+    int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x, c = h * HD + d;
+    outh[(long)t * NH * HD + (c & ~15) + perm_dst(4, c & 15)] = tobf(out[(long)t * NH * HD + c]);
+}
+
 // After attention over rotated caches: out = bf16(bf16(R o) * sigmoid(gate)) (and outh as attend writes it).
 // grid (NH, T), block HD.
 extern "C" __global__ void kv_unrot(float* out, const float* gatev, bf16* outh, const bf16* gh, int gld) { pdl_start();
@@ -5279,20 +5285,31 @@ extern "C" __global__ void __launch_bounds__(NH * 32) sink_lg(const float* hq, c
     }
 }
 
+// slots != null (speculative verify): blockIdx.y is a conversation of T (<= FQ) rows at consecutive positions, rows
+// [y T, y T + T) of every row-indexed input and output; its caches at kc / vc + slots[y T] * kvs, its first position
+// posp[y T]. The splits' po / pml / psk rows are then indexed over all gridDim.y * T rows.
 extern "C" __global__ void __launch_bounds__(FW * 32) attend_fa2(const float* q, const float* r, const bf16* proj,
         const float* hq, const bf16* sink_w, const float* gatev, const u8* kc, const u8* vc, const int* posp, int ring,
         int sliding, float* out, int T, int kvb, int nsplit, float* po, float* pml, float* psk, const bf16* gh, int gld,
-        const float* sink) { pdl_start();
+        const float* sink, const int* slots, long kvs) { pdl_start();
     extern __shared__ unsigned char smraw[];
     bf16* KV = (bf16*)smraw;                     // [2 buffers][K, V][FK][KLD], both row-major by key
     bf16* bt = KV + 4 * FK * KLD;                // [FW][16][BLD]: bias by (row, distance - dbase)
     float* sks = (float*)(bt + FW * 16 * BLD);   // [FW][16]: sink logits
+    const int gb = slots ? blockIdx.y * T : 0, TT = slots ? gridDim.y * T : T, ny = slots ? 1 : gridDim.y;
+    const int yb = slots ? 0 : blockIdx.y;
+    if (slots) {
+        q += (long)gb * NH * HD; r += (long)gb * NH * DREL; hq += (long)gb * H; gatev += (long)gb * NH * HD;
+        out += (long)gb * NH * HD; posp += gb;
+        if (sink) sink += (long)gb * NH;
+        kc += slots[gb] * kvs; vc += slots[gb] * kvs;
+    }
     // the last tokens first: under the causal mask their blocks have the most keys, so the long blocks start in the
     // first wave and the short ones fill the gaps (FA2_FWD=1: in order)
 #ifdef FA2_FWD
-    const int kvh = blockIdx.x, t0 = blockIdx.y * FQ, sp = blockIdx.z;
+    const int kvh = blockIdx.x, t0 = yb * FQ, sp = blockIdx.z;
 #else
-    const int kvh = blockIdx.x, t0 = (gridDim.y - 1 - blockIdx.y) * FQ, sp = blockIdx.z;
+    const int kvh = blockIdx.x, t0 = (ny - 1 - yb) * FQ, sp = blockIdx.z;
 #endif
     const int lane = threadIdx.x % WARP, w = threadIdx.x / WARP, g = lane / 4, tq = lane % 4;
     const int qh = kvh * (NH / NKV) + w / (FQ / 16);
@@ -5493,13 +5510,13 @@ extern "C" __global__ void __launch_bounds__(FW * 32) attend_fa2(const float* q,
         for (int h2 = 0; h2 < 2; h2++) {
             int i = g + h2 * 8, tk = tw + i;
             if (tk > last) continue;
-            long row = ((long)sp * T + tk) * NH + qh;
+            long row = ((long)sp * TT + gb + tk) * NH + qh;
 #pragma unroll
             for (int nt = 0; nt < 16; nt++)
                 *(float2*)(po + row * HD + nt * 8 + 2 * tq) = make_float2(o[nt][2 * h2], o[nt][2 * h2 + 1]);
             if (tq == 0) {
                 pml[row * 2] = m[h2]; pml[row * 2 + 1] = l[h2];
-                if (sp == 0) psk[(long)tk * NH + qh] = sks[w * 16 + i];
+                if (sp == 0) psk[(long)(gb + tk) * NH + qh] = sks[w * 16 + i];
             }
         }
         return;

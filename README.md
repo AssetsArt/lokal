@@ -118,9 +118,8 @@ Replies carry `reasoning_content` (the thinking) and `tool_calls`. Images are Op
 
 With `--draft`, each step the drafter proposes 7 tokens from the model's hidden states and the model checks them
 in one pass, keeping the ones it accepts (rejection sampling, so sampled replies keep the model's distribution).
-It is used while every conversation is shorter than `LOKAL_SPEC_CTX` tokens (default 28672) and, for greedy
-requests, while at most `LOKAL_SPEC` are written together (default 16; `LOKAL_SPEC=0` turns it off); requests
-with `top_p` below 1 are written without it. The drafter takes about 1 GB of GPU memory plus 42 MB per
+For greedy requests it is used while at most `LOKAL_SPEC` are written together (default 16; `LOKAL_SPEC=0`
+turns it off); requests with `top_p` below 1 are written without it. The drafter takes about 1 GB of GPU memory plus 42 MB per
 conversation.
 
 </details>

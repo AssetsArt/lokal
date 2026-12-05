@@ -54,7 +54,7 @@ const KERNELS: &[&str] = &[
     "lb_v_swf1", "lb_v2_swf1", "lb_v_sw1", "lb_v2_sw1", "lb_u13_sw1", "lb_u2_sw1", "lb_v_sw2", "lb_v2_sw2", "lb_u13_sw2", "lb_u2_sw2", "lb_v_sw4", "lb_v2_sw4", "lb_u13_sw4", "lb_u2_sw4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8", "lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16",
-    "conv_commit", "attend_far", "df_mm", "df_mmr", "df_rms", "df_conv", "df_qk", "df_kv_put", "df_attend", "df_swiglu", "df_top16", "df_top16m", "df_sel", "df_lse", "df_gather", "df_sample", "df_feat", "df_rows",
+    "conv_commit", "attend_far", "att_h", "df_mm", "df_mmr", "df_rms", "df_conv", "df_qk", "df_kv_put", "df_attend", "df_swiglu", "df_top16", "df_top16m", "df_sel", "df_lse", "df_gather", "df_sample", "df_feat", "df_rows",
     "lb_scale", "moe_sum_mix", "kv_ring_copy", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "to_p32", "lb_v_mx", "lb_u13_mx2", "lb_u13_mx2p", "lb_u2_mx2", "lb_u2_mx2h",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
@@ -281,10 +281,8 @@ impl Nvidia {
         use crate::backend::Device;
         let mut st = self.stage.lock().unwrap();
         if st.1 < bytes {
-            if st.0 != 0 {
-                self.gpu.sync()?;
-                self.gpu.free(st.0)?;
-            }
+            // the smaller buffer stays allocated: recorded graphs (verify steps over 32 rows use the prompt kernels)
+            // still read and write it; sizes double, so all of them together stay under twice the largest
             let n = bytes.next_power_of_two();
             *st = (self.gpu.alloc(n)?, n);
         }
@@ -1051,7 +1049,8 @@ impl Ops for Nvidia {
             };
             self.go(kf, (8, div(t, 64), ns as u32), 384, sm,
                 Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(pos).i(ring as i64)
-                    .i(sliding as i64).p(out).i(t as i64).i(kvb as i64).i(ns as i64).p(po).p(pml).p(psk).p(gh).i(gld as i64).p(sink))?;
+                    .i(sliding as i64).p(out).i(t as i64).i(kvb as i64).i(ns as i64).p(po).p(pml).p(psk).p(gh).i(gld as i64).p(sink)
+                    .p(0).l(0))?;
             if ns > 1 {
                 self.go("attend_merge", (ATT_NH as u32, t as u32, 1), ATT_HD as u32, 0,
                     Args::default().p(po).p(pml).p(psk).p(gatev).p(out).i(t as i64).i(ns as i64).i(kvb as i64).p(gh).i(gld as i64))?;
@@ -1578,6 +1577,44 @@ impl Ops for Nvidia {
                         .i(ring as i64).i(sliding as i64).p(out).p(outh).i(kvb as i64))?;
         }
         self.kv_unrot(out, gatev, outh, kvb, rows, 0, 0)
+    }
+
+    fn attend_conv(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, slots: Ptr,
+                   posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, convs: usize, per: usize,
+                   kvb: usize) -> crate::Result<()> {
+        // speculative verify: attend_fa2 with one block per (key/value head, conversation, split): the tile of keys
+        // read once for the conversation's rows and the 3 query heads, on tensor cores; the keys split so that ~2
+        // waves fill the GPU (long conversations: each split a range of them). Buffers in self.far (fixed: graphs).
+        let t = convs * per;
+        assert!(per <= 64);
+        let ns = (2 * self.gpu.sm_count() as usize / (8 * convs)).clamp(1, 16).min((960 / t).max(1));
+        let sb = t * ATT_NH * 4;
+        let rows = ns * t * ATT_NH;
+        assert!(sb * 2 + rows * (ATT_HD * 4 + 8) <= FAR_ROWS * ATT_NH * (ATT_HD + 2) * 4);
+        let sink = self.far;
+        let (po, pml, psk) = if ns > 1 {
+            let po = self.far + sb as u64;
+            let pml = po + (rows * ATT_HD * 4) as u64;
+            (po, pml, pml + (rows * 8) as u64)
+        } else {
+            (0, 0, 0)
+        };
+        self.go("sink_lg", (div(t, 8), 1, 1), (ATT_NH * 32) as u32, 0, Args::default().p(hq).p(sink_w).p(sink).i(t as i64))?;
+        self.go("attend_fa2", (8, convs as u32, ns as u32), 384, FA2_SMEM,
+                Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(posb).i(ring as i64)
+                    .i(sliding as i64).p(out).i(per as i64).i(kvb as i64).i(ns as i64).p(po).p(pml).p(psk).p(0).i(0).p(sink)
+                    .p(slots).l(kvs as i64))?;
+        if ns > 1 {
+            self.go("attend_merge", (ATT_NH as u32, t as u32, 1), ATT_HD as u32, 0,
+                    Args::default().p(po).p(pml).p(psk).p(gatev).p(out).i(t as i64).i(ns as i64).i(kvb as i64).p(0).i(0))?;
+        }
+        if kvb < 16 {
+            self.kv_unrot(out, gatev, outh, kvb, t, 0, 0)
+        } else if outh != 0 {
+            self.go("att_h", (ATT_NH as u32, t as u32, 1), ATT_HD as u32, 0, Args::default().p(out).p(outh))
+        } else {
+            Ok(())
+        }
     }
 
     fn sconv_b(&self, x: Ptr, w: Ptr, state: Ptr, slots: Ptr, sts: usize, out: Ptr, rows: usize, c: usize, round: bool,

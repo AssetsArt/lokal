@@ -180,6 +180,11 @@ pub trait Ops: Send + Sync {
     fn attend_b(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, slots: Ptr,
                 posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, rows: usize, kvb: usize,
                 far: usize) -> crate::Result<()>;
+    /// Speculative verify: `convs` conversations of `per` rows each at consecutive positions (slots[c * per],
+    /// posb[c * per]), attended with each tile of keys read once for a conversation's rows (kernels.cu attend_fa2).
+    fn attend_conv(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, slots: Ptr,
+                   posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, convs: usize, per: usize,
+                   kvb: usize) -> crate::Result<()>;
     /// sconv with static taps, one step per row.
     #[allow(clippy::too_many_arguments)]
     fn sconv_b(&self, x: Ptr, w: Ptr, state: Ptr, slots: Ptr, sts: usize, out: Ptr, rows: usize, c: usize, round: bool,

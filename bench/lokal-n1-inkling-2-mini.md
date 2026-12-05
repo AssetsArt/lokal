@@ -38,9 +38,10 @@ with fixed-length requests.
 One request, greedy, 300 tokens written after a long prompt (a source file and a question), `--kv-bits 4`.
 Writing speed only (prompt reading excluded).
 
-| prompt tokens | 6K | 12K | 24K | 36K | 49K | 73K |
-|---|---|---|---|---|---|---|
-| lokal | 125 | 125 | 121 | 116 | 111 | 103 |
+| prompt tokens | 6K | 12K | 24K | 49K | 73K |
+|---|---|---|---|---|---|
+| lokal | 123 | 122 | 117 | 108 | 103 |
+| lokal `--draft` | 288 | 200 | 187 | 184 | 178 |
 
 Prompt reading: about 12,000 tokens/s at 1K tokens, 15,700 at 4K (vLLM 12,600 and 16,200).
 
@@ -49,3 +50,4 @@ Prompt reading: about 12,000 tokens/s at 1K tokens, 15,700 at 4K (vLLM 12,600 an
 | Date | lokal | Notes |
 |---|---|---|
 | 2026-12-05 | `ec24582` | DFlash2 `--draft`; split far-key attention for long conversations |
+| 2026-12-06 | next | verify attention on tensor cores (long prompts with `--draft`) |

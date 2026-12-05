@@ -303,6 +303,12 @@ pub struct Model {
 /// G4 lb3, 1 reply: 49K tokens 52 -> 111 tok/s, 73K 40 -> 103.
 const FAR_MIN: usize = 2048;
 
+/// Verify steps attend with Ops::attend_conv (LOKAL_VATT=0: attend_b per row, as before)
+fn vatt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LOKAL_VATT").map(|v| v != "0").unwrap_or(true))
+}
+
 /// attend_far in use (LOKAL_FAR=0: one block per key/value head and row, as before)
 fn far_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -953,9 +959,17 @@ impl Model {
             }
             Rows::Batch | Rows::Multi(_) | Rows::Verify(_) => {
                 g.attn_prep_b(&ap, s.slotb, s.posb, c.kvs(), KV_STATE, t, segs_b, nseg, hk, hstride)?;
-                let far = if matches!(rows, Rows::Multi(_)) { 0 } else { self.far.get() };
-                g.attend_b(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, sc.kc, sc.vc, s.slotb, s.posb, c.kvs(), c.ring,
-                           ly.sliding, s.att, if few { atth } else { 0 }, t, c.kvb, far)?;
+                let outh = if few { atth } else { 0 };
+                match rows {
+                    Rows::Verify(nb) if vatt_on() =>
+                        g.attend_conv(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, sc.kc, sc.vc, s.slotb, s.posb, c.kvs(),
+                                      c.ring, ly.sliding, s.att, outh, nb, BLOCK, c.kvb)?,
+                    _ => {
+                        let far = if matches!(rows, Rows::Multi(_)) { 0 } else { self.far.get() };
+                        g.attend_b(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, sc.kc, sc.vc, s.slotb, s.posb, c.kvs(),
+                                   c.ring, ly.sliding, s.att, outh, t, c.kvb, far)?
+                    }
+                }
             }
         }
         // short convolution with this slot's (or each row's) state

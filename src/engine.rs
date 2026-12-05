@@ -13,8 +13,8 @@ use tokenizers::Tokenizer;
 
 /// Greedy steps with a drafter only while at most this many replies share a step (LOKAL_SPEC=N overrides, 0 = off)
 const SPEC_MAX_DEFAULT: usize = 16;
-/// ... and while every conversation holds fewer tokens than this (LOKAL_SPEC_CTX=N overrides)
-const SPEC_CTX_DEFAULT: usize = 28672;
+/// ... and while every conversation holds fewer tokens than this (LOKAL_SPEC_CTX=N sets one; none by default)
+const SPEC_CTX_DEFAULT: usize = usize::MAX;
 
 #[derive(Clone, Debug)]
 pub struct Params {
@@ -437,8 +437,9 @@ impl Engine {
         // greedy replies the target's batch is wide enough on its own: verifying 8 rows per reply costs more than
         // the accepted tokens give back (G4 lb3 chat: +4% at 16, -4% at 24, -14% at 32). Sampled replies gain at
         // every width measured (+31-39% at 12-32), so they draft whenever drafting is on.
-        // Also only while every conversation is shorter than LOKAL_SPEC_CTX tokens: a verify step attends 8 rows,
-        // so past that the longer attention eats the gain (G4 lb3, 1 reply: +22% at 12K, +10% at 24K, -8% at 36K).
+        // Optionally only while every conversation is shorter than LOKAL_SPEC_CTX tokens (verify steps attend with
+        // attend_conv, which reads each key once for a conversation's 8 rows: G4 lb3, 1 reply, 73K tokens 103 -> 178
+        // tok/s, so there is no limit by default).
         static SPEC_MAX: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
         let (spec_max, spec_ctx) = *SPEC_MAX.get_or_init(|| {
             let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
