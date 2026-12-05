@@ -1401,6 +1401,21 @@ impl Ops for Nvidia {
             return Ok(false);
         }
         self.moe_sort(idx, n, t, offs, pairs)?;
+        // verify steps (Ops::reply_rows): the LB experts of 33-96 rows on the swapped 16-token tiles (lb_*_sw2;
+        // G4 lb3 --draft ms a step mx / sw2: 64 rows 27.4 / 25.6, 96 33.4 / 32.3, 128 37.7 / 38.4, 256 57.4 / 64.0).
+        // Tests: LOKAL_VLB=sw1|sw2|sw4|s|m|mx|auto picks the LB kernels, LOKAL_VP=mma16 the P experts' grouped
+        // tensor-core kernels (G4: slower at every size)
+        let reply = self.reply.load(std::sync::atomic::Ordering::Relaxed);
+        let vp16 = reply && std::env::var("LOKAL_VP").map(|v| v == "mma16").unwrap_or(false);
+        let vlb = if !reply {
+            None
+        } else {
+            match std::env::var("LOKAL_VLB").ok() {
+                Some(v) if v != "auto" => Some(v),
+                _ => (t > 32 && t <= 96).then(|| "sw2".to_string()),
+            }
+        };
+        let batch = if vp16 { None } else { batch };
         // a prompt's P experts on Humming: their bf16 down rows, read by the weighted sum (moe_sum_mix) at the end
         let mut ph = None;
         // P experts over the P experts only (grid y = np): as moe_batch when writing several replies (up to 8: on the
@@ -1423,7 +1438,7 @@ impl Ops for Nvidia {
             if par {
                 self.gpu.side_end()?;
             }
-        } else if let Some(yh) = (np > 0 && t >= MMA_MIN).then(|| {
+        } else if let Some(yh) = (np > 0 && t >= MMA_MIN && !vp16).then(|| {
             // a prompt: the P experts' GEMMs on the side stream beside the low-rank experts (LOKAL_LB_PAR=1 / 0;
             // default on sm_12x: G4 lb3 1K prompt 11.0k -> 12.0k tok/s)
             let ppar = std::env::var("LOKAL_LB_PAR").map(|v| v == "1").unwrap_or(self.gpu.cc().0 == 12);
@@ -1466,6 +1481,15 @@ impl Ops for Nvidia {
                 ("lb_v_mx_m", "lb_v2_mx_m", "lb_u13_mx2_m", "lb_u2_mx2_m", 128, 128, 256)
             } else {
                 ("lb_v_mx", "lb_v2_mx", "lb_u13_mx2", "lb_u2_mx2", 128, 128, 256)
+            };
+            let (kv, kv2, ku13, ku2, wv, wu13, wu2) = match vlb.as_deref() {
+                Some("sw1") => ("lb_v_sw1", "lb_v2_sw1", "lb_u13_sw1", "lb_u2_sw1", 128, 128, 256),
+                Some("sw2") => ("lb_v_sw2", "lb_v2_sw2", "lb_u13_sw2", "lb_u2_sw2", 128, 128, 256),
+                Some("sw4") => ("lb_v_sw4", "lb_v2_sw4", "lb_u13_sw4", "lb_u2_sw4", 128, 128, 256),
+                Some("s") => ("lb_v_mx_s", "lb_v2_mx_s", "lb_u13_mx2_s", "lb_u2_mx2_s", 128, 128, 256),
+                Some("m") => ("lb_v_mx_m", "lb_v2_mx_m", "lb_u13_mx2_m", "lb_u2_mx2_m", 128, 128, 256),
+                Some("mx") => ("lb_v_mx", "lb_v2_mx", "lb_u13_mx2", "lb_u2_mx2", 128, 128, 256),
+                _ => (kv, kv2, ku13, ku2, wv, wu13, wu2),
             };
             let t8 = (8 * t) as u32;
             // a prompt: each expert's 64-token tiles spread over z blocks (z, z + Z, ...) so experts with many tokens

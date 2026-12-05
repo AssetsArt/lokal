@@ -304,11 +304,11 @@ pub struct Model {
 const FAR_MIN: usize = 2048;
 
 /// Verify steps of at most this many rows run on the few-token (decode) kernels, longer ones on the prompt kernels
-/// (LOKAL_VFEW_MAX; default all: G4 lb3 chat, greedy 8 / 16 replies +6% / +8% over the prompt kernels, 24-32 even;
-/// sampled +7% / +11% / +6% / even)
+/// (dense matrices, P experts, norms; LOKAL_VFEW_MAX). Default 160 rows: G4 lb3 --draft, ms a step few / prompt:
+/// 64 rows 27.4 / 32.0, 128 37.7 / 39.0, 192 48.3 / 46.6, 256 57.4 / 51.8.
 fn vfew_max() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("LOKAL_VFEW_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX))
+    *N.get_or_init(|| std::env::var("LOKAL_VFEW_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(160))
 }
 
 /// Verify steps of at most this many rows keep the few-token small steps (mix, gates, router; Ops::reply_rows)
