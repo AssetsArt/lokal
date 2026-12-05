@@ -30,12 +30,14 @@ curl http://127.0.0.1:8000/v1/chat/completions -H 'content-type: application/jso
 
 ## Speed
 
-lokal-n1 on a Colab G4 GPU, tokens written per second through `lokal serve`, all requests
-together (256 tokens each, the average of three runs), next to the vLLM fork with the same client:
+lokal-n1 on a Colab G4 GPU, tokens written per second through `lokal serve`, all requests together (256 tokens
+each, greedy, the average of three runs); `--draft` adds the DFlash2 drafter (below). vLLM: the fork, measured
+earlier with requests of the same shape.
 
 | | 1 request | 8 requests | 32 requests |
 |---|---|---|---|
-| lokal | 187 | 893 | 2,100 |
+| lokal | 182 | 882 | 2,085 |
+| lokal `--draft` | **597** | **1,375** | 2,063 |
 | vLLM (fork) | 133 | 819 | 2,050 |
 
 A prompt is read at about 12,000 tokens/s (1K tokens) and 15,700 tokens/s (4K); vLLM 12,600 and 16,200.
@@ -50,16 +52,9 @@ make it smaller).
 drafter made for Inkling 2 Mini; it works with lokal-n1 as it is. Each step the drafter proposes 7 tokens from the
 model's own hidden states and the model checks all of them in one pass, keeping the ones it would have written:
 greedy replies are the same as without it, and sampled replies keep the same distribution (rejection sampling).
-
-Chat replies on a Colab G4 GPU (8 different prompts, up to 768 tokens, `reasoning_effort: low`), tokens written
-per second, all requests together:
-
-| | 1 request | 8 requests | 32 requests |
-|---|---|---|---|
-| temperature 0 | 172 | 497 | 1,676 |
-| temperature 0, `--draft` | **386** | **633** | **1,718** |
-| temperature 1 | 167 | 455 | 851 |
-| temperature 1, `--draft` | **332** | **636** | **1,153** |
+The gain depends on how predictable the text is: the code in the table above is very predictable; on chat replies
+(8 different questions, up to 768 tokens) one request goes from 172 to 386 tokens/s, and from 167 to 332 at
+temperature 1.
 
 The drafter takes about 1 GB of GPU memory, plus 42 MB per conversation. It is used while every conversation
 holds fewer than 28,672 tokens (`LOKAL_SPEC_CTX=N`; past that the 8 rows it checks cost more attention than
