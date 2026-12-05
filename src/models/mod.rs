@@ -47,9 +47,28 @@ pub trait Model: Send {
     fn logits(&self, row: usize) -> crate::Result<Vec<f32>>;
     /// The largest logit's index of rows 0..rows.
     fn argmax(&self, rows: usize) -> crate::Result<Vec<u32>>;
+    /// Rows of a speculative block (0: no drafter loaded).
+    fn spec_block(&self) -> usize { 0 }
+    /// One speculative step per conversation: drafts a block after its anchor (the last sampled token, not yet read)
+    /// at `pos`, reads [anchor, drafts] and keeps what the target's sampler accepts. Per conversation the tokens
+    /// written: the accepted drafts, then the next anchor (sampled, not read). The anchor and the accepted drafts
+    /// are in the caches afterwards.
+    fn spec_step(&mut self, _seqs: &[SpecIn]) -> crate::Result<Vec<Vec<u32>>> { Err("no drafter loaded".into()) }
+    /// (speculative steps per conversation, tokens they kept) so far.
+    fn spec_stats(&self) -> (usize, usize) { (0, 0) }
     /// Gives memory the model keeps for speed (e.g. prompt-speed weight copies) back to the caches; true when
     /// anything was given (KV_FULL may then pass on a retry).
     fn shrink(&mut self) -> crate::Result<bool> { Ok(false) }
+}
+
+/// One conversation of a speculative step: temp <= 0 is greedy; u: 7 uniforms for the draft path, 7 for the
+/// acceptance tests and 1 for the last sampled token.
+pub struct SpecIn {
+    pub slot: usize,
+    pub anchor: u32,
+    pub pos: usize,
+    pub temp: f32,
+    pub u: [f32; 15],
 }
 
 /// Input embeddings in place of the token table's rows: ids[at..] take `rows` (whole rows of the hidden size).
@@ -76,6 +95,8 @@ pub struct Options {
     pub slots: usize,
     /// bits per cached key/value of the full-attention layers: 16, 8 or 4
     pub kv_bits: usize,
+    /// a DFlash2 drafter's folder (speculative decoding)
+    pub draft: Option<std::path::PathBuf>,
 }
 
 /// A supported architecture.

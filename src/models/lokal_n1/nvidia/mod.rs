@@ -11,6 +11,10 @@ mod humming;
 
 const SRC: &str = include_str!("kernels.cu");
 const WARP: u32 = 32;
+/// Floats of df_mm's split-K partial sums (ops.rs df_mm `part`).
+pub const DF_PART: usize = 1 << 17;
+/// attend_far: (split, row) pairs its buffer holds (12.8 MB)
+const FAR_ROWS: usize = 1024;
 /// From this many tokens on, matrices run on tensor cores (sm_80+).
 const MMA_MIN: usize = 16;
 /// Rows from which the prompt-only paths run (one warp per token mix_w, tiled message gates with the fused norms, the
@@ -50,6 +54,7 @@ const KERNELS: &[&str] = &[
     "lb_v_swf1", "lb_v2_swf1", "lb_v_sw1", "lb_v2_sw1", "lb_u13_sw1", "lb_u2_sw1", "lb_v_sw2", "lb_v2_sw2", "lb_u13_sw2", "lb_u2_sw2", "lb_v_sw4", "lb_v2_sw4", "lb_u13_sw4", "lb_u2_sw4",
     "vis_ln", "vis_bias", "vis_rope", "vis_attend", "vis_resid", "vis_merge",
     "p4_up_g", "p4_down_g", "lb_v_g", "lb_u13_g", "lb_u2_g", "p4_up8", "p4_down8", "lb_v8", "lb_u13_8", "lb_u2_8", "lb_v_mma16", "lb_u13_mma16", "lb_u2_mma16",
+    "conv_commit", "attend_far", "df_mm", "df_mmr", "df_rms", "df_conv", "df_qk", "df_kv_put", "df_attend", "df_swiglu", "df_top16", "df_top16m", "df_sel", "df_lse", "df_gather", "df_sample", "df_feat", "df_rows",
     "lb_scale", "moe_sum_mix", "kv_ring_copy", "p4_up_mma", "p4_down_mma", "lb_v_mma", "lb_u13_mma", "lb_u2_mma", "lb_v_mmaw", "lb_u13_mmaw", "lb_u2_mmaw", "lb_scale_h", "to_p32", "lb_v_mx", "lb_u13_mx2", "lb_u13_mx2p", "lb_u2_mx2", "lb_u2_mx2h",
 ];
 /// Kernels with more than 48 KB of dynamic shared memory.
@@ -81,6 +86,8 @@ pub struct Nvidia {
     stage: std::sync::Mutex<(Ptr, usize)>,
     /// keys the current prompt chunk sees at most (Ops::hint_keys; 0: unknown)
     keys: std::sync::atomic::AtomicUsize,
+    /// attend_far's partial outputs: FAR_ROWS (split, row) pairs of NH heads x (HD + 2) floats
+    far: Ptr,
     /// the 3-bit experts' weights as nibbles for prompt reading (p3to4), by the source tensor
     p4: std::sync::Mutex<std::collections::HashMap<Ptr, Ptr>>,
     /// Humming's MoE GEMM for prompts (None: unavailable) and the expert weights in its layout, by source tensor
@@ -125,7 +132,8 @@ impl Nvidia {
         let few_smem = [0, 1, 2, 3, 4].map(|i| u32::from_ne_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]));
         let hum = humming::Humming::new(&gpu);
         let sortc = gpu.alloc(256 * 4)?;
-        Ok(Self { gpu, ks, few_smem, cnt, stage: std::sync::Mutex::new((0, 0)), keys: std::sync::atomic::AtomicUsize::new(0),
+        let far = gpu.alloc(FAR_ROWS * ATT_NH * (ATT_HD + 2) * 4)?;
+        Ok(Self { gpu, ks, few_smem, cnt, stage: std::sync::Mutex::new((0, 0)), keys: std::sync::atomic::AtomicUsize::new(0), far,
                   p4: std::sync::Mutex::new(std::collections::HashMap::new()),
                   hum,
                   hum_w: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1529,25 +1537,40 @@ impl Ops for Nvidia {
                 Args::default().p(ah).p(offs).p(pairs).i(np as i64).part(p).part(e).i(c.inter as i64).p(ypair))
     }
 
-    fn attn_prep_b(&self, a: &AttnPrep, slots: Ptr, posb: Ptr, kvs: usize, sts: usize, rows: usize, seg: Ptr, nseg: usize)
-                   -> crate::Result<()> {
+    fn attn_prep_b(&self, a: &AttnPrep, slots: Ptr, posb: Ptr, kvs: usize, sts: usize, rows: usize, seg: Ptr, nseg: usize,
+                   hist: Ptr, hstride: usize) -> crate::Result<()> {
         let y = if seg != 0 { rows.max(nseg) } else { rows };
         self.go("attn_prep_b", (24 + 16, y as u32, 1), 128, 0,
                 Args::default().raw(attn_prep_bytes(a)).p(slots).p(posb).l(kvs as i64).i(sts as i64).p(seg).i(nseg as i64)
-                    .i(rows as i64))
+                    .i(rows as i64).p(hist).l(hstride as i64))
     }
 
     fn attend_b(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, slots: Ptr,
-                posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, rows: usize, kvb: usize)
-                -> crate::Result<()> {
+                posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, rows: usize, kvb: usize,
+                far: usize) -> crate::Result<()> {
+        // long conversations, full-attention layers: the far keys split over blocks so that ~2 waves fill the GPU
+        // (one block per key/value head and row alone leaves most of it idle), attend_g adds the splits in
+        let ns = if far > 0 && !sliding && rows % far == 0 {
+            let groups = rows / far;
+            (2 * self.gpu.sm_count() as usize / (8 * groups)).min(32).min(FAR_ROWS / rows)
+        } else {
+            0
+        };
+        if ns >= 2 {
+            self.go("attend_far", (8, (rows / far) as u32, ns as u32), 256, 0,
+                    Args::default().p(q).p(kc).p(vc).p(slots).p(posb).l(kvs as i64).i(ring as i64).i(far as i64)
+                        .p(self.far).i(kvb as i64))?;
+        }
         // several conversations: one block per key/value head and row (LOKAL_ATTN_OLD=1: per query head)
         // from 4 rows (L4, power-capped: reading each key/value head once beats the per-head blocks by 2-3% at 4 and
         // 8 replies; LOKAL_ATTN_G_MIN sets the threshold)
         let g_min = std::env::var("LOKAL_ATTN_G_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);
-        if rows >= g_min && std::env::var_os("LOKAL_ATTN_OLD").is_none() {
+        if ns >= 2 || (rows >= g_min && std::env::var_os("LOKAL_ATTN_OLD").is_none()) {
+            let (fp, fr, fnn) = if ns >= 2 { (self.far, far, ns) } else { (0, 1, 0) };
             self.go("attend_g", (8, rows as u32, 1), 256, 0,
                     Args::default().p(q).p(r).p(proj).p(hq).p(sink_w).p(gatev).p(kc).p(vc).p(slots).p(posb)
-                        .l(kvs as i64).i(ring as i64).i(sliding as i64).p(out).p(outh).i(kvb as i64))?;
+                        .l(kvs as i64).i(ring as i64).i(sliding as i64).p(out).p(outh).i(kvb as i64)
+                        .p(fp).i(fr as i64).i(fnn as i64))?;
         } else {
             let threads = if rows <= 4 { 1024 } else { 256 };
             self.go("attend_b", (24, rows as u32, 1), threads, 0,
@@ -1558,11 +1581,90 @@ impl Ops for Nvidia {
     }
 
     fn sconv_b(&self, x: Ptr, w: Ptr, state: Ptr, slots: Ptr, sts: usize, out: Ptr, rows: usize, c: usize, round: bool,
-               add: Ptr, wt: Ptr, fmt: u32, seg: Ptr, nseg: usize) -> crate::Result<()> {
+               add: Ptr, wt: Ptr, fmt: u32, seg: Ptr, nseg: usize, hist: Ptr) -> crate::Result<()> {
         let y = if seg != 0 { nseg } else { rows };
         self.go("sconv_b", (div(c, 128), y as u32, 1), 128, 0,
                 Args::default().p(x).p(w).p(state).p(slots).i(sts as i64).p(out).i(c as i64).i(round as i64).p(add).p(wt).i(fmt as i64)
-                    .p(seg).i(nseg as i64))
+                    .p(seg).i(nseg as i64).p(hist))
+    }
+
+    fn conv_commit(&self, tab: Ptr, ntab: usize, slots: Ptr, keep: Ptr, nseg: usize) -> crate::Result<()> {
+        self.go("conv_commit", (div(2304, 128), nseg as u32, ntab as u32), 128, 0, Args::default().p(tab).p(slots).p(keep))
+    }
+
+    fn df_mm(&self, x: Ptr, xbf: bool, ldx: usize, w: Ptr, n: usize, k: usize, y: Ptr, ldy: usize, t: usize, part: Ptr)
+             -> crate::Result<()> {
+        assert!(k % 256 == 0);
+        // K split over blocks when the outputs alone give fewer than ~2 waves of blocks
+        let blocks = n.div_ceil(16) * t.div_ceil(8);
+        let ks = if blocks >= 300 || part == 0 { 1 } else { 300usize.div_ceil(blocks).min(k / 256).min(16) };
+        assert!(ks == 1 || ks * t * n <= DF_PART);
+        self.go("df_mm", (div(n, 16), div(t, 8), ks as u32), 256, 0,
+                Args::default().p(x).i(xbf as i64).i(ldx as i64).p(w).i(n as i64).i(k as i64).p(y).i(ldy as i64).i(t as i64).p(part))?;
+        if ks > 1 {
+            self.go("df_mmr", (div(n * t, 256), 1, 1), 256, 0,
+                    Args::default().p(part).i(ks as i64).i(n as i64).i(t as i64).p(y).i(ldy as i64))?;
+        }
+        Ok(())
+    }
+
+    fn df_rms(&self, x: Ptr, res: Ptr, w: Ptr, out: Ptr, t: usize, add: bool) -> crate::Result<()> {
+        self.go("df_rms", (t as u32, 1, 1), 256, 0, Args::default().p(x).p(res).p(w).p(out).i(add as i64))
+    }
+
+    fn df_conv(&self, x: Ptr, coef: Ptr, side: usize, base: Ptr, out: Ptr, t: usize) -> crate::Result<()> {
+        self.go("df_conv", (2304 / 256, t as u32, 1), 256, 0, Args::default().p(x).p(coef).i(side as i64).p(base).p(out))
+    }
+
+    fn df_qk(&self, q: Ptr, k: Ptr, qn: Ptr, kn: Ptr, pos: Ptr, t: usize) -> crate::Result<()> {
+        self.go("df_qk", (t as u32, 40, 1), 128, 0, Args::default().p(q).p(k).p(qn).p(kn).p(pos))
+    }
+
+    fn df_kv_put(&self, k: Ptr, v: Ptr, rk: Ptr, rv: Ptr, slots: Ptr, pos: Ptr, layer: usize, ring: usize, t: usize)
+                 -> crate::Result<()> {
+        self.go("df_kv_put", (t as u32, 1, 1), 256, 0,
+                Args::default().p(k).p(v).p(rk).p(rv).p(slots).p(pos).i(layer as i64).i(ring as i64))
+    }
+
+    fn df_attend(&self, q: Ptr, kb: Ptr, vb: Ptr, rk: Ptr, rv: Ptr, bslot: Ptr, bpos: Ptr, layer: usize, ring: usize,
+                 out: Ptr, blocks: usize) -> crate::Result<()> {
+        self.go("df_attend", (blocks as u32, 32, 1), 8 * 4 * WARP, 0,
+                Args::default().p(q).p(kb).p(vb).p(rk).p(rv).p(bslot).p(bpos).i(layer as i64).i(ring as i64).p(out))
+    }
+
+    fn df_swiglu(&self, g: Ptr, u: Ptr, out: Ptr, n: usize) -> crate::Result<()> {
+        self.go("df_swiglu", (div(n, 256), 1, 1), 256, 0, Args::default().p(g).p(u).p(out).l(n as i64))
+    }
+
+    fn df_top16(&self, z: Ptr, ld: usize, v: usize, ids: Ptr, vals: Ptr, part: Ptr, rows: usize) -> crate::Result<()> {
+        const NCH: usize = 32;
+        let (pi, pv) = (part, part + (rows * NCH * 16 * 4) as u64);
+        self.go("df_top16", (rows as u32, NCH as u32, 1), 256, 0, Args::default().p(z).i(ld as i64).i(v as i64).p(pi).p(pv))?;
+        self.go("df_top16m", (rows as u32, 1, 1), 256, 0, Args::default().p(pi).p(pv).i((NCH * 16) as i64).p(ids).p(vals))
+    }
+
+    fn df_sel(&self, z: Ptr, cand: Ptr, vals: Ptr, anchor: Ptr, pcb: Ptr, scb: Ptr, s: Ptr, blocks: usize) -> crate::Result<()> {
+        self.go("df_sel", ((blocks * 7) as u32, 1, 1), 256, 0, Args::default().p(z).p(cand).p(vals).p(anchor).p(pcb).p(scb).p(s))
+    }
+
+    fn df_lse(&self, z: Ptr, ld: usize, v: usize, temps: Ptr, out: Ptr, rows: usize) -> crate::Result<()> {
+        self.go("df_lse", (rows as u32, 1, 1), 1024, 0, Args::default().p(z).i(ld as i64).i(v as i64).p(temps).p(out))
+    }
+
+    fn df_gather(&self, z: Ptr, ld: usize, idx: Ptr, out: Ptr, n: usize) -> crate::Result<()> {
+        self.go("df_gather", (div(n, 256), 1, 1), 256, 0, Args::default().p(z).i(ld as i64).p(idx).p(out).i(n as i64))
+    }
+
+    fn df_sample(&self, z: Ptr, ld: usize, v: usize, ex: Ptr, par: Ptr, out: Ptr, n: usize) -> crate::Result<()> {
+        self.go("df_sample", (n as u32, 1, 1), 1024, 0, Args::default().p(z).i(ld as i64).i(v as i64).p(ex).p(par).p(out))
+    }
+
+    fn df_feat(&self, src: Ptr, f32src: bool, dst: Ptr, which: usize, t: usize) -> crate::Result<()> {
+        self.go("df_feat", (2304 / 256, t as u32, 1), 256, 0, Args::default().p(src).i(f32src as i64).p(dst).i(which as i64))
+    }
+
+    fn df_rows(&self, src: Ptr, w: usize, idx: Ptr, dst: Ptr, n: usize) -> crate::Result<()> {
+        self.go("df_rows", (div(w, 256), n as u32, 1), 256, 0, Args::default().p(src).i(w as i64).p(idx).p(dst))
     }
 
     fn layer_norm(&self, x: Ptr, w: Ptr, b: Ptr, out: Ptr, t: usize, c: usize, eps: f32) -> crate::Result<()> {

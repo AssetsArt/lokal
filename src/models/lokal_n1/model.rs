@@ -8,6 +8,7 @@
 //! 3 bits, the rest in 2 bits), 4-bit attention and token tables.
 
 use super::config::Config;
+use super::draft::{Draft, BLOCK, FEAT, MASK, TOP};
 use super::ops::{AttnPrep, Lb, Ops, Part, Seg, P4};
 use super::vision::Vision;
 use crate::backend::{Device, Gpu, Ptr};
@@ -183,7 +184,13 @@ enum Rows {
     Seq(usize),
     Batch,
     Multi(usize),
+    /// speculative verify: n conversations of BLOCK rows each (segments in s.seg), logits of every row, the short
+    /// convolutions' histories kept for conv_commit
+    Verify(usize),
 }
+
+/// Rows of one conversation's short-convolution history in a verify step: the 3 state rows, then BLOCK inputs.
+const HIST_ROWS: usize = 3 + BLOCK;
 
 struct Scratch {
     ids: Ptr,
@@ -272,10 +279,34 @@ pub struct Model {
     kv_mapped: Vec<usize>,
     /// bytes of the budget kept for the backend's prompt copies (given to the caches by `shrink`)
     kept: usize,
-    /// recorded writing steps, by number of conversations
+    /// recorded writing steps, by number of conversations; speculative verify (1, n) and draft (2, n) passes
     graphs: std::collections::HashMap<usize, usize>,
+    sgraphs: std::collections::HashMap<(u8, usize), usize>,
     /// the image encoder (None: the checkpoint has none)
     vision: Option<Vision>,
+    /// DFlash2 drafter (`--draft`), with the target features of the last forward's rows (bf16 [rows, FEAT]), the
+    /// verify steps' convolution histories (per cache pass: k, v, attention and expert convolutions) and the
+    /// conv_commit table over them
+    draft: Option<Draft>,
+    feat: Ptr,
+    hist: Ptr,
+    hist_pass: usize,
+    ctab: Ptr,
+    ntab: usize,
+    /// speculative steps and the tokens they wrote (LOKAL_SPEC_STATS)
+    spec_n: std::cell::Cell<(usize, usize)>,
+    /// rows per conversation of the current batch pass when one of them is long (Ops::attend_b's far; 0: none)
+    far: std::cell::Cell<usize>,
+}
+
+/// From this many tokens in a conversation, batch passes read the far keys with attend_far (own graphs).
+/// G4 lb3, 1 reply: 49K tokens 52 -> 111 tok/s, 73K 40 -> 103.
+const FAR_MIN: usize = 2048;
+
+/// attend_far in use (LOKAL_FAR=0: one block per key/value head and row, as before)
+fn far_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LOKAL_FAR").map(|v| v != "0").unwrap_or(true))
 }
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).collect() }
@@ -283,8 +314,8 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).coll
 impl Model {
     /// `slots`: conversations held at once (0 = as many as fit, up to 32).
     /// kv_bits: 16, 8 or 4 bits per cached k/v value of the full-attention layers (sliding layers stay bf16).
-    pub fn load(dir: &std::path::Path, gpu: &Gpu, max_ctx: usize, chunk: usize, slots: usize, kv_bits: usize)
-                -> crate::Result<Self> {
+    pub fn load(dir: &std::path::Path, gpu: &Gpu, max_ctx: usize, chunk: usize, slots: usize, kv_bits: usize,
+                draft: Option<&std::path::Path>) -> crate::Result<Self> {
         if ![16, 8, 4].contains(&kv_bits) {
             return Err(format!("kv bits must be 16, 8 or 4, not {kv_bits}").into());
         }
@@ -548,8 +579,20 @@ impl Model {
             let bytes = r * NKV * kv_row(b);
             if page > 0 && !sliding[c] { bytes.div_ceil(page) * page } else { bytes }
         };
-        let fixed: usize = (0..n_caches).map(|c| if sliding[c] { 2 * stride(c) } else { 0 } + 2 * KV_STATE * 4 + 2 * H_STATE * 4).sum();
+        let hist_pass = HIST_ROWS * (2 * NKVD + 2 * H);
+        let draft_slot = if draft.is_some() {
+            super::draft::ring_bytes() + n_caches * hist_pass * 4 + BLOCK * (vocab * 4 + FEAT * 2 + 120_000)
+        } else {
+            0
+        };
+        let fixed: usize = (0..n_caches).map(|c| if sliding[c] { 2 * stride(c) } else { 0 } + 2 * KV_STATE * 4 + 2 * H_STATE * 4).sum::<usize>()
+            + draft_slot;
         let full_slot: usize = (0..n_caches).filter(|&c| !sliding[c]).map(|c| 2 * stride(c)).sum();
+        // the drafter's weights first (its per-slot rings and scratch are in `fixed`)
+        let mut draft = match draft {
+            Some(d) => Some(Draft::load(d, gpu)?),
+            None => None,
+        };
         // the scratch below is about 0.6 GB at chunk 1024; keep 10% of the memory free
         let (free, _) = gpu.free_memory();
         let spare = (free as f64 * 0.9) as usize;
@@ -593,16 +636,18 @@ impl Model {
                 cm: gpu.alloc(slots * H_STATE * 4)?,
             });
         }
-        let t = chunk.max(slots);
+        // rows of a step: a prompt chunk, one per conversation, or (drafting) a block per conversation
+        let out_rows = if draft.is_some() { BLOCK * slots } else { slots };
+        let t = chunk.max(out_rows);
         let lb_rank = layers.iter().filter_map(|l| l.p4lb.map(|(_, b)| b).or(l.p3lb)).map(|b| b.r13.max(b.r2) as usize).max().unwrap_or(0);
         let f = |n: usize| gpu.alloc(n * 4);
         let s = Scratch {
             ids: f(t)?,
             pos: f(1)?,
-            part: f(super::nvidia::MAX_SPLITS * slots * 9216)?,
-            xh: f(slots * H)?,
-            ah: f(slots * 4 * C.inter)?,
-            hh: f(slots * 3 * H)?,
+            part: f(super::nvidia::MAX_SPLITS * out_rows * 9216)?,
+            xh: f(out_rows * H)?,
+            ah: f(out_rows * 4 * C.inter)?,
+            hh: f(out_rows * 3 * H)?,
             slotb: f(t)?,
             posb: f(t)?,
             seg: f(t + slots + 1)?,
@@ -649,8 +694,28 @@ impl Model {
             lbx: f(if lb_rank > 0 { t * 8 * 2 * H } else { 1 })?,
             yc: f(t * H)?,
             fin: f(t * H)?,
-            logits: f(slots * vocab)?,
-            tok: f(slots)?,
+            logits: f(out_rows * vocab)?,
+            tok: f(out_rows)?,
+        };
+        let n_caches = caches.len();
+        let (feat, hist, ctab, ntab) = match draft.as_mut() {
+            Some(d) => {
+                d.alloc(gpu, slots, chunk.min(4096).max(out_rows))?;
+                let hist = gpu.alloc(n_caches * hist_pass * slots * 4)?;
+                let per = (hist_pass * slots * 4) as u64;
+                let (hk, ha) = ((slots * HIST_ROWS * NKVD * 4) as u64, (slots * HIST_ROWS * H * 4) as u64);
+                let mut tab: Vec<i64> = Vec::new();
+                for (c, cache) in caches.iter().enumerate() {
+                    let b = hist + c as u64 * per;
+                    for (h0, st, cw, sts) in [(b, cache.ck, NKVD, KV_STATE), (b + hk, cache.cv, NKVD, KV_STATE),
+                                              (b + 2 * hk, cache.ca, H, H_STATE), (b + 2 * hk + ha, cache.cm, H, H_STATE)] {
+                        tab.extend([h0 as i64, st as i64, cw as i64, sts as i64]);
+                    }
+                }
+                let tb: Vec<u8> = tab.iter().flat_map(|v| v.to_ne_bytes()).collect();
+                (gpu.alloc(t * FEAT * 2)?, hist, gpu.upload(&tb)?, tab.len() / 4)
+            }
+            None => (0, 0, 0, 0),
         };
         Ok(Self {
             embed_codes: up("model.llm.embed.weight.codes4")?,
@@ -672,7 +737,16 @@ impl Model {
             kept: if ops.copies_for_prompts() { copied.get() } else { 0 },
             kv_mapped: vec![0; slots],
             graphs: Default::default(),
+            sgraphs: Default::default(),
             vision,
+            draft,
+            feat,
+            hist,
+            hist_pass,
+            ctab,
+            ntab,
+            spec_n: std::cell::Cell::new((0, 0)),
+            far: std::cell::Cell::new(0),
             ops,
             dev,
         })
@@ -784,7 +858,7 @@ impl Model {
                 xv = xq;
             }
         }
-        let few = matches!(rows, Rows::Batch) && t >= FEW_MIN;
+        let few = (matches!(rows, Rows::Batch) && t >= FEW_MIN) || (matches!(rows, Rows::Verify(_)) && t <= 32);
         // the gates and the q/k/v norms in one pass when the backend can (prompts)
         let mut normed = false;
         if let (Some(gs), Some(_)) = (&ly.gates, msgs) {
@@ -843,12 +917,21 @@ impl Model {
         // the slot's caches (Seq), or every slot's from their bases (Batch)
         let mut sc = match rows {
             Rows::Seq(slot) => c.slot(slot),
-            Rows::Batch | Rows::Multi(_) => c.slot(0),
+            Rows::Batch | Rows::Multi(_) | Rows::Verify(_) => c.slot(0),
         };
         let (segs_b, nseg) = match rows {
-            Rows::Multi(n) => (s.seg, n),
+            Rows::Multi(n) | Rows::Verify(n) => (s.seg, n),
             _ => (0, 0),
         };
+        // verify: this pass's convolution histories (k, v, attention, experts; see Model::load)
+        let (hk, hv, ha, hm, hstride) = if let Rows::Verify(_) = rows {
+            let b = self.hist + (cache * self.hist_pass * self.slots * 4) as u64;
+            let (k, a) = ((self.slots * HIST_ROWS * NKVD * 4) as u64, (self.slots * HIST_ROWS * H * 4) as u64);
+            (b, b + k, b + 2 * k, b + 2 * k + a, self.slots * HIST_ROWS * NKVD)
+        } else {
+            (0, 0, 0, 0, 0)
+        };
+        let _ = hv;
         // a long prompt chunk of a sliding layer: the shared prompt ring (prefill copies the window in and out)
         let ring = if matches!(rows, Rows::Seq(_)) && t > SEQ_DIRECT && c.pring > 0 {
             (sc.kc, sc.vc) = (c.pk, c.pv);
@@ -868,18 +951,21 @@ impl Model {
                 g.attend(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, sc.kc, sc.vc, s.pos, ring, ly.sliding, s.att, t,
                          c.kvb)?;
             }
-            Rows::Batch | Rows::Multi(_) => {
-                g.attn_prep_b(&ap, s.slotb, s.posb, c.kvs(), KV_STATE, t, segs_b, nseg)?;
+            Rows::Batch | Rows::Multi(_) | Rows::Verify(_) => {
+                g.attn_prep_b(&ap, s.slotb, s.posb, c.kvs(), KV_STATE, t, segs_b, nseg, hk, hstride)?;
+                let far = if matches!(rows, Rows::Multi(_)) { 0 } else { self.far.get() };
                 g.attend_b(s.q, s.r, ly.proj, s.hq, ly.sink, s.gatev, sc.kc, sc.vc, s.slotb, s.posb, c.kvs(), c.ring,
-                           ly.sliding, s.att, if few { atth } else { 0 }, t, c.kvb)?;
+                           ly.sliding, s.att, if few { atth } else { 0 }, t, c.kvb, far)?;
             }
         }
         // short convolution with this slot's (or each row's) state
         // fmt: bit 1 add is a bf16 block state, bit 2 out is one
         let conv = |x: Ptr, w: Ptr, state: Ptr, out: Ptr, round: bool, add: Ptr, wt: Ptr, fmt: u32| -> crate::Result<()> {
+            let hist = if state == sc.ca { ha } else { hm };
             match rows {
                 Rows::Seq(_) => g.sconv(x, w, 0, state, out, t, H, round, add, wt, fmt),
-                Rows::Batch | Rows::Multi(_) => g.sconv_b(x, w, state, s.slotb, H_STATE, out, t, H, round, add, wt, fmt, segs_b, nseg),
+                Rows::Batch | Rows::Multi(_) | Rows::Verify(_) =>
+                    g.sconv_b(x, w, state, s.slotb, H_STATE, out, t, H, round, add, wt, fmt, segs_b, nseg, hist),
             }
         };
         if few && ly.wo.group == 32 {
@@ -915,7 +1001,7 @@ impl Model {
             g.moe_p4lb(s.xn, s.idx, ne, ly.n_p, p4, lb, s.offs, s.pairs, s.a, s.lbt, s.lbx, s.ypair, t)?;
             conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt, 2)?;
         } else if let Some(lb) = ly.p3lb {
-            let batch = matches!(rows, Rows::Batch).then_some((s.xh, s.ah));
+            let batch = (matches!(rows, Rows::Batch) || (matches!(rows, Rows::Verify(_)) && t <= 32)).then_some((s.xh, s.ah));
             if g.moe_p3lb(s.xn, s.idx, ne, ly.n_p, ly.p, lb, s.offs, s.pairs, s.a, s.lbt, s.lbx, s.ypair, t, batch, s.wt, s.y)? {
                 conv(s.y, ly.mconv, sc.cm, out, true, resid, 0, 2)?;
             } else {
@@ -982,7 +1068,12 @@ impl Model {
             *cur = 1 - *cur;
             Ok(())
         };
+        // the drafter's target features: the partial block entering layer visits 5, 23 and 41 (below: the final norm)
+        let feat = self.draft.is_some();
         for l in 0..LOOP0 {
+            if feat && l == 5 {
+                g.df_feat(s.h[cur], false, self.feat, 0, t)?;
+            }
             run(l, l, &mut blocks, None, (l == 0).then_some(s.b0), &mut cur)?;
         }
         d.copy(s.pre_h, s.h[cur], bytes)?;
@@ -1006,6 +1097,9 @@ impl Model {
                     12 => Some(s.b12[par]),
                     _ => None,
                 };
+                if feat && ((pass == 1 && l == 11) || (pass == 2 && l == 17)) {
+                    g.df_feat(s.h[cur], false, self.feat, pass, t)?;
+                }
                 run(l, cache, &mut bl, msgs, slot, &mut cur)?;
             }
             d.copy(s.pass_h[par], s.h[cur], bytes)?;
@@ -1019,19 +1113,34 @@ impl Model {
             Rows::Seq(_) => (t - 1, 1),
             Rows::Batch => (0, t),
             Rows::Multi(n) => (t - n, n),
+            Rows::Verify(_) => (0, t),
         };
+        if feat && n_out < t {
+            // the final-norm output of every row (the logits' rows have it below)
+            let mut all: Vec<Ptr> = blocks.clone();
+            all.push(s.h[cur]);
+            g.mix(&all, self.q_final, 1, s.fin, t, self.norm, false)?;
+            g.df_feat(s.fin, true, self.feat, 3, t)?;
+        }
         let first = |p: Ptr| p + (skip * H * 2) as u64;
         let mut stack: Vec<Ptr> = blocks.iter().map(|&b| first(b)).collect();
         stack.push(first(s.h[cur]));
         g.mix(&stack, self.q_final, 1, s.xn, n_out, self.norm, false)?;
-        let hd = &self.head;
-        if n_out >= FEW_MIN && (hd.group == 16 || hd.group == 32) {
-            let seg = Seg { codes: hd.codes, scale: hd.scale, x: s.xn, y: s.logits, n: hd.n };
-            g.q4_few(seg, hd.k, hd.group, 2, C.logit_cap, n_out, s.hh)?;
-        } else {
-            g.q4mv(s.xn, H, hd.codes, hd.scale, hd.n, hd.k, hd.group, s.logits, hd.n, 2, C.logit_cap, n_out)?;
+        if feat && n_out == t {
+            g.df_feat(s.xn, true, self.feat, 3, t)?;
         }
-        Ok(())
+        self.head_rows(s.xn, n_out, 2, C.logit_cap)
+    }
+
+    /// The LM head on rows of x into s.logits (mode 2: softcapped at cap).
+    fn head_rows(&self, x: Ptr, rows: usize, mode: i32, cap: f32) -> crate::Result<()> {
+        let (g, s, hd) = (&*self.ops, &self.s, &self.head);
+        if rows >= FEW_MIN && (hd.group == 16 || hd.group == 32) {
+            let seg = Seg { codes: hd.codes, scale: hd.scale, x, y: s.logits, n: hd.n };
+            g.q4_few(seg, hd.k, hd.group, mode, cap, rows, s.hh)
+        } else {
+            g.q4mv(x, H, hd.codes, hd.scale, hd.n, hd.k, hd.group, s.logits, hd.n, mode, cap, rows)
+        }
     }
 
     /// LOKAL_ROUTE_STATS (writing several replies, no graphs): per layer pass, the distinct P and other experts
@@ -1060,8 +1169,95 @@ impl Model {
         Ok(())
     }
 
+    /// The draft pass of nb blocks (inputs written): candidates (the target's head, no softcap, top 16 per row) and
+    /// the selector's scores.
+    fn draft_pass(&self, nb: usize) -> crate::Result<()> {
+        let (d, g, s) = (self.draft.as_ref().unwrap(), &*self.ops, &self.s);
+        let t = nb * BLOCK;
+        g.embed(d.ids, self.embed_codes, self.embed_scale, self.embed_norm, d.eh, t)?;
+        g.widen(d.eh, d.x, t * H)?;
+        d.forward(g, nb)?;
+        self.head_rows(d.hout, t, 0, 0.0)?;
+        g.df_top16(s.logits, self.vocab, self.vocab, d.cand, d.vals, d.tpart, t)?;
+        d.select(g, nb)
+    }
+
+    /// Runs f as a recorded graph (key: kind, count), recording it on first use: one plain run first (buffers grow
+    /// outside the recording), with the short-convolution states put back after it when `states` (f advances them;
+    /// the replay must start from the same states).
+    fn graphed(&mut self, key: (u8, usize), states: bool, f: impl Fn(&Self) -> crate::Result<()>) -> crate::Result<()> {
+        if std::env::var_os("LOKAL_NO_GRAPH").is_some() || std::env::var_os("LOKAL_PROFILE").is_some()
+            || std::env::var_os("LOKAL_ROUTE_STATS").is_some() {
+            return f(self);
+        }
+        if let Some(&gid) = self.sgraphs.get(&key) {
+            return self.dev.replay(gid);
+        }
+        let saved = if states { Some(self.conv_states(None)?) } else { None };
+        f(self)?;
+        if let Some(b) = saved {
+            self.conv_states(Some(b))?;
+            self.dev.free(b)?;
+        }
+        self.dev.begin_record()?;
+        let r = f(self);
+        let gid = self.dev.end_record()?;
+        r?;
+        self.sgraphs.insert(key, gid);
+        self.dev.replay(gid)
+    }
+
+    /// Copies every slot's short-convolution states to a new buffer (None; returns it) or back from one (Some).
+    fn conv_states(&self, from: Option<Ptr>) -> crate::Result<Ptr> {
+        let per = [KV_STATE, KV_STATE, H_STATE, H_STATE].map(|n| n * 4 * self.slots);
+        let buf = match from {
+            Some(b) => b,
+            None => self.dev.alloc(self.caches.len() * per.iter().sum::<usize>())?,
+        };
+        let mut o = buf;
+        for c in &self.caches {
+            for (p, n) in [c.ck, c.cv, c.ca, c.cm].into_iter().zip(per) {
+                if from.is_some() { self.dev.copy(p, o, n)? } else { self.dev.copy(o, p, n)? }
+                o += n as u64;
+            }
+        }
+        Ok(buf)
+    }
+
+    /// One token per conversation (Model::step), recorded as a graph per count.
+    fn step_in(&mut self, rows: &[(usize, u32, usize)]) -> crate::Result<()> {
+        let n = rows.len();
+        assert!(n >= 1 && n <= self.slots);
+        if let Some(r) = rows.iter().find(|r| r.2 + 1 > self.max_ctx) {
+            return Err(format!("context full: {} tokens", r.2).into());
+        }
+        for r in rows {
+            self.ensure(r.0, r.2 + 1)?;
+        }
+        self.write_ints(self.s.ids, &rows.iter().map(|r| r.1 as usize).collect::<Vec<_>>())?;
+        self.write_ints(self.s.slotb, &rows.iter().map(|r| r.0).collect::<Vec<_>>())?;
+        self.write_ints(self.s.posb, &rows.iter().map(|r| r.2).collect::<Vec<_>>())?;
+        // a long conversation among them: far keys split over blocks (its own graphs)
+        let long = far_on() && rows.iter().any(|r| r.2 >= FAR_MIN);
+        self.far.set(long as usize);
+        let r = if std::env::var_os("LOKAL_NO_GRAPH").is_some() || std::env::var_os("LOKAL_PROFILE").is_some()
+            || std::env::var_os("LOKAL_ROUTE_STATS").is_some() {
+            self.forward_t(n, Rows::Batch, &[])
+        } else {
+            // recorded once per count (graphed: a plain run first, then the states it advanced are put back)
+            self.graphed((if long { 3 } else { 0 }, n), true, |m| m.forward_t(n, Rows::Batch, &[]))
+        };
+        self.far.set(0);
+        r
+    }
+
     fn write_ints(&self, dst: Ptr, v: &[usize]) -> crate::Result<()> {
         let b: Vec<u8> = v.iter().flat_map(|&i| (i as i32).to_ne_bytes()).collect();
+        self.dev.write(dst, &b)
+    }
+
+    fn write_floats(&self, dst: Ptr, v: &[f32]) -> crate::Result<()> {
+        let b: Vec<u8> = v.iter().flat_map(|x| x.to_ne_bytes()).collect();
         self.dev.write(dst, &b)
     }
 }
@@ -1122,6 +1318,17 @@ impl crate::models::Model for Model {
                 }
             }
             self.forward_t(ch.len(), Rows::Seq(slot), &inject)?;
+            if let Some(d) = &self.draft {
+                // the drafter's keys of this chunk's rows within its look-back from the prompt's end
+                let (end, p0) = (pos + ids.len(), pos + c0);
+                let r0 = end.saturating_sub(super::draft::RING).saturating_sub(p0).min(ch.len());
+                if r0 < ch.len() {
+                    let n = ch.len() - r0;
+                    self.write_ints(d.cslot, &vec![slot; n])?;
+                    self.write_ints(d.cpos, &(p0 + r0..p0 + ch.len()).collect::<Vec<_>>())?;
+                    d.ctx(&*self.ops, self.feat + (r0 * FEAT * 2) as u64, n, d.cslot, d.cpos)?;
+                }
+            }
             if long {
                 // and the window after it back into the slot's rings
                 let (a, b) = ((pos + c1).saturating_sub(WIN), pos + c1);
@@ -1142,36 +1349,295 @@ impl crate::models::Model for Model {
     /// One token for each of several conversations: (slot, token, position); logits in rows 0.. in that order.
     /// Each number of conversations is recorded once as a graph, then replayed.
     fn step(&mut self, rows: &[(usize, u32, usize)]) -> crate::Result<()> {
-        let n = rows.len();
-        assert!(n >= 1 && n <= self.slots);
-        if let Some(r) = rows.iter().find(|r| r.2 + 1 > self.max_ctx) {
-            return Err(format!("context full: {} tokens", r.2).into());
+        self.step_in(rows)?;
+        if let Some(d) = &self.draft {
+            d.ctx(&*self.ops, self.feat, rows.len(), self.s.slotb, self.s.posb)?;
         }
-        for r in rows {
-            self.ensure(r.0, r.2 + 1)?;
+        Ok(())
+    }
+
+    fn spec_block(&self) -> usize { if self.draft.is_some() { BLOCK } else { 0 } }
+
+    fn spec_stats(&self) -> (usize, usize) { self.spec_n.get() }
+
+    fn spec_step(&mut self, seqs: &[crate::models::SpecIn]) -> crate::Result<Vec<Vec<u32>>> {
+        let nb = seqs.len();
+        let t = nb * BLOCK;
+        let tmax = self.draft.as_ref().ok_or("no drafter loaded")?.tmax;
+        if nb == 0 || t > tmax {
+            return Err(format!("spec_step: {nb} conversations").into());
         }
-        self.write_ints(self.s.ids, &rows.iter().map(|r| r.1 as usize).collect::<Vec<_>>())?;
-        self.write_ints(self.s.slotb, &rows.iter().map(|r| r.0).collect::<Vec<_>>())?;
-        self.write_ints(self.s.posb, &rows.iter().map(|r| r.2).collect::<Vec<_>>())?;
-        if std::env::var_os("LOKAL_NO_GRAPH").is_some() || std::env::var_os("LOKAL_PROFILE").is_some()
-            || std::env::var_os("LOKAL_ROUTE_STATS").is_some() {
-            return self.forward_t(n, Rows::Batch, &[]);
+        if let Some(q) = seqs.iter().find(|q| q.pos + BLOCK + 1 > self.max_ctx) {
+            return Err(format!("context full: {} tokens", q.pos).into());
         }
-        match self.graphs.get(&n) {
-            Some(&gid) => self.dev.replay(gid),
-            None => {
-                // One plain run first: buffers the kernels grow on first use (staging, bf16 copies, Humming weights)
-                // are made outside the recording, where allocating and syncing are not allowed. Same inputs, so
-                // the cache rows it writes are the ones the replay writes again.
-                self.forward_t(n, Rows::Batch, &[])?;
-                self.dev.begin_record()?;
-                let r = self.forward_t(n, Rows::Batch, &[]);
-                let gid = self.dev.end_record()?;
-                r?;
-                self.graphs.insert(n, gid);
-                self.dev.replay(gid)
+        for q in seqs {
+            self.ensure(q.slot, q.pos + BLOCK)?;
+        }
+        let d = self.draft.as_ref().unwrap();
+        let vocab = self.vocab;
+        // LOKAL_SPEC_TIME: wall time of the step's parts (each ends at a device sync), summed and printed every 100 steps
+        let timing = std::env::var_os("LOKAL_SPEC_TIME").is_some();
+        let mut tl: Vec<(&str, std::time::Instant)> = vec![("start", std::time::Instant::now())];
+        let mut mark = |name: &'static str, dev: &dyn Device| {
+            if timing {
+                let _ = dev.sync();
+                tl.push((name, std::time::Instant::now()));
+            }
+        };
+        let dev = self.dev.clone();
+        let ints = |p: Ptr, n: usize| -> crate::Result<Vec<i32>> {
+            let mut b = vec![0u8; n * 4];
+            dev.read(p, &mut b)?;
+            Ok(b.chunks_exact(4).map(|c| i32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        let floats = |p: Ptr, n: usize| -> crate::Result<Vec<f32>> {
+            let mut b = vec![0u8; n * 4];
+            dev.read(p, &mut b)?;
+            Ok(b.chunks_exact(4).map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        // 1. draft: [anchor, mask x 7] per conversation at its next positions
+        let mut ids = Vec::with_capacity(t);
+        let mut pos = Vec::with_capacity(t);
+        for q in seqs {
+            for j in 0..BLOCK {
+                ids.push(if j == 0 { q.anchor as usize } else { MASK as usize });
+                pos.push(q.pos + j);
             }
         }
+        self.write_ints(d.ids, &ids)?;
+        self.write_ints(d.pos, &pos)?;
+        self.write_ints(d.bslot, &seqs.iter().map(|q| q.slot).collect::<Vec<_>>())?;
+        self.write_ints(d.bpos, &seqs.iter().map(|q| q.pos).collect::<Vec<_>>())?;
+        self.write_ints(d.anchor, &seqs.iter().map(|q| q.anchor as usize).collect::<Vec<_>>())?;
+        mark("inputs", &*dev);
+        self.graphed((2, nb), false, |m| m.draft_pass(nb))?;
+        mark("draft", &*dev);
+        let d = self.draft.as_ref().unwrap();
+        let s = &self.s;
+        let cand = ints(d.cand, t * TOP)?;
+        let sc = floats(d.s, nb * 7 * TOP * TOP)?;
+        mark("read", &*dev);
+        // 2. one path per conversation through the candidates (inverse CDF at its temperature, or argmax)
+        let mut drafts = vec![[0u32; 7]; nb];
+        let mut qrows = vec![[[0f32; TOP]; 7]; nb];
+        let mut picks = vec![[0usize; 7]; nb];
+        for (bi, q) in seqs.iter().enumerate() {
+            let mut prev = 0;
+            for e in 0..7 {
+                let row = &sc[((bi * 7 + e) * TOP + prev) * TOP..][..TOP];
+                let mut qv = [0f32; TOP];
+                let idx = if q.temp <= 0.0 {
+                    let mut k = 0;
+                    for c in 1..TOP {
+                        if row[c] > row[k] {
+                            k = c;
+                        }
+                    }
+                    qv[k] = 1.0;
+                    k
+                } else {
+                    let tt = q.temp.max(1e-5);
+                    let m = row.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b / tt));
+                    let mut sum = 0f32;
+                    for c in 0..TOP {
+                        qv[c] = (row[c] / tt - m).exp();
+                        sum += qv[c];
+                    }
+                    let mut cum = 0f32;
+                    let mut k = 0;
+                    for c in 0..TOP {
+                        qv[c] /= sum;
+                        cum += qv[c];
+                        if q.u[e] >= cum {
+                            k += 1;
+                        }
+                    }
+                    k.min(TOP - 1)
+                };
+                drafts[bi][e] = cand[(bi * BLOCK + 1 + e) * TOP + idx] as u32;
+                qrows[bi][e] = qv;
+                picks[bi][e] = idx;
+                prev = idx;
+            }
+        }
+        // 3. the target on [anchor, d1..d7] of every conversation: logits and features of every row
+        let mut rows: Vec<(usize, u32, usize)> = Vec::with_capacity(t);
+        for (bi, q) in seqs.iter().enumerate() {
+            rows.push((q.slot, q.anchor, q.pos));
+            for e in 0..7 {
+                rows.push((q.slot, drafts[bi][e], q.pos + 1 + e));
+            }
+        }
+        self.write_ints(s.ids, &rows.iter().map(|r| r.1 as usize).collect::<Vec<_>>())?;
+        self.write_ints(s.slotb, &rows.iter().map(|r| r.0).collect::<Vec<_>>())?;
+        self.write_ints(s.posb, &rows.iter().map(|r| r.2).collect::<Vec<_>>())?;
+        let mut sv: Vec<usize> = (0..=nb).map(|b| b * BLOCK).collect();
+        sv.extend(0..t);
+        self.write_ints(s.seg, &sv)?;
+        let long = far_on() && seqs.iter().any(|q| q.pos >= FAR_MIN);
+        self.far.set(if long { BLOCK } else { 0 });
+        let r = self.graphed((if long { 4 } else { 1 }, nb), true, |m| {
+            m.ops.dense_views(false);
+            let r = m.forward_t(t, Rows::Verify(nb), &[]);
+            m.ops.dense_views(true);
+            r
+        });
+        self.far.set(0);
+        r?;
+        mark("verify", &*dev);
+        let d = self.draft.as_ref().unwrap();
+        let (g, s) = (&*self.ops, &self.s);
+        // 4. acceptance: exact match (greedy) or chain rejection sampling against the target's softmax at T
+        let am = if seqs.iter().any(|q| q.temp <= 0.0) { self.argmax(t)? } else { Vec::new() };
+        let sampled = seqs.iter().any(|q| q.temp > 0.0);
+        if sampled {
+            // one launch: max and sum exp at each row's temperature
+            let temps: Vec<f32> = seqs.iter().flat_map(|q| [q.temp; BLOCK]).collect();
+            self.write_floats(d.temps, &temps)?;
+            g.df_lse(s.logits, vocab, vocab, d.temps, d.lse, t)?;
+        }
+        let mut pairs: Vec<usize> = Vec::new();
+        let mut at = vec![0usize; nb];
+        for (bi, q) in seqs.iter().enumerate() {
+            at[bi] = pairs.len() / 2;
+            if q.temp <= 0.0 {
+                continue;
+            }
+            for i in 0..7 {
+                let row = bi * BLOCK + i;
+                pairs.extend([row, drafts[bi][i] as usize]);
+                for c in 0..TOP {
+                    pairs.extend([row, cand[(row + 1) * TOP + c] as usize]);
+                }
+            }
+        }
+        let (lse, gv) = if pairs.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            self.write_ints(d.gidx, &pairs)?;
+            g.df_gather(s.logits, vocab, d.gidx, d.gval, pairs.len() / 2)?;
+            (floats(d.lse, 2 * t)?, floats(d.gval, pairs.len() / 2)?)
+        };
+        // bonus tokens that need a pass over the whole row are sampled together after the loop:
+        // (conversation, [row, nex, ids x TOP], [max, T, threshold])
+        let mut later: Vec<usize> = Vec::new();
+        let mut sex: Vec<usize> = Vec::new();
+        let mut spar: Vec<f32> = Vec::new();
+        let mut out = Vec::with_capacity(nb);
+        let mut keep = Vec::with_capacity(nb);
+        for (bi, q) in seqs.iter().enumerate() {
+            let (n, bonus) = if q.temp <= 0.0 {
+                let tp = &am[bi * BLOCK..(bi + 1) * BLOCK];
+                let mut n = 0;
+                while n < 7 && drafts[bi][n] == tp[n] {
+                    n += 1;
+                }
+                (n, tp[n])
+            } else {
+                let tt = q.temp;
+                let p = |row: usize, z: f32| ((z - lse[2 * (bi * BLOCK + row)]) / tt).exp() / lse[2 * (bi * BLOCK + row) + 1];
+                let gz = |row: usize, k: usize| gv[at[bi] + row * (TOP + 1) + k];
+                let mut n = 0;
+                while n < 7 {
+                    let (pp, qq) = (p(n, gz(n, 0)), qrows[bi][n][picks[bi][n]]);
+                    if qq > 0.0 && q.u[7 + n] * qq < pp {
+                        n += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let row = bi * BLOCK + n;
+                let (mx, sum) = (lse[2 * row], lse[2 * row + 1]);
+                let mut whole = |nex: usize, thr: f32| {
+                    later.push(bi);
+                    sex.extend([row, nex]);
+                    sex.extend((0..TOP).map(|c| if c < nex { cand[(row + 1) * TOP + c] as usize } else { 0 }));
+                    spar.extend([mx, tt, thr]);
+                    0u32
+                };
+                let bonus = if n == 7 {
+                    whole(0, q.u[14] * sum)
+                } else {
+                    // the residual max(0, p - q): over the 16 candidates from the gathered logits, else p elsewhere
+                    let mut r = [0f32; TOP];
+                    let (mut rc, mut pc) = (0f32, 0f32);
+                    for c in 0..TOP {
+                        let pv = p(n, gz(n, 1 + c));
+                        pc += pv;
+                        r[c] = (pv - qrows[bi][n][c]).max(0.0);
+                        rc += r[c];
+                    }
+                    let rest = (1.0 - pc).max(0.0);
+                    let u = q.u[14] * (rc + rest);
+                    if u < rc {
+                        let mut cum = 0f32;
+                        let mut k = TOP - 1;
+                        for c in 0..TOP {
+                            cum += r[c];
+                            if u < cum {
+                                k = c;
+                                break;
+                            }
+                        }
+                        cand[(row + 1) * TOP + k] as u32
+                    } else {
+                        whole(TOP, (u - rc) * sum)
+                    }
+                };
+                (n, bonus)
+            };
+            let mut toks: Vec<u32> = drafts[bi][..n].to_vec();
+            toks.push(bonus);
+            out.push(toks);
+            keep.push(n + 1);
+        }
+        if !later.is_empty() {
+            self.write_ints(d.ex, &sex)?;
+            self.write_floats(d.spar, &spar)?;
+            g.df_sample(s.logits, vocab, vocab, d.ex, d.spar, d.tok, later.len())?;
+            for (k, tok) in ints(d.tok, later.len())?.into_iter().enumerate() {
+                *out[later[k]].last_mut().unwrap() = tok as u32;
+            }
+        }
+        mark("accept", &*dev);
+        // 5. keep the accepted rows: short-convolution states, and the drafter's keys of those rows
+        self.write_ints(d.anchor, &keep)?; // (the anchors are read; the buffer holds the kept rows now)
+        g.conv_commit(self.ctab, self.ntab, d.bslot, d.anchor, nb)?;
+        let mut idx = Vec::new();
+        let mut cs = Vec::new();
+        let mut cp = Vec::new();
+        for (bi, q) in seqs.iter().enumerate() {
+            for j in 0..keep[bi] {
+                idx.push(bi * BLOCK + j);
+                cs.push(q.slot);
+                cp.push(q.pos + j);
+            }
+        }
+        self.write_ints(d.cidx, &idx)?;
+        self.write_ints(d.cslot, &cs)?;
+        self.write_ints(d.cpos, &cp)?;
+        g.df_rows(self.feat, FEAT, d.cidx, d.featc, idx.len())?;
+        d.ctx(g, d.featc, idx.len(), d.cslot, d.cpos)?;
+        mark("commit", &*dev);
+        if timing {
+            static ACC: std::sync::Mutex<Vec<(String, f64)>> = std::sync::Mutex::new(Vec::new());
+            let mut acc = ACC.lock().unwrap();
+            for w in tl.windows(2) {
+                let ms = (w[1].1 - w[0].1).as_secs_f64() * 1e3;
+                match acc.iter_mut().find(|e| e.0 == w[1].0) {
+                    Some(e) => e.1 += ms,
+                    None => acc.push((w[1].0.to_string(), ms)),
+                }
+            }
+            if (self.spec_n.get().0 + 1) % 100 == 0 {
+                let line: Vec<String> = acc.iter().map(|(k, v)| format!("{k} {:.2}", v / 100.0)).collect();
+                eprintln!("spec step ms: {}", line.join(" | "));
+                acc.clear();
+            }
+        }
+        let (a, b) = self.spec_n.get();
+        self.spec_n.set((a + nb, b + idx.len()));
+        Ok(out)
     }
 
     fn max_rows(&self) -> usize {
@@ -1232,7 +1698,11 @@ impl crate::models::Model for Model {
         self.ops.dense_views(false);
         let r = self.forward_t(n, Rows::Multi(n_out), &[]);
         self.ops.dense_views(true);
-        r
+        r?;
+        if let Some(d) = &self.draft {
+            d.ctx(&*self.ops, self.feat, n, self.s.slotb, self.s.posb)?;
+        }
+        Ok(())
     }
 
     fn logits(&self, row: usize) -> crate::Result<Vec<f32>> {

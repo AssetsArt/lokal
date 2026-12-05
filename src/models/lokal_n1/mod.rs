@@ -3,6 +3,7 @@
 //! platform (nvidia/).
 
 mod config;
+mod draft;
 mod model;
 mod nvidia;
 mod ops;
@@ -22,5 +23,5 @@ pub const ARCH: Arch = Arch {
 };
 
 fn load(dir: &Path, gpu: &Gpu, o: &Options) -> crate::Result<Box<dyn Model>> {
-    Ok(Box::new(model::Model::load(dir, gpu, o.ctx, o.chunk, o.slots, o.kv_bits)?))
+    Ok(Box::new(model::Model::load(dir, gpu, o.ctx, o.chunk, o.slots, o.kv_bits, o.draft.as_deref())?))
 }

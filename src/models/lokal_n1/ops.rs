@@ -171,15 +171,48 @@ pub trait Ops: Send + Sync {
     // rows (a prompt read along with the replies); seg (device ints) holds nseg + 1 offsets into the row list that
     // follows them, one segment per conversation with its rows in position order (the convolutions walk them).
     #[allow(clippy::too_many_arguments)]
-    fn attn_prep_b(&self, a: &AttnPrep, slots: Ptr, posb: Ptr, kvs: usize, sts: usize, rows: usize, seg: Ptr, nseg: usize)
-                   -> crate::Result<()>;
+    /// hist != 0 (speculative verify): each segment's convolution history for conv_commit, k at hist, v at
+    /// hist + hstride floats (kernels.cu attn_prep_b).
+    fn attn_prep_b(&self, a: &AttnPrep, slots: Ptr, posb: Ptr, kvs: usize, sts: usize, rows: usize, seg: Ptr, nseg: usize,
+                   hist: Ptr, hstride: usize) -> crate::Result<()>;
+    /// far > 0 (long conversations): a full-attention layer's keys more than 1023 behind the rows are read by
+    /// blocks split over them, the rows in groups of `far` of one conversation at consecutive positions.
     fn attend_b(&self, q: Ptr, r: Ptr, proj: Ptr, hq: Ptr, sink_w: Ptr, gatev: Ptr, kc: Ptr, vc: Ptr, slots: Ptr,
-                posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, rows: usize, kvb: usize)
-                -> crate::Result<()>;
+                posb: Ptr, kvs: usize, ring: usize, sliding: bool, out: Ptr, outh: Ptr, rows: usize, kvb: usize,
+                far: usize) -> crate::Result<()>;
     /// sconv with static taps, one step per row.
     #[allow(clippy::too_many_arguments)]
     fn sconv_b(&self, x: Ptr, w: Ptr, state: Ptr, slots: Ptr, sts: usize, out: Ptr, rows: usize, c: usize, round: bool,
-               add: Ptr, wt: Ptr, fmt: u32, seg: Ptr, nseg: usize) -> crate::Result<()>;
+               add: Ptr, wt: Ptr, fmt: u32, seg: Ptr, nseg: usize, hist: Ptr) -> crate::Result<()>;
+    /// After a speculative verify: each convolution's state after the rows its conversation keeps (kernels.cu
+    /// conv_commit; tab: ntab entries of (history, state, C, state stride)).
+    fn conv_commit(&self, tab: Ptr, ntab: usize, slots: Ptr, keep: Ptr, nseg: usize) -> crate::Result<()>;
+
+    // The DFlash2 draft (draft.rs): f32 buffers holding bf16 values.
+    /// y [t, n] = bf16(x [t, k] . w [n, k]^T), w bf16; x bf16 when `xbf`; ldx / ldy row strides.
+    /// part: scratch of nvidia::DF_PART floats for split-K partial sums (0: no split).
+    fn df_mm(&self, x: Ptr, xbf: bool, ldx: usize, w: Ptr, n: usize, k: usize, y: Ptr, ldy: usize, t: usize, part: Ptr)
+             -> crate::Result<()>;
+    /// s = x (+ res when `add`); res = bf16(s); out = bf16(rms(s) * w); rows of H.
+    fn df_rms(&self, x: Ptr, res: Ptr, w: Ptr, out: Ptr, t: usize, add: bool) -> crate::Result<()>;
+    fn df_conv(&self, x: Ptr, coef: Ptr, side: usize, base: Ptr, out: Ptr, t: usize) -> crate::Result<()>;
+    /// q may be 0 (keys only).
+    fn df_qk(&self, q: Ptr, k: Ptr, qn: Ptr, kn: Ptr, pos: Ptr, t: usize) -> crate::Result<()>;
+    fn df_kv_put(&self, k: Ptr, v: Ptr, rk: Ptr, rv: Ptr, slots: Ptr, pos: Ptr, layer: usize, ring: usize, t: usize)
+                 -> crate::Result<()>;
+    fn df_attend(&self, q: Ptr, kb: Ptr, vb: Ptr, rk: Ptr, rv: Ptr, bslot: Ptr, bpos: Ptr, layer: usize, ring: usize,
+                 out: Ptr, blocks: usize) -> crate::Result<()>;
+    fn df_swiglu(&self, g: Ptr, u: Ptr, out: Ptr, n: usize) -> crate::Result<()>;
+    /// part: scratch of rows * 32 * 16 * 2 values.
+    fn df_top16(&self, z: Ptr, ld: usize, v: usize, ids: Ptr, vals: Ptr, part: Ptr, rows: usize) -> crate::Result<()>;
+    fn df_sel(&self, z: Ptr, cand: Ptr, vals: Ptr, anchor: Ptr, pcb: Ptr, scb: Ptr, s: Ptr, blocks: usize) -> crate::Result<()>;
+    fn df_lse(&self, z: Ptr, ld: usize, v: usize, temps: Ptr, out: Ptr, rows: usize) -> crate::Result<()>;
+    fn df_gather(&self, z: Ptr, ld: usize, idx: Ptr, out: Ptr, n: usize) -> crate::Result<()>;
+    /// n samples, one block each: ex holds [row, nex, ids x 16] ints and par [max, T, threshold] per sample
+    fn df_sample(&self, z: Ptr, ld: usize, v: usize, ex: Ptr, par: Ptr, out: Ptr, n: usize) -> crate::Result<()>;
+    /// dst [t, 4 H] bf16, column block `which` = src [t, H] (f32 when `f32src`, else bf16).
+    fn df_feat(&self, src: Ptr, f32src: bool, dst: Ptr, which: usize, t: usize) -> crate::Result<()>;
+    fn df_rows(&self, src: Ptr, w: usize, idx: Ptr, dst: Ptr, n: usize) -> crate::Result<()>;
 
     // The image encoder (vision.rs): t rows of one image (a CLS row, then its 20x20-pixel patches), f32 buffers
     // holding bf16 values; width 1024, 16 heads of 64. Its matrices run on q4mv (4-bit) and bmv (bf16).

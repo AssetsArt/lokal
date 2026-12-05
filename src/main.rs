@@ -34,6 +34,7 @@ Usage:
 Options:
   -m, --model REPO|DIR   Hugging Face repo or local folder (required)
       --ctx N            context length in tokens [32768]
+      --draft REPO|DIR   a DFlash2 drafter for speculative decoding (e.g. incoai/Inkling-2-Mini-DFlash2)
       --kv-bits N        bits per cached key/value of the full-attention layers: 16, 8 or 4 [16]
                          (4: about 1/4 of the memory per token, e.g. --ctx 1048576 in ~8 GB)
       --effort X         thinking effort: 0-0.99 or none|low|medium|high|max [0.7] (serve: for requests without reasoning_effort)
@@ -56,6 +57,7 @@ Options:
 struct Args {
     cmd: String,
     model: String,
+    draft: Option<String>,
     ctx: usize,
     kv_bits: usize,
     chunk: usize,
@@ -79,6 +81,7 @@ fn args() -> Result<Args> {
     let mut a = Args {
         cmd: String::new(),
         model: String::new(),
+        draft: None,
         ctx: 32768,
         kv_bits: 16,
         chunk: 4096, // prompt tokens per step: 4096 reads 4K-8K prompts 4-6% faster than 1024 on an L4 (fuller expert tiles); about 2.4 GB of scratch
@@ -110,6 +113,7 @@ fn args() -> Result<Args> {
                 std::process::exit(0);
             }
             "-m" | "--model" => a.model = v()?,
+            "--draft" => a.draft = Some(v()?),
             "--ctx" => a.ctx = v()?.parse()?,
             "--kv-bits" => a.kv_bits = v()?.parse()?,
             "--chunk" => a.chunk = v()?.parse()?,
@@ -155,7 +159,8 @@ fn load(a: &Args) -> Result<(Engine, chat::Template)> {
         "check" => a.parallel.max(4),
         _ => a.parallel.max(1),
     };
-    let e = Engine::load(&dir, a.ctx, a.chunk, slots, a.kv_bits)?;
+    let draft = a.draft.as_deref().map(hub::resolve).transpose()?;
+    let e = Engine::load(&dir, a.ctx, a.chunk, slots, a.kv_bits, draft)?;
     let tpl = chat::Template::load(&dir, e.format)?;
     let (free, total) = e.model.device().free_memory();
     eprintln!(
@@ -176,16 +181,20 @@ const YEL: &str = "\x1b[33m";
 const CYA: &str = "\x1b[36m";
 const RST: &str = "\x1b[0m";
 
-/// Terminal view of the reply: thinking dimmed, tool calls yellow.
+/// Terminal view of the reply: thinking dimmed, tool calls yellow. The view of a longer reply starts with the view
+/// of a shorter one (it is printed from where the last print ended), so a segment still being written has no
+/// closing escape yet: the caller ends the reply with RST.
 fn pretty(fmt: chat::Format, raw: &str) -> String {
     let mut s = String::new();
     for seg in fmt.segments(raw) {
+        let end = if seg.closed { "\n" } else { "" };
         match seg.kind {
-            chat::Kind::Thinking => s += &format!("{DIM}{}{RST}{}", visible(&seg.body), if seg.closed { "\n" } else { "" }),
-            chat::Kind::Text => s += &format!("{}{}", visible(&seg.body), if seg.closed { "\n" } else { "" }),
-            chat::Kind::Tool => s += &format!("{YEL}call {}{RST}{}", visible(&seg.body), if seg.closed { "\n" } else { "" }),
-            chat::Kind::Other => {}
+            chat::Kind::Thinking => s += &format!("{DIM}{}{}", visible(&seg.body), if seg.closed { RST } else { "" }),
+            chat::Kind::Text => s += &visible(&seg.body),
+            chat::Kind::Tool => s += &format!("{YEL}call {}{}", visible(&seg.body), if seg.closed { RST } else { "" }),
+            chat::Kind::Other => continue,
         }
+        s += end;
     }
     s
 }
@@ -340,6 +349,10 @@ fn run_once(a: Args) -> Result<()> {
         }
         true
     })?;
+    if !raw_mode {
+        print!("{RST}");
+        let _ = std::io::stdout().flush();
+    }
     eprintln!(
         "\n{DIM}[prompt {} tokens in {:.2}s ({:.0} tok/s) | {} tokens in {:.2}s ({:.1} tok/s)]{RST}",
         st.prompt_tokens,
@@ -349,6 +362,10 @@ fn run_once(a: Args) -> Result<()> {
         st.decode_s,
         st.completion_tokens as f64 / st.decode_s.max(1e-9)
     );
+    let (steps, kept) = e.model.spec_stats();
+    if steps > 0 {
+        eprintln!("{DIM}[draft: {steps} steps, {:.2} tokens each]{RST}", kept as f64 / steps as f64);
+    }
     Ok(())
 }
 

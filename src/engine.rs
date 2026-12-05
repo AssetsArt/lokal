@@ -6,10 +6,15 @@
 
 use crate::chat::Format;
 use crate::media::Picture;
-use crate::models::{Embeds, ImageTokens, Model, Options};
+use crate::models::{Embeds, ImageTokens, Model, Options, SpecIn};
 use rand::{Rng, SeedableRng};
 use std::time::Instant;
 use tokenizers::Tokenizer;
+
+/// Greedy steps with a drafter only while at most this many replies share a step (LOKAL_SPEC=N overrides, 0 = off)
+const SPEC_MAX_DEFAULT: usize = 16;
+/// ... and while every conversation holds fewer tokens than this (LOKAL_SPEC_CTX=N overrides)
+const SPEC_CTX_DEFAULT: usize = 28672;
 
 #[derive(Clone, Debug)]
 pub struct Params {
@@ -102,6 +107,8 @@ pub struct Seq {
     rng: rand::rngs::StdRng,
     /// the token sampled last, not yet taken
     next: u32,
+    /// tokens a speculative step wrote before `next` (already read by the model), not yet taken
+    queue: std::collections::VecDeque<u32>,
     pub out: Vec<u32>,
     /// the reply decoded so far (whole characters)
     pub text: String,
@@ -168,10 +175,12 @@ fn sample(z: &[f32], p: &Params, rng: &mut impl Rng) -> u32 {
 
 impl Engine {
     /// `slots`: conversations held at once (0 = as many as fit in GPU memory).
-    pub fn load(dir: &std::path::Path, max_ctx: usize, chunk: usize, slots: usize, kv_bits: usize) -> crate::Result<Self> {
+    /// `draft`: a DFlash2 drafter's folder (speculative decoding).
+    pub fn load(dir: &std::path::Path, max_ctx: usize, chunk: usize, slots: usize, kv_bits: usize,
+                draft: Option<std::path::PathBuf>) -> crate::Result<Self> {
         let arch = crate::models::arch(dir)?;
         let gpu = crate::backend::open()?;
-        let model = (arch.load)(dir, &gpu, &Options { ctx: max_ctx, chunk, slots, kv_bits })?;
+        let model = (arch.load)(dir, &gpu, &Options { ctx: max_ctx, chunk, slots, kv_bits, draft })?;
         let tok = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
         let slots = (0..model.slots()).map(|_| Slot::default()).collect();
         Ok(Self { model, format: arch.format, tok, image: arch.image, slots, clock: 0, rng: rand::rngs::StdRng::from_os_rng() })
@@ -329,7 +338,7 @@ impl Engine {
             if prompt.len() - cached <= join && images.iter().all(|im| im.at + im.tokens <= cached) {
                 self.slots[slot].ids = prompt[..cached].to_vec();
                 let stats = Stats { prompt_tokens: prompt.len(), cached_tokens: cached, ..Default::default() };
-                return Ok(Seq { slot, params, rng, next: 0, out: Vec::new(), text: String::new(), p0: 0, p1: 0,
+                return Ok(Seq { slot, params, rng, next: 0, queue: Default::default(), out: Vec::new(), text: String::new(), p0: 0, p1: 0,
                                 pending: prompt[cached..].to_vec(), fed: 0, stats, t0, started: t0 });
             }
             // a longer prompt: read it now
@@ -356,7 +365,7 @@ impl Engine {
             }
         };
         let stats = Stats { prompt_tokens, cached_tokens: cached, prefill_s: t0.elapsed().as_secs_f64(), ..Default::default() };
-        Ok(Seq { slot, params, rng, next, out: Vec::new(), text: String::new(), p0: 0, p1: 0, pending: Vec::new(), fed: 0,
+        Ok(Seq { slot, params, rng, next, queue: Default::default(), out: Vec::new(), text: String::new(), p0: 0, p1: 0, pending: Vec::new(), fed: 0,
                  stats, t0, started: Instant::now() })
     }
 
@@ -366,10 +375,24 @@ impl Engine {
         if !q.ready() {
             return (false, None);
         }
-        if q.next == self.model.eos() && !q.params.ignore_eos {
+        let mut grew = false;
+        while let Some(tok) = q.queue.pop_front() {
+            let (g, f) = self.take_one(q, tok);
+            grew |= g;
+            if f.is_some() {
+                q.queue.clear();
+                return (grew, f);
+            }
+        }
+        let (g, f) = self.take_one(q, q.next);
+        (grew || g, f)
+    }
+
+    fn take_one(&mut self, q: &mut Seq, tok: u32) -> (bool, Option<&'static str>) {
+        if tok == self.model.eos() && !q.params.ignore_eos {
             return (false, Some("stop"));
         }
-        q.out.push(q.next);
+        q.out.push(tok);
         // decode only the new tokens, after the last piece as context; an unfinished character waits
         let prev = self.decode(&q.out[q.p0..q.p1]);
         let cur = self.decode(&q.out[q.p0..]);
@@ -409,6 +432,29 @@ impl Engine {
     /// prompt gives its next prompt tokens: as many as the model takes in one step (`max_rows`, shared by the
     /// prompts in order), else one.
     pub fn step(&mut self, qs: &mut [&mut Seq]) -> crate::Result<()> {
+        // speculative steps when a drafter is loaded and every reply is writing with plain sampling; when all of
+        // them are greedy, only while at most LOKAL_SPEC replies share the step (0: never draft). Past that many
+        // greedy replies the target's batch is wide enough on its own: verifying 8 rows per reply costs more than
+        // the accepted tokens give back (G4 lb3 chat: +4% at 16, -4% at 24, -14% at 32). Sampled replies gain at
+        // every width measured (+31-39% at 12-32), so they draft whenever drafting is on.
+        // Also only while every conversation is shorter than LOKAL_SPEC_CTX tokens: a verify step attends 8 rows,
+        // so past that the longer attention eats the gain (G4 lb3, 1 reply: +22% at 12K, +10% at 24K, -8% at 36K).
+        static SPEC_MAX: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+        let (spec_max, spec_ctx) = *SPEC_MAX.get_or_init(|| {
+            let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+            (env("LOKAL_SPEC", SPEC_MAX_DEFAULT), env("LOKAL_SPEC_CTX", SPEC_CTX_DEFAULT))
+        });
+        let blk = self.model.spec_block();
+        let greedy = qs.iter().all(|q| q.params.temperature <= 0.0);
+        if blk > 0
+            && spec_max > 0
+            && (qs.len() <= spec_max || !greedy)
+            && qs.iter().all(|q| q.ready() && q.params.top_p >= 1.0 && q.params.top_k == 0
+                                 && self.slots[q.slot].ids.len() + blk + 1 < self.model.max_ctx()
+                                 && self.slots[q.slot].ids.len() < spec_ctx)
+        {
+            return self.spec_step(qs);
+        }
         let mut spare = self.model.max_rows().saturating_sub(qs.len());
         let each = self.model.max_rows_each().max(1);
         // rows: the prompts' earlier tokens first, then one row per reply (its logits row)
@@ -458,6 +504,30 @@ impl Engine {
                 let z = self.model.logits(row)?;
                 sample(&z, &q.params, &mut q.rng)
             };
+        }
+        Ok(())
+    }
+
+    fn spec_step(&mut self, qs: &mut [&mut Seq]) -> crate::Result<()> {
+        let ins: Vec<SpecIn> = qs
+            .iter_mut()
+            .map(|q| {
+                let mut u = [0f32; 15];
+                for x in u.iter_mut() {
+                    *x = q.rng.random::<f32>();
+                }
+                SpecIn { slot: q.slot, anchor: q.next, pos: self.slots[q.slot].ids.len(), temp: q.params.temperature, u }
+            })
+            .collect();
+        let busy: Vec<usize> = ins.iter().map(|i| i.slot).collect();
+        let outs = self.with_room(&busy, |e| e.model.spec_step(&ins))?;
+        for (q, toks) in qs.iter_mut().zip(outs) {
+            let n = toks.len() - 1;
+            let ids = &mut self.slots[q.slot].ids;
+            ids.push(q.next);
+            ids.extend_from_slice(&toks[..n]);
+            q.queue.extend(&toks[..n]);
+            q.next = toks[n];
         }
         Ok(())
     }

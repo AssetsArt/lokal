@@ -988,8 +988,10 @@ __device__ __forceinline__ void kv_conv_row(const AttnPrep& A, int isv, int h, i
     kv_put(cache + ((long)(pos % A.ring) * NKV + h) * kv_rb(kvb), o * f, d, kvb, hs, red);
     p[0] = p[1]; p[1] = p[2]; p[2] = xc;
 }
+// hist != 0 (speculative verify, seg != 0): per segment the 3 state rows before the step then each row's input,
+// rows [t * 11, t * 11 + 11) of NKV * HD values, k at hist, v at hist + hstride (conv_commit keeps the accepted state).
 extern "C" __global__ void attn_prep_b(AttnPrep A, const int* slots, const int* posb, long kvs, int sts,
-                                       const int* seg, int nseg, int T) { pdl_start();
+                                       const int* seg, int nseg, int T, float* hist, long hstride) { pdl_start();
     __shared__ float red[32];
     __shared__ float hs[HD];
     int b = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
@@ -1022,9 +1024,12 @@ extern "C" __global__ void attn_prep_b(AttnPrep A, const int* slots, const int* 
     float* st = (isv ? A.cv : A.ck) + sl * sts;
     u8* cache = (isv ? A.vc : A.kc) + sl * kvs;
     float p[3] = {st[c], st[C + c], st[2 * C + c]};
+    float* hr = hist ? hist + isv * hstride + (long)t * 11 * C : nullptr;
+    if (hr) { hr[c] = p[0]; hr[C + c] = p[1]; hr[2 * C + c] = p[2]; }
     for (int i = r0; i < r1; i++) {
         int row = rl ? rl[i] : i;
         kv_conv_row(A, isv, h, d, c, row, posb[row], p, red, hs, cache, kvb);
+        if (hr) hr[(long)(3 + i - r0) * C + c] = p[2];
     }
     st[c] = p[0]; st[C + c] = p[1]; st[2 * C + c] = p[2];
 }
@@ -1034,7 +1039,7 @@ extern "C" __global__ void attn_prep_b(AttnPrep A, const int* slots, const int* 
 // grid (ceil(C/128), nseg).
 extern "C" __global__ void sconv_b(const float* x, const bf16* w, float* state, const int* slots, int sts, void* out,
                                    int C, int out_mode, const void* add, const float* wt, int fmt,
-                                   const int* seg, int nseg) { pdl_start();
+                                   const int* seg, int nseg, float* hist) { pdl_start();
     int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (c >= C) return;
     int r0 = t, r1 = t + 1;
@@ -1045,6 +1050,8 @@ extern "C" __global__ void sconv_b(const float* x, const bf16* w, float* state, 
     }
     float* st = state + (long)slots[rl ? rl[r0] : t] * sts;
     float p0 = st[c], p1 = st[C + c], p2 = st[2 * C + c];
+    float* hr = hist ? hist + (long)t * 11 * C : nullptr;
+    if (hr) { hr[c] = p0; hr[C + c] = p1; hr[2 * C + c] = p2; }
     for (int i = r0; i < r1; i++) {
         int row = rl ? rl[i] : i;
         float xc;
@@ -1061,6 +1068,7 @@ extern "C" __global__ void sconv_b(const float* x, const bf16* w, float* state, 
         if (add) o = sv(add, !(fmt & 1), (long)row * C + c) + rbf(o);
         sv_put(out, fmt & 2, (long)row * C + c, out_mode ? rbf(o) : o);
         p0 = p1; p1 = p2; p2 = xc;
+        if (hr) hr[(long)(3 + i - r0) * C + c] = xc;
     }
     st[c] = p0; st[C + c] = p1; st[2 * C + c] = p2;
 }
@@ -1346,11 +1354,114 @@ extern "C" __global__ void attend(const float* q, const float* r, const bf16* pr
 // attend_b with the GQA_G query heads of one key/value head in one block: their keys and values are read once.
 // grid (NKV, rows), block 256. Same results as attend_one for each head.
 #define GQA_G (NH / NKV)
+
+// The far keys of full-attention rows, split over gridDim.z blocks (flash-decoding): rows come in groups of R of one
+// conversation (slots[g R], rows at posb[g R] + j), and keys [0, posb[g R] - REL] are more than REL - 1 behind every
+// row of the group: no position bias and visible to all of them, so a block reads each key once for the R rows.
+// Writes per split z, row t and query head h: the unnormalized output, its max and its sum at
+// part[((z * rows + t) * NH + h) * (HD + 2)] (rows = gridDim.y * R); attend_g adds them in.
+// grid (NKV, rows / R, splits), block 256 (8 warps: warp w takes row w % R and every (8 / R)-th 4-key chunk).
+extern "C" __global__ void __launch_bounds__(256) attend_far(const float* q, const u8* kc0, const u8* vc0, const int* slots,
+                                                             const int* posb, long kvs, int ring, int R, float* part,
+                                                             int kvb) { pdl_start();
+    const int G = GQA_G, DPL = HD / WARP, NW = 8, U = 4;
+    __shared__ float wm[NW][G], wd[NW][G];
+    __shared__ float wo[NW][G][HD];
+    int kvh = blockIdx.x, z = blockIdx.z, ns = gridDim.z, rows = gridDim.y * R;
+    int lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
+    int t0 = blockIdx.y * R, t = t0 + w % R, sub = w / R, nsub = NW / R;
+    int h0 = kvh * G;
+    long off = (long)slots[t0] * kvs;
+    const u8* kc = kc0 + off;
+    const u8* vc = vc0 + off;
+    const int rb = kv_rb(kvb);
+    int fe = posb[t0] - REL + 1;
+    int per = max(256, (fe + ns - 1) / ns);
+    int a = z * per, b = min(fe, a + per);
+    float qv[G][DPL];
+#pragma unroll
+    for (int g = 0; g < G; g++)
+#pragma unroll
+        for (int i = 0; i < DPL; i++) qv[g][i] = q[(long)t * NH * HD + (h0 + g) * HD + lane * DPL + i];
+    const float scale = rsqrtf((float)HD);
+    float m[G], den[G], acc[G][DPL];
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+        m[g] = -1e30f;
+        den[g] = 0.f;
+#pragma unroll
+        for (int i = 0; i < DPL; i++) acc[g][i] = 0.f;
+    }
+    for (int p0 = a + sub * U; p0 < b; p0 += nsub * U) {
+        float kv[U][4], vv[U][4];
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            int p = min(p0 + u, b - 1);
+            long row = ((long)(p % ring) * NKV + kvh) * rb;
+            kv_get4(kc + row, lane, kvb, kv[u]);
+            kv_get4(vc + row, lane, kvb, vv[u]);
+        }
+        float d[U][G];
+#pragma unroll
+        for (int u = 0; u < U; u++)
+#pragma unroll
+            for (int g = 0; g < G; g++) {
+                d[u][g] = 0.f;
+#pragma unroll
+                for (int i = 0; i < DPL; i++) d[u][g] += qv[g][i] * kv[u][i];
+            }
+#pragma unroll
+        for (int s = WARP / 2; s > 0; s >>= 1)
+#pragma unroll
+            for (int u = 0; u < U; u++)
+#pragma unroll
+                for (int g = 0; g < G; g++) d[u][g] += SHFL_XOR(d[u][g], s);
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            if (p0 + u >= b) break;
+#pragma unroll
+            for (int g = 0; g < G; g++) {
+                float x = d[u][g] * scale;
+                float nm = fmaxf(m[g], x);
+                float c = __expf(m[g] - nm), e = __expf(x - nm);
+                den[g] = den[g] * c + e;
+#pragma unroll
+                for (int i = 0; i < DPL; i++) acc[g][i] = acc[g][i] * c + e * vv[u][i];
+                m[g] = nm;
+            }
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+        if (lane == 0) { wm[w][g] = m[g]; wd[w][g] = den[g]; }
+#pragma unroll
+        for (int i = 0; i < DPL; i++) wo[w][g][lane * DPL + i] = acc[g][i];
+    }
+    __syncthreads();
+    // the warps of each row combined
+    for (int e = threadIdx.x; e < R * G * HD; e += blockDim.x) {
+        int j = e / (G * HD), g = (e / HD) % G, i = e % HD;
+        float M = -1e30f;
+        for (int s = 0; s < nsub; s++) M = fmaxf(M, wm[j + s * R][g]);
+        float D = 0.f, o = 0.f;
+        for (int s = 0; s < nsub; s++) {
+            float c = __expf(wm[j + s * R][g] - M);
+            D += wd[j + s * R][g] * c;
+            o += wo[j + s * R][g][i] * c;
+        }
+        float* pp = part + (((long)z * rows + t0 + j) * NH + h0 + g) * (HD + 2);
+        pp[i] = o;
+        if (i == 0) { pp[HD] = M; pp[HD + 1] = D; }
+    }
+}
+
+// far: the splits of attend_far (nfar of them; null: none), for full-attention rows in groups of R; the row then
+// reads only the keys from posb[first row of its group] - REL + 1 on.
 extern "C" __global__ void __launch_bounds__(256) attend_g(const float* q, const float* r, const bf16* proj,
                                                            const float* hq, const bf16* sink_w, const float* gatev,
                                                            const u8* kc0, const u8* vc0, const int* slots,
                                                            const int* posb, long kvs, int ring, int sliding, float* out,
-                                                           bf16* outh, int kvb) { pdl_start();
+                                                           bf16* outh, int kvb, const float* far, int R, int nfar) { pdl_start();
     const int G = GQA_G, DPL = HD / WARP, NW = 8;
     __shared__ float bias[G][REL];
     __shared__ float rs[G][DREL];
@@ -1374,6 +1485,7 @@ extern "C" __global__ void __launch_bounds__(256) attend_g(const float* q, const
     }
     __syncthreads();
     int lo = sliding ? max(0, pos - (WIN - 1)) : 0;
+    if (far && !sliding) lo = max(lo, posb[t - t % R] - REL + 1);
     int nd = min(REL, pos - lo + 1);
     for (int dist = threadIdx.x; dist < nd; dist += blockDim.x) {
         float b[G] = {};
@@ -1456,12 +1568,23 @@ extern "C" __global__ void __launch_bounds__(256) attend_g(const float* q, const
         int g = e / HD, i = e % HD, h = h0 + g;
         float M = sks[g];
         for (int j = 0; j < NW; j++) M = fmaxf(M, wm[j][g]);
+        const float* fp = far && !sliding ? far + ((long)t * NH + h) * (HD + 2) : nullptr;
+        const long fstride = (long)gridDim.y * NH * (HD + 2);
+        if (fp)
+            for (int s = 0; s < nfar; s++) M = fmaxf(M, fp[s * fstride + HD]);
         float D = __expf(sks[g] - M), o = 0.f;
         for (int j = 0; j < NW; j++) {
             float c = __expf(wm[j][g] - M);
             D += wd[j][g] * c;
             o += wo[j][g][i] * c;
         }
+        if (fp)
+            for (int s = 0; s < nfar; s++) {
+                const float* f = fp + s * fstride;
+                float c = __expf(f[HD] - M);
+                D += f[HD + 1] * c;
+                o += f[i] * c;
+            }
         long oi = (long)t * NH * HD + h * HD + i;
         float v = kvb < 16 ? o / D : rbf(rbf(o / D) * sigm(gatev[oi]));
         out[oi] = v;
@@ -6940,4 +7063,443 @@ extern "C" __global__ void hum_bf16(const float* x, bf16* y, long n) { pdl_start
     if (i >= n) return;
     float4 v = *(const float4*)(x + i);
     *(uint2*)(y + i) = make_uint2(pack2h(v.x, v.y), pack2h(v.z, v.w));
+}
+
+// ---------------------------------------------------------------------------
+// DFlash2 draft (draft.rs): 5 bidirectional layers over blocks of DB rows [anchor, mask x 7], reading the target's
+// features of earlier positions as keys / values. Activations f32 holding bf16 values where the reference rounds.
+#define DNH 32
+#define DNKV 8
+#define DHD 128
+#define DB 8
+#define DWIN 2047
+#define DRANK 256
+#define DTOP 16
+#define DLAYERS 5
+
+// y[t, n] = bf16(x[t] . w[n]) for T rows of x (f32, or bf16 when xbf; row stride ldx), w bf16 [N, K], K % 256 == 0.
+// grid (ceil(N / 16), ceil(T / 8), ks), block 256: warp w makes columns (blockIdx.x * 8 + w) * 2 + {0, 1} for 8 rows,
+// each lane 8 consecutive K values per 256 (the rows' x in registers, each weight read once). ks > 1: K split over
+// blockIdx.z, partial sums to part [ks, T, N] (df_mmr rounds their sum).
+extern "C" __global__ void df_mm(const void* x, int xbf, int ldx, const bf16* w, int N, int K, float* y, int ldy, int T,
+                                 float* part) {
+    pdl_start();
+    int wid = threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    int n0 = (blockIdx.x * 8 + wid) * 2;
+    if (n0 >= N) return;
+    int t0 = blockIdx.y * 8, nt = min(8, T - t0);
+    int ks = gridDim.z, kc = K / 256, c0 = blockIdx.z * kc / ks, c1 = (blockIdx.z + 1) * kc / ks;
+    float acc[2][8];
+#pragma unroll
+    for (int o = 0; o < 2; o++)
+#pragma unroll
+        for (int r = 0; r < 8; r++) acc[o][r] = 0.f;
+    for (int c = c0; c < c1; c++) {
+        int k = c * 256 + lane * 8;
+        uint4 wv[2];
+#pragma unroll
+        for (int o = 0; o < 2; o++)
+            if (n0 + o < N) wv[o] = __ldg((const uint4*)(w + (long)(n0 + o) * K + k));
+        float xr[8][8];
+#pragma unroll
+        for (int r = 0; r < 8; r++) {
+            if (r < nt) {
+                long off = (long)(t0 + r) * ldx + k;
+                if (xbf) {
+                    uint4 u = *(const uint4*)((const bf16*)x + off);
+                    const bf16* ub = (const bf16*)&u;
+#pragma unroll
+                    for (int j = 0; j < 8; j++) xr[r][j] = bf(ub[j]);
+                } else {
+                    float4 f0 = *(const float4*)((const float*)x + off), f1 = *(const float4*)((const float*)x + off + 4);
+                    xr[r][0] = f0.x; xr[r][1] = f0.y; xr[r][2] = f0.z; xr[r][3] = f0.w;
+                    xr[r][4] = f1.x; xr[r][5] = f1.y; xr[r][6] = f1.z; xr[r][7] = f1.w;
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; j++) xr[r][j] = 0.f;
+            }
+        }
+#pragma unroll
+        for (int o = 0; o < 2; o++) {
+            if (n0 + o >= N) continue;
+            const bf16* wb = (const bf16*)&wv[o];
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                float wf = bf(wb[j]);
+#pragma unroll
+                for (int r = 0; r < 8; r++) acc[o][r] += wf * xr[r][j];
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 0; o < 2; o++)
+#pragma unroll
+        for (int r = 0; r < 8; r++) {
+            float v = warp_sum(acc[o][r]);
+            if (lane == 0 && n0 + o < N && r < nt) {
+                if (ks == 1) y[(long)(t0 + r) * ldy + n0 + o] = rbf(v);
+                else part[((long)blockIdx.z * T + t0 + r) * N + n0 + o] = v;
+            }
+        }
+}
+// y[t, n] = bf16(sum over ks of part[z, t, n]). grid ceil(N * T / 256), block 256.
+extern "C" __global__ void df_mmr(const float* part, int ks, int N, int T, float* y, int ldy) {
+    pdl_start();
+    long i = (long)blockIdx.x * 256 + threadIdx.x;
+    if (i >= (long)N * T) return;
+    long t = i / N, n = i % N;
+    float v = 0.f;
+    for (int z = 0; z < ks; z++) v += part[((long)z * T + t) * N + n];
+    y[t * ldy + n] = rbf(v);
+}
+
+// s = x (mode 0) or x + res (mode 1); res = bf16(s); out = bf16(rms(s) * w). grid T, block 256.
+extern "C" __global__ void df_rms(const float* x, float* res, const bf16* w, float* out, int mode) {
+    pdl_start();
+    __shared__ float red[32];
+    long t = blockIdx.x;
+    float v[H / 256];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < H / 256; j++) {
+        int i = threadIdx.x + j * 256;
+        float s = x[t * H + i];
+        if (mode) s += res[t * H + i];
+        v[j] = s;
+        ss += s * s;
+    }
+    ss = block_sum(ss, red);
+    float r = rsqrtf(ss / H + EPS);
+#pragma unroll
+    for (int j = 0; j < H / 256; j++) {
+        int i = threadIdx.x + j * 256;
+        res[t * H + i] = rbf(v[j]);
+        out[t * H + i] = rbf(v[j] * r * bf(w[i]));
+    }
+}
+
+// Two-tap grouped dynamic convolution within blocks of DB rows: out[t, c] = bf16((b0[c] + coef[t, side, 0, c/16]) * x[t, c]
+// + (b1[c] + coef[t, side, 1, c/16]) * x[t-1, c]), x[t-1] = 0 on a block's first row. coef [T, 2, 2, 144] (bf16 values),
+// base: the side's [2 taps][H]. grid (H / 256, T), block 256.
+extern "C" __global__ void df_conv(const float* x, const float* coef, int side, const bf16* base, float* out) {
+    pdl_start();
+    int c = blockIdx.x * 256 + threadIdx.x;
+    long t = blockIdx.y;
+    int g = c / 16;
+    const float* cf = coef + t * 576 + side * 288;
+    float a0 = bf(base[c]) + cf[g], a1 = bf(base[H + c]) + cf[144 + g];
+    float y = a0 * x[t * H + c];
+    if (t % DB) y += a1 * x[(t - 1) * H + c];
+    out[t * H + c] = rbf(y);
+}
+
+// Per-head RMS norm, then NeoX rotary (theta 10000, all 128 dims) at pos[t], of q [T, 32, 128] (q != 0) and k [T, 8, 128],
+// in place. grid (T, 40), block 128: head h < 32 is a q head, else k head h - 32.
+extern "C" __global__ void df_qk(float* q, float* k, const bf16* qn, const bf16* kn, const int* pos) {
+    pdl_start();
+    __shared__ float red[32];
+    __shared__ float hv[DHD];
+    int hh = blockIdx.y, d = threadIdx.x;
+    long t = blockIdx.x;
+    float* p;
+    const bf16* w;
+    if (hh < DNH) {
+        if (!q) return;
+        p = q + (t * DNH + hh) * DHD;
+        w = qn;
+    } else {
+        p = k + (t * DNKV + hh - DNH) * DHD;
+        w = kn;
+    }
+    float v = p[d];
+    float ss = block_sum(v * v, red);
+    hv[d] = rbf(v * rsqrtf(ss / DHD + EPS) * bf(w[d]));
+    __syncthreads();
+    int i = d % 64;
+    float inv = 1.f / powf(10000.f, (float)(2 * i) / DHD);
+    float f = (float)pos[t] * inv;
+    float cs = cosf(f), sn = sinf(f);
+    float o = d < 64 ? hv[d] * cs - hv[d + 64] * sn : hv[d] * cs + hv[d - 64] * sn;
+    p[d] = rbf(o);
+}
+
+// k, v rows [T, 1024] -> ring[slot][layer][pos % R][1024] (bf16). grid T, block 256.
+extern "C" __global__ void df_kv_put(const float* k, const float* v, bf16* rk, bf16* rv, const int* slots, const int* pos,
+                                     int layer, int R) {
+    pdl_start();
+    long t = blockIdx.x;
+    long o = (((long)slots[t] * DLAYERS + layer) * R + pos[t] % R) * (DNKV * DHD);
+    for (int i = threadIdx.x; i < DNKV * DHD; i += blockDim.x) {
+        rk[o + i] = tobf(k[t * DNKV * DHD + i]);
+        rv[o + i] = tobf(v[t * DNKV * DHD + i]);
+    }
+}
+
+// Draft attention of B blocks: row j of block b (position P_b + j) sees the slot's ring positions
+// [max(0, P_b + j - DWIN), P_b) and the block's own DB keys (both ways). q [T, 32, 128], kb / vb [T, 8, 128],
+// out [T, 4096] (bf16 values). grid (B, 32), block DB * DKS warps: warp (j, part) takes part of row j's keys, the
+// parts merged at the end.
+#define DKS 4
+extern "C" __global__ void df_attend(const float* q, const float* kb, const float* vb, const bf16* rk, const bf16* rv,
+                                     const int* bslot, const int* bpos, int layer, int R, float* out) {
+    pdl_start();
+    __shared__ float pm[DB][DKS], pl[DB][DKS], pa[DB][DKS][DHD];
+    int b = blockIdx.x, h = blockIdx.y, wid = threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    int j = wid % DB, part = wid / DB;
+    int kvh = h / (DNH / DNKV);
+    long t = (long)b * DB + j;
+    int P = bpos[b];
+    float qv[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) qv[i] = q[(t * DNH + h) * DHD + lane * 4 + i];
+    const float scale = rsqrtf((float)DHD);
+    float m = -1e30f, l = 0.f, acc[4] = {0.f, 0.f, 0.f, 0.f};
+    long base = ((long)bslot[b] * DLAYERS + layer) * R;
+    int lo = max(0, P + j - DWIN), n = P - lo;
+    int a0 = lo + part * n / DKS, a1 = lo + (part + 1) * n / DKS;
+    for (int p = a0; p < a1; p++) {
+        long o = (base + p % R) * (DNKV * DHD) + kvh * DHD + lane * 4;
+        uint2 kk = *(const uint2*)(rk + o), vv = *(const uint2*)(rv + o);
+        const bf16* kp = (const bf16*)&kk;
+        const bf16* vp = (const bf16*)&vv;
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; i++) s += qv[i] * bf(kp[i]);
+        s = warp_sum(s) * scale;
+        float mn = fmaxf(m, s), c = expf(m - mn), e = expf(s - mn);
+        l = l * c + e;
+#pragma unroll
+        for (int i = 0; i < 4; i++) acc[i] = acc[i] * c + e * bf(vp[i]);
+        m = mn;
+    }
+    if (part == DKS - 1) {
+        for (int r = 0; r < DB; r++) {
+            long o = (((long)b * DB + r) * DNKV + kvh) * DHD + lane * 4;
+            float s = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; i++) s += qv[i] * kb[o + i];
+            s = warp_sum(s) * scale;
+            float mn = fmaxf(m, s), c = expf(m - mn), e = expf(s - mn);
+            l = l * c + e;
+#pragma unroll
+            for (int i = 0; i < 4; i++) acc[i] = acc[i] * c + e * vb[o + i];
+            m = mn;
+        }
+    }
+    if (lane == 0) { pm[j][part] = m; pl[j][part] = l; }
+#pragma unroll
+    for (int i = 0; i < 4; i++) pa[j][part][lane * 4 + i] = acc[i];
+    __syncthreads();
+    if (part) return;
+    float M = pm[j][0];
+    for (int k = 1; k < DKS; k++) M = fmaxf(M, pm[j][k]);
+    float L = 0.f, A[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int k = 0; k < DKS; k++) {
+        float f = expf(pm[j][k] - M);
+        L += pl[j][k] * f;
+#pragma unroll
+        for (int i = 0; i < 4; i++) A[i] += pa[j][k][lane * 4 + i] * f;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) out[t * DNH * DHD + h * DHD + lane * 4 + i] = rbf(A[i] / L);
+}
+
+// out = bf16(silu(g) * u), n values. grid ceil(n / 256), block 256.
+extern "C" __global__ void df_swiglu(const float* g, const float* u, float* out, long n) {
+    pdl_start();
+    long i = (long)blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    float x = g[i];
+    out[i] = rbf(x / (1.f + expf(-x)) * u[i]);
+}
+
+__device__ __forceinline__ bool df_better(float v, int i, float bv, int bi) { return v > bv || (v == bv && i < bi); }
+
+// The block's 16 best (value, id) pairs, best first, from n entries got by at(k) -> (value, id); writes them through
+// put(r, id, value) on thread 0. blockDim.x a multiple of WARP, at most 1024.
+template <typename At, typename Put>
+__device__ void top16_block(int n, At at, Put put) {
+    __shared__ float wv[32];
+    __shared__ int wi[32];
+    __shared__ int win;
+    float lv[DTOP];
+    int li[DTOP];
+    for (int k = 0; k < DTOP; k++) { lv[k] = -__int_as_float(0x7f800000); li[k] = 0x7fffffff; }
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float x;
+        int id;
+        at(i, x, id);
+        if (df_better(x, id, lv[DTOP - 1], li[DTOP - 1])) {
+            int k = DTOP - 1;
+            while (k > 0 && df_better(x, id, lv[k - 1], li[k - 1])) { lv[k] = lv[k - 1]; li[k] = li[k - 1]; k--; }
+            lv[k] = x;
+            li[k] = id;
+        }
+    }
+    int head = 0, lane = threadIdx.x % WARP, w = threadIdx.x / WARP;
+    for (int r = 0; r < DTOP; r++) {
+        float bv = head < DTOP ? lv[head] : -__int_as_float(0x7f800000);
+        int bi = head < DTOP ? li[head] : 0x7fffffff;
+        for (int m = WARP / 2; m > 0; m >>= 1) {
+            float ov = SHFL_XOR(bv, m);
+            int oi = SHFL_XOR(bi, m);
+            if (df_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { wv[w] = bv; wi[w] = bi; }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            for (int k = 1; k < (int)(blockDim.x / WARP); k++)
+                if (df_better(wv[k], wi[k], bv, bi)) { bv = wv[k]; bi = wi[k]; }
+            put(r, bi, bv);
+            win = bi;
+        }
+        __syncthreads();
+        if (head < DTOP && li[head] == win) head++;
+        __syncthreads();
+    }
+}
+
+// Top 16 of each row of z (V columns, stride ld), in two stages: chunk blockIdx.y of gridDim.y -> part [rows, nch, 16].
+// grid (rows, nch), block 256.
+extern "C" __global__ void df_top16(const float* z, int ld, int V, int* pids, float* pvals) {
+    pdl_start();
+    int nch = gridDim.y, len = (V + nch - 1) / nch, a = blockIdx.y * len, b = min(V, a + len);
+    const float* zr = z + (long)blockIdx.x * ld;
+    long o = ((long)blockIdx.x * nch + blockIdx.y) * DTOP;
+    top16_block(max(b - a, 0), [&](int k, float& x, int& id) { id = a + k; x = zr[id]; },
+                [&](int r, int id, float v) { pids[o + r] = id; pvals[o + r] = v; });
+}
+// Stage 2: the 16 best of each row's n partial candidates. grid rows, block 256.
+extern "C" __global__ void df_top16m(const int* pids, const float* pvals, int n, int* ids, float* vals) {
+    pdl_start();
+    long o = (long)blockIdx.x * n;
+    top16_block(n, [&](int k, float& x, int& id) { id = pids[o + k]; x = pvals[o + k]; },
+                [&](int r, int id, float v) { ids[blockIdx.x * DTOP + r] = id; vals[blockIdx.x * DTOP + r] = v; });
+}
+
+// Selector scores. Block row e (0..6) of block b is draft row b * DB + 1 + e: z (bf16 values, [T, 256]), its candidates
+// cand [T, 16] with unary vals; the predecessor of candidate slot e is the block's anchor (e = 0) or candidate p of
+// row b * DB + e. S[b, e, p, c] = 30 tanh((u_c + bf16(sum_r bf16(A[pred][r] z[r]) B[cand_c][r])) / 30).
+// grid B * 7, block 256 (p = tid / 16, c = tid % 16).
+extern "C" __global__ void df_sel(const float* z, const int* cand, const float* vals, const int* anchor, const bf16* pcb,
+                                  const bf16* scb, float* S) {
+    pdl_start();
+    int b = blockIdx.x / (DB - 1), e = blockIdx.x % (DB - 1), p = threadIdx.x / DTOP, c = threadIdx.x % DTOP;
+    long row = (long)b * DB + 1 + e;
+    long pred = e == 0 ? anchor[b] : cand[(row - 1) * DTOP + p];
+    long cc = cand[row * DTOP + c];
+    const bf16* A = pcb + pred * DRANK;
+    const bf16* B = scb + cc * DRANK;
+    const float* zr = z + row * DRANK;
+    float s = 0.f;
+    for (int r = 0; r < DRANK; r++) s += rbf(bf(A[r]) * zr[r]) * bf(B[r]);
+    float x = vals[row * DTOP + c] + rbf(s);
+    S[((long)blockIdx.x * DTOP + p) * DTOP + c] = 30.f * tanhf(x / 30.f);
+}
+
+// Per row r of z (V columns, stride ld): out[2 r] = max, out[2 r + 1] = sum exp((z - max) / T[r]) (T <= 0 counts as 1).
+// grid rows, block 1024.
+extern "C" __global__ void df_lse(const float* z, int ld, int V, const float* temps, float* out) {
+    pdl_start();
+    __shared__ float red[32];
+    z += (long)blockIdx.x * ld;
+    float temp = temps[blockIdx.x] > 0.f ? temps[blockIdx.x] : 1.f;
+    float m = -__int_as_float(0x7f800000);
+    for (int i = threadIdx.x; i < V; i += blockDim.x) m = fmaxf(m, z[i]);
+    m = block_max(m, red);
+    float s = 0.f;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) s += expf((z[i] - m) / temp);
+    s = block_sum(s, red);
+    if (threadIdx.x == 0) { out[2 * blockIdx.x] = m; out[2 * blockIdx.x + 1] = s; }
+}
+
+// out[i] = z[row(i) * ld + idx[i]] for n (row, id) pairs given as idx[2 i], idx[2 i + 1]. grid ceil(n / 256), block 256.
+extern "C" __global__ void df_gather(const float* z, int ld, const int* idx, float* out, int n) {
+    pdl_start();
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) out[i] = z[(long)idx[2 * i] * ld + idx[2 * i + 1]];
+}
+
+// Sample b (one block each): one token of row ip[0] of z (V columns, stride ld) by inverse CDF over exp((z - mx) / T),
+// skipping the ip[1] ids at ip[2..]: the first index where the running sum passes thr (else the last counted one).
+// ip = ex + b * (2 + DTOP), [mx, T, thr] = par[3 b ..]. grid n, block 1024; out[b] = token.
+extern "C" __global__ void df_sample(const float* z, int ld, int V, const int* ex, const float* par, int* out) {
+    pdl_start();
+    __shared__ float part[1024];
+    __shared__ int exs[DTOP];
+    __shared__ int found;
+    int tid = threadIdx.x;
+    const int* ip = ex + blockIdx.x * (2 + DTOP);
+    z += (long)ip[0] * ld;
+    int nex = ip[1];
+    float mx = par[3 * blockIdx.x], temp = par[3 * blockIdx.x + 1], thr = par[3 * blockIdx.x + 2];
+    if (tid < nex) exs[tid] = ip[2 + tid];
+    if (tid == 0) found = 0x7fffffff;
+    __syncthreads();
+    int len = (V + 1023) / 1024, a = tid * len, b = min(V, a + len);
+    auto skip = [&](int i) { for (int k = 0; k < nex; k++) if (exs[k] == i) return true; return false; };
+    float s = 0.f;
+    for (int i = a; i < b; i++) if (!skip(i)) s += expf((z[i] - mx) / temp);
+    part[tid] = s;
+    __syncthreads();
+    // inclusive scan (Hillis-Steele)
+    for (int o = 1; o < 1024; o <<= 1) {
+        float v = tid >= o ? part[tid - o] : 0.f;
+        __syncthreads();
+        part[tid] += v;
+        __syncthreads();
+    }
+    float before = tid ? part[tid - 1] : 0.f;
+    if (before <= thr && part[tid] > thr) {
+        float run = before;
+        int pick = -1;
+        for (int i = a; i < b; i++) {
+            if (skip(i)) continue;
+            run += expf((z[i] - mx) / temp);
+            pick = i;
+            if (run > thr) break;
+        }
+        atomicMin(&found, pick);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int r = found;
+        if (r == 0x7fffffff) {
+            r = V - 1;
+            while (r > 0 && skip(r)) r--;
+        }
+        out[blockIdx.x] = r;
+    }
+}
+
+// Target features for the draft: dst[t, which * H + c] = bf16(src[t, c]) (src f32 when f32src, else bf16). grid (H / 256, T).
+extern "C" __global__ void df_feat(const void* src, int f32src, bf16* dst, int which) {
+    pdl_start();
+    int c = blockIdx.x * 256 + threadIdx.x;
+    long t = blockIdx.y;
+    dst[t * 4 * H + which * H + c] = f32src ? tobf(((const float*)src)[t * H + c]) : ((const bf16*)src)[t * H + c];
+}
+
+// dst row i = src row idx[i] (bf16 rows of w values). grid (ceil(w / 256), n), block 256.
+extern "C" __global__ void df_rows(const bf16* src, int w, const int* idx, bf16* dst) {
+    pdl_start();
+    int c = blockIdx.x * 256 + threadIdx.x;
+    if (c < w) dst[(long)blockIdx.y * w + c] = src[(long)idx[blockIdx.y] * w + c];
+}
+
+// Speculative verify: each short-convolution state after the rows its conversation keeps. tab: (history, state, C,
+// state stride) per convolution as 4 longs; history of conversation s: rows [s * 11, s * 11 + 11) of C values
+// (the 3 state rows before the step, then the step's inputs); keep[s] rows kept (1..8): state = history rows keep..keep+2.
+// grid (ceil(2304 / 128), nseg, ntab), block 128.
+extern "C" __global__ void conv_commit(const long* tab, const int* slots, const int* keep) {
+    pdl_start();
+    const long* e = tab + 4 * blockIdx.z;
+    int C = (int)e[2], c = blockIdx.x * 128 + threadIdx.x, s = blockIdx.y;
+    if (c >= C) return;
+    const float* hs = (const float*)e[0] + (long)s * 11 * C;
+    float* st = (float*)e[1] + (long)slots[s] * e[3];
+    int k = keep[s];
+    float a = hs[(long)k * C + c], b = hs[(long)(k + 1) * C + c], d = hs[(long)(k + 2) * C + c];
+    st[c] = a; st[C + c] = b; st[2 * C + c] = d;
 }

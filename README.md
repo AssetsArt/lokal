@@ -39,8 +39,33 @@ together (256 tokens each, the average of three runs), next to the vLLM fork wit
 | vLLM (fork) | 133 | 819 | 2,050 |
 
 A prompt is read at about 12,000 tokens/s (1K tokens) and 15,700 tokens/s (4K); vLLM 12,600 and 16,200.
+Long conversations stay fast: one request writes 125 tokens/s after a 12K-token prompt, 111 after 49K and
+103 after 73K (`--kv-bits 4`).
 GPU memory starts at about 11 GB; each conversation's cache is mapped as it grows (`--kv-bits 8` or `4`
 make it smaller).
+
+### Speculative decoding (DFlash2)
+
+`--draft incoai/Inkling-2-Mini-DFlash2` adds the [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
+drafter made for Inkling 2 Mini; it works with lokal-n1 as it is. Each step the drafter proposes 7 tokens from the
+model's own hidden states and the model checks all of them in one pass, keeping the ones it would have written:
+greedy replies are the same as without it, and sampled replies keep the same distribution (rejection sampling).
+
+Chat replies on a Colab G4 GPU (8 different prompts, up to 768 tokens, `reasoning_effort: low`), tokens written
+per second, all requests together:
+
+| | 1 request | 8 requests | 32 requests |
+|---|---|---|---|
+| temperature 0 | 172 | 497 | 1,676 |
+| temperature 0, `--draft` | **386** | **633** | **1,718** |
+| temperature 1 | 167 | 455 | 851 |
+| temperature 1, `--draft` | **332** | **636** | **1,153** |
+
+The drafter takes about 1 GB of GPU memory, plus 42 MB per conversation. It is used while every conversation
+holds fewer than 28,672 tokens (`LOKAL_SPEC_CTX=N`; past that the 8 rows it checks cost more attention than
+they save), and for greedy requests while at most 16 are being written together (`LOKAL_SPEC=N`; past that the
+model's batch is wide enough on its own). `LOKAL_SPEC=0` turns drafting off. While any request uses `top_p`
+below 1 or `top_k`, steps are written without it.
 
 ## Requirements
 
@@ -70,7 +95,7 @@ As in the vLLM fork, an image is not resized: each 40x40-pixel cell is one promp
 12 x 9 = 108 tokens), so a large photo takes many tokens of the context.
 
 Replies carry `reasoning_content` (the model's thinking) and `tool_calls`. Requests are written together:
-each one token per step, each conversation with its own cache. A short prompt that arrives while others
+each one token per step (several with `--draft`), each conversation with its own cache. A short prompt that arrives while others
 are being written is read along with them, one token per step. A conversation that extends an earlier
 request reuses its cache (`usage.prompt_tokens_details.cached_tokens`).
 
@@ -78,7 +103,8 @@ Options: `--host` (default 127.0.0.1), `--port`, `--ctx` (context length, defaul
 (conversations held at once, default as many as fit in GPU memory, up to 32), `--name` (the model
 name the server reports, default the `-m` value),
 `--api-key KEY` or `LOKAL_API_KEY` (require `Authorization: Bearer KEY`), `--cors ORIGIN` (allow browser pages), `--allow-image-urls` (fetch http(s) image URLs).
-`--kv-bits 16|8|4` (cache size of the full-attention layers), `--effort X` (thinking effort for requests without `reasoning_effort`).
+`--kv-bits 16|8|4` (cache size of the full-attention layers), `--effort X` (thinking effort for requests without `reasoning_effort`),
+`--draft REPO|DIR` (a DFlash2 drafter, see Speed).
 
 ## Commands
 
