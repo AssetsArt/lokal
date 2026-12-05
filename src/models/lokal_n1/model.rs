@@ -311,6 +311,13 @@ fn vfew_max() -> usize {
     *N.get_or_init(|| std::env::var("LOKAL_VFEW_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX))
 }
 
+/// Verify steps of at most this many rows keep the few-token small steps (mix, gates, router; Ops::reply_rows)
+/// instead of the prompt kernels (LOKAL_VSMALL_MAX; default all).
+fn vsmall_max() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("LOKAL_VSMALL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX))
+}
+
 /// Verify steps attend with Ops::attend_conv (LOKAL_VATT=0: attend_b per row, as before)
 fn vatt_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1500,7 +1507,9 @@ impl crate::models::Model for Model {
         self.far.set(if long { BLOCK } else { 0 });
         let r = self.graphed((if long { 4 } else { 1 }, nb), true, |m| {
             m.ops.dense_views(false);
+            m.ops.reply_rows(t <= vsmall_max());
             let r = m.forward_t(t, Rows::Verify(nb), &[]);
+            m.ops.reply_rows(false);
             m.ops.dense_views(true);
             r
         });

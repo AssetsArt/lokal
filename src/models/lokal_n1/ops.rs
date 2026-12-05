@@ -87,6 +87,9 @@ pub trait Ops: Send + Sync {
     /// Whether a prompt's dense outputs may stay in the backend's own form (bf16 views the prompt kernels read);
     /// off for rows of several conversations, whose kernels read the f32 outputs.
     fn dense_views(&self, _on: bool) {}
+    /// Whether the next rows are replies however many (verify steps): the backend then keeps its few-token kernels
+    /// for the small steps (mix, gates, router) instead of its prompt kernels.
+    fn reply_rows(&self, _on: bool) {}
     fn embed(&self, ids: Ptr, codes: Ptr, scale: Ptr, norm: Ptr, out: Ptr, t: usize) -> crate::Result<()>;
     fn rms_w(&self, x: Ptr, w: Ptr, out: Ptr, t: usize, c: usize) -> crate::Result<()>;
     /// `norm` != 0 (m == 1): the output is RMS-normed with that weight and rounded to bf16.

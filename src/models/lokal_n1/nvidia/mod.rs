@@ -21,6 +21,8 @@ const MMA_MIN: usize = 16;
 /// tiled router): built for long prompts, they are slower than the tensor-core paths for replies written together
 /// (at most 32 rows; on a G4, 32 replies 1,524 tok/s with them, 2,864 without).
 const PROMPT_MIN: usize = 64;
+/// Reply rows (Ops::reply_rows) up to which the message gates keep their few-token kernels (see prompt_gates).
+const REPLY_GATES_MAX: usize = 160;
 
 /// Block rows of Humming's MoE GEMM for a prompt chunk of t tokens: 96 up to 2048 tokens, else 128 (L4, best of
 /// 15 reads alternating: 1K 299.5 -> 292.5 ms with 96; 4K 1148 / 1159 / 1186 ms and 8K 2348 / 2358 / 2423 ms for
@@ -98,6 +100,8 @@ pub struct Nvidia {
     copies_off: std::sync::atomic::AtomicBool,
     /// dense outputs as f32 only (no Humming bf16 views): rows of several conversations (ops.rs dense_views)
     views_off: std::sync::atomic::AtomicBool,
+    /// rows are replies however many (Ops::reply_rows): mix, gates and router keep their few-token kernels
+    reply: std::sync::atomic::AtomicBool,
     /// a prompt's experts summed later, in the convolution that reads them (y, bf16 rows yh, wt, tokens): sconv_ws
     wsum: std::sync::Mutex<Option<(Ptr, Ptr, Ptr, usize)>>,
     /// dense matrices sharing an input, concatenated in Humming's layout (codes, scales, padded rows), by their codes
@@ -140,6 +144,7 @@ impl Nvidia {
                   hum_off: std::sync::atomic::AtomicBool::new(false),
                   copies_off: std::sync::atomic::AtomicBool::new(false),
                   views_off: std::sync::atomic::AtomicBool::new(false),
+                  reply: std::sync::atomic::AtomicBool::new(false),
                   wsum: std::sync::Mutex::new(None),
                   hum_d: std::sync::Mutex::new(std::collections::HashMap::new()),
                   hum_out: std::sync::Mutex::new((0, 0)),
@@ -262,6 +267,18 @@ fn segs_bytes(segs: &[Seg], tile: usize) -> (Vec<u8>, u32) {
 }
 
 impl Nvidia {
+    /// t rows take the prompt paths of the small steps (mix_w, tiled gates, router_mma): not for replies
+    fn prompt_rows(&self, t: usize) -> bool {
+        t >= PROMPT_MIN && !self.reply.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The same for the message gates: their few-token z (gate_z, a block per row) grows with the rows while the
+    /// tiled one stays flat, so replies over REPLY_GATES_MAX rows take the tiled gates (G4 verify 256 rows: gate_z
+    /// 3.2 ms a step against gate_z_mma8 1.9 ms)
+    fn prompt_gates(&self, t: usize) -> bool {
+        t >= PROMPT_MIN && (!self.reply.load(std::sync::atomic::Ordering::Relaxed) || t > REPLY_GATES_MAX)
+    }
+
     /// The staging buffer, at least `bytes` (grown when needed; prompts only, outside CUDA graphs).
     /// Pairs grouped by expert (offs / pairs, kernels.cu moe_sort): for a prompt over many blocks (moe_hist +
     /// moe_scatter; LOKAL_SORT_OLD: one block; G4 4K prompt: 66 us -> ~10 us a pass).
@@ -728,6 +745,10 @@ impl Nvidia {
 }
 
 impl Ops for Nvidia {
+    fn reply_rows(&self, on: bool) {
+        self.reply.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn dense_views(&self, on: bool) {
         self.views_off.store(!on, std::sync::atomic::Ordering::Relaxed);
         if !on {
@@ -790,7 +811,7 @@ impl Ops for Nvidia {
         }
         self.stale(out);
         let outh = if norm != 0 && t >= MMA_MIN && self.hum_live() { self.twin(out, t * C.hidden * 2)? } else { 0 };
-        if t >= PROMPT_MIN && std::env::var_os("LOKAL_MIX_OLD").is_none() {
+        if self.prompt_rows(t) && std::env::var_os("LOKAL_MIX_OLD").is_none() {
             // a prompt: one warp per token (kernels.cu mix_w); replies (few tokens) keep a whole block per token
             return self.go("mix_w", (div(t, 8), 1, 1), 256, 0, a.i(states.len() as i64).p(q).i(m as i64).p(out).i(t as i64).p(norm).p(outh).i(if last_f32 { states.len() as i64 - 1 } else { -1 }));
         }
@@ -809,7 +830,7 @@ impl Ops for Nvidia {
         let rows = 256 / WARP as usize;
         let n = g.len() as u32;
         let h = C.hidden;
-        if t >= PROMPT_MIN && std::env::var_os("LOKAL_GATE_OLD").is_none() {
+        if self.prompt_gates(t) && std::env::var_os("LOKAL_GATE_OLD").is_none() {
             // a prompt: 64 tokens per block (kernels.cu gate_z_t, gate_out_t)
             self.gate_z_prompt(&b, n, t)?;
             return self.go("gate_out_t", (div(h, 64), n, div(t, 64)), 256, 0, Args::default().raw(b).i(t as i64));
@@ -830,7 +851,7 @@ impl Ops for Nvidia {
     }
 
     fn gates_rms(&self, g: &[GateIo], z: Ptr, n: &[(Ptr, Ptr)], t: usize) -> crate::Result<bool> {
-        if t < PROMPT_MIN || g.len() != n.len() || std::env::var_os("LOKAL_GATE_RMS_OFF").is_some()
+        if !self.prompt_gates(t) || g.len() != n.len() || std::env::var_os("LOKAL_GATE_RMS_OFF").is_some()
             || std::env::var_os("LOKAL_GATE_OLD").is_some() || C.hidden % 128 != 0 {
             return Ok(false);
         }
@@ -1076,7 +1097,7 @@ impl Ops for Nvidia {
     }
 
     fn router(&self, x: Ptr, rw: Ptr, n: usize, scores: Ptr, t: usize) -> crate::Result<()> {
-        if t >= PROMPT_MIN && std::env::var_os("LOKAL_ROUTER_OLD").is_none() {
+        if self.prompt_rows(t) && std::env::var_os("LOKAL_ROUTER_OLD").is_none() {
             // tensor cores with bf16 inputs as the reference (LOKAL_ROUTER_F32: f32 tiles)
             if std::env::var_os("LOKAL_ROUTER_F32").is_none() {
                 return self.go("router_mma", (div(n, 64), div(t, 64), 1), 128, 0,
