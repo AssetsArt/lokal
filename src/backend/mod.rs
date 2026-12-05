@@ -37,6 +37,9 @@ pub trait Device: Send + Sync {
     /// LOKAL_PROFILE: forget the kernel times so far (the report covers what follows).
     fn profile_reset(&self) {}
 
+    /// Programmatic dependent launch for what follows (where the device has it and LOKAL_PDL allows it).
+    fn set_pdl(&self, _on: bool) {}
+
     /// Bytes of one page of mappable memory (0: no virtual memory here; `reserve` then allocates everything).
     fn page(&self) -> usize { 0 }
     /// An address range of `bytes` (a multiple of `page`) with no memory behind it until `map`.

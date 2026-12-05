@@ -22,9 +22,14 @@ const PROMPT_MIN: usize = 64;
 /// 15 reads alternating: 1K 299.5 -> 292.5 ms with 96; 4K 1148 / 1159 / 1186 ms and 8K 2348 / 2358 / 2423 ms for
 /// 128 / 96 / 64). Humming's own heuristic for vLLM picked worse here (1K 300.3, 4K 1177, 8K 2396 ms).
 /// LOKAL_HM_BM=128|96|64 forces one.
-fn hum_block_m(t: usize, _n: usize) -> usize {
-    if let Some(b) = std::env::var("LOKAL_HM_BM").ok().and_then(|v| v.parse::<usize>().ok()).filter(|b| [64, 96, 128].contains(b)) {
+/// Block rows of the expert GEMMs: on sm_12x 64 (G4: 4K prompt 19.6k -> 20.0k tok/s against 128; 48 and 80 the same,
+/// 32 slower), on the L4 96 / 128 by prompt length. LOKAL_HM_BM: any multiple of 16 up to 128.
+fn hum_block_m(t: usize, _n: usize, cc: (i32, i32)) -> usize {
+    if let Some(b) = std::env::var("LOKAL_HM_BM").ok().and_then(|v| v.parse::<usize>().ok()).filter(|b| *b >= 16 && *b <= 128 && b % 16 == 0) {
         return b;
+    }
+    if cc.0 == 12 {
+        return 64;
     }
     if t <= 2048 { 96 } else { 128 }
 }
@@ -328,7 +333,7 @@ impl Nvidia {
                 return Ok(None);
             }
         };
-        let bm = hum_block_m(t, n);
+        let bm = hum_block_m(t, n, self.gpu.cc());
         let cap = (8 * t + n * (bm - 1)).div_ceil(bm) * bm;
         let xb_b = t * hh * 2;
         let gu_b = 8 * t * 2 * ii * 2;
@@ -346,13 +351,15 @@ impl Nvidia {
         self.go("hum_align", (1, 1, 1), 1024, 0,
                 Args::default().p(offs).p(pairs).i(np as i64).i(n as i64).i(t as i64).i(cap as i64).p(so).p(ei).p(ntp).i(bm as i64))?;
         let parts = [(np, 3u32, 0usize), (ne, 2u32, 1usize)];
+        let mut early = false; // the first GEMM reads the tables hum_align is writing
         for &(cnt, bits, q) in &parts {
             if cnt == 0 {
                 continue;
             }
             let (wc, ws) = w[q];
             h.gemm(&self.gpu, true, bits, xb, wc, gu, ws, so + (q * cap * 4) as u64, ei + (q * (cap / bm) * 4) as u64,
-                   ntp + (q * 4) as u64, t, 8, bm)?;
+                   ntp + (q * 4) as u64, t, 8, bm, early)?;
+            early = true;
         }
         self.go("hum_act", (div(8 * t * ii, 256), 1, 1), 256, 0,
                 Args::default().p(gu).p(a).i((8 * t) as i64).i(ii as i64).f(c.gate_cap).f(c.up_cap)
@@ -363,7 +370,7 @@ impl Nvidia {
             }
             let (wc, ws) = w[2 + q];
             h.gemm(&self.gpu, false, bits, a, wc, ypair, ws, so + (q * cap * 4) as u64, ei + (q * (cap / bm) * 4) as u64,
-                   ntp + (q * 4) as u64, 8 * t, 1, bm)?;
+                   ntp + (q * 4) as u64, 8 * t, 1, bm, true)?;
         }
         if out != 0 {
             self.go("moe_sum_h", (t as u32, 1, 1), (hh / 8) as u32, 0, Args::default().p(ypair).p(wt).p(out))?;

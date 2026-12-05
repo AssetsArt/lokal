@@ -945,6 +945,20 @@ impl Model {
     /// Runs t tokens (already in s.ids, position in s.pos) and leaves softcapped logits in s.logits: of the last
     /// token (Seq) or of every row (Batch). `inject`: (row, input embeddings) replacing the token table's rows.
     fn forward_t(&self, t: usize, rows: Rows, inject: &[(usize, &[f32])]) -> crate::Result<()> {
+        // steps of more than LOKAL_PDL_ROWS rows (1024) without PDL: on sm_120 long prompt kernels lose more to the
+        // early-launched waiters than they gain (4K prompt 226 -> 219 ms), shorter ones still gain
+        let long = t > std::env::var("LOKAL_PDL_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
+        if long {
+            self.dev.set_pdl(false);
+        }
+        let r = self.forward_t_in(t, rows, inject);
+        if long {
+            self.dev.set_pdl(true);
+        }
+        r
+    }
+
+    fn forward_t_in(&self, t: usize, rows: Rows, inject: &[(usize, &[f32])]) -> crate::Result<()> {
         let (g, d) = (&*self.ops, &*self.dev);
         let s = &self.s;
         let n = t * H;

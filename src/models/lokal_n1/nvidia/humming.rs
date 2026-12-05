@@ -44,6 +44,8 @@ pub struct Humming {
     pub sms: u32,
     /// the GEMMs' lock buffer (unused without Stream-K)
     pub locks: Ptr,
+    /// the GEMMs built with PDL (hum_pdl_on)
+    pdl: bool,
 }
 
 impl Humming {
@@ -88,20 +90,22 @@ impl Humming {
         }
         let locks = gpu.alloc(2048 * 4)?;
         gpu.zero(locks, 2048 * 4)?;
-        Ok(Self { up2, up3, dn2, dn3, rp2, rp3, rp4, moe_bm: Default::default(), dense: Default::default(), inc: inc.to_string(), smem, sms: gpu.sm_count(), locks })
+        Ok(Self { up2, up3, dn2, dn3, rp2, rp3, rp4, moe_bm: Default::default(), dense: Default::default(), inc: inc.to_string(), smem, sms: gpu.sm_count(), locks, pdl: hum_pdl_on(gpu) })
     }
 
     /// The indexed GEMM: C rows (pair ids) = A rows (id / top_k) . W(expert)^T for the part's sorted ids, padded to
     /// `bm`-row blocks (128, or 96 / 64: the same kernel with fewer block rows, made from the 128-row source).
+    /// `early`: the GEMM may start while the kernel before it ends (its expert tables, read before the GEMM waits, were
+    /// written earlier than that kernel).
     #[allow(clippy::too_many_arguments)]
     pub fn gemm(&self, gpu: &Cuda, up: bool, bits: u32, a: Ptr, w: Ptr, c: Ptr, scales: Ptr, sorted: Ptr, eids: Ptr,
-                ntp: Ptr, shape_m: usize, top_k: usize, bm: usize) -> crate::Result<()> {
+                ntp: Ptr, shape_m: usize, top_k: usize, bm: usize, early: bool) -> crate::Result<()> {
         let k = if up { "up" } else { "dn" };
         let args = Args::default().p(a).p(w).p(c).p(0).p(0).p(scales).p(0).p(0).p(0).p(sorted).p(eids).p(ntp).p(0).p(0)
             .p(self.locks).i(shape_m as i64).i(top_k as i64).i(0);
         if bm == 128 {
             let ks = match (up, bits) { (true, 2) => &self.up2, (true, _) => &self.up3, (false, 2) => &self.dn2, (false, _) => &self.dn3 };
-            return gpu.launch_with(ks, k, (self.sms, 1, 1), 256, self.smem, args, false);
+            return self.go(gpu, ks, k, self.smem, args, early);
         }
         let mut map = self.moe_bm.lock().unwrap();
         let key = (up, if bits == 2 { 2 } else { 3 }, bm);
@@ -113,7 +117,7 @@ impl Humming {
             map.insert(key, (ks, sm));
         }
         let (ks, sm) = &map[&key];
-        gpu.launch_with(ks, k, (self.sms, 1, 1), 256, *sm, args, false)
+        self.go(gpu, ks, k, *sm, args, early)
     }
 
     /// The dense GEMM C [M, N] (bf16) = A [M, K] (bf16) . W^T for 4-bit W (group 32) in Humming's layout:
@@ -131,7 +135,17 @@ impl Humming {
         let (ks, sm) = &map[&(nn, kk)];
         let args = Args::default().p(a).p(w).p(c).p(0).p(0).p(scales).p(0).p(0).p(0).p(0).p(0).p(0).p(0).p(0)
             .p(self.locks).i(m as i64).i(1).i(0);
-        gpu.launch_with(ks, "d", (self.sms, 1, 1), 256, *sm, args, false)
+        self.go(gpu, ks, "d", *sm, args, true)
+    }
+
+    /// One persistent GEMM launch (a block per SM), PDL-chained when the sources have PDL.
+    fn go(&self, gpu: &Cuda, ks: &Kernels, k: &'static str, smem: u32, args: Args, early: bool) -> crate::Result<()> {
+        if self.pdl {
+            let early = early && std::env::var_os("LOKAL_HUM_EARLY_OFF").is_none();
+            gpu.launch_pdl_chain(ks, k, (self.sms, 1, 1), 256, smem, args, early)
+        } else {
+            gpu.launch_with(ks, k, (self.sms, 1, 1), 256, smem, args, false)
+        }
     }
 
     /// Humming's repack of packed codes [n, N, K bits / 8] into its layout (same size).
@@ -158,8 +172,71 @@ fn compile_rows(gpu: &Cuda, inc: &str, name: &str, key: &'static str, bm: usize)
     src = one(&src, "BLOCK_SHAPE_M = 128;", &format!("BLOCK_SHAPE_M = {bm};"))?;
     src = one(&src, "WARP_SHAPE_M = 64;", &format!("WARP_SHAPE_M = {wm};"))?;
     let expr = one(gen(&format!("{name}.expr")).trim(), "Shape<128, 256, 64>, Shape<64, 64, 64>", &format!("Shape<{bm}, 256, 64>, Shape<{wm}, 64, 64>"))?;
+    let (src, expr) = tune(src, expr, false, hum_pdl_on(gpu), gpu.cc());
     let opts = flags(gpu, inc, name);
     gpu.kernels_named(&format!("humming-{name}-m{bm}"), &src, &opts, HEADERS, &[(key, &expr)], 0)
+}
+
+/// A generated source with Humming's PDL on.
+fn hum_pdl(src: String) -> String {
+    src.lines().map(|l| match l {
+        "#define HUMMING_USE_PDL 0" => "#define HUMMING_USE_PDL 1",
+        "  static constexpr auto kUsePdl = false;" => "  static constexpr auto kUsePdl = true;",
+        "extern \"C\" __constant__ uint32_t USE_PDL = 0;" => "extern \"C\" __constant__ uint32_t USE_PDL = 1;",
+        l => l,
+    }).collect::<Vec<_>>().join("\n") + "\n"
+}
+
+/// PDL in the GEMMs: they release the kernel after them early, so its blocks fill the SMs the GEMM's last tiles leave
+/// idle (as vLLM runs Humming on sm_90+). The GEMMs themselves start only after the kernel before them (their scheduler
+/// reads the expert tables before griddepcontrol.wait). LOKAL_HUM_PDL=0: off.
+fn hum_pdl_on(gpu: &Cuda) -> bool {
+    gpu.pdl_ok() && std::env::var("LOKAL_HUM_PDL").map(|v| v != "0").unwrap_or(true)
+}
+
+/// The tuning of a generated source (made for the L4) on this GPU: LOKAL_HUM_STAGES / LOKAL_HUM_DSTAGES (MoE / dense
+/// pipeline stages) and LOKAL_HUM_WN / LOKAL_HUM_DWN (warp N, the warp then covering the block's M, as Humming tunes
+/// sm_120; 0 keeps the source's warps). Defaults: the L4 sources as they are; sm_12x MoE 4 stages, warp N 32, dense
+/// warp N 32 (G4 4K prompt ~19.0k -> 19.6k tok/s; dense with 4 stages does not fit its shared memory).
+fn tune(src: String, expr: String, dense: bool, pdl: bool, cc: (i32, i32)) -> (String, String) {
+    let var = |m: &str, d: &str| std::env::var(if dense { d } else { m }).ok().and_then(|v| v.parse::<u32>().ok());
+    let g12 = cc.0 == 12;
+    let stages = var("LOKAL_HUM_STAGES", "LOKAL_HUM_DSTAGES").or(if g12 && !dense { Some(4) } else { None });
+    let wn = var("LOKAL_HUM_WN", "LOKAL_HUM_DWN").or(if g12 { Some(32) } else { None }).filter(|&n| n > 0);
+    let src = if pdl { hum_pdl(src) } else { src };
+    if stages.is_none() && wn.is_none() {
+        return (src, expr);
+    }
+    let num = |l: &str| l.trim_end_matches(|c: char| c == ';' || c == 'u').rsplit(' ').next().and_then(|v| v.trim_end_matches('u').parse::<u32>().ok());
+    let get = |key: &str| src.lines().find(|l| l.contains(key)).and_then(num);
+    let (bm, wm0, wn0) = (get("uint32_t BLOCK_SHAPE_M = "), get("uint32_t WARP_SHAPE_M = "), get("uint32_t WARP_SHAPE_N = "));
+    let wk = get("uint32_t WARP_SHAPE_K = ").unwrap_or(64);
+    let mut out: Vec<String> = Vec::new();
+    for l in src.lines() {
+        let mut l = l.to_string();
+        if let Some(st) = stages {
+            for k in ["#define HUMMING_NUM_STAGES ", "#define HUMMING_PRODUCER_STAGE_UNROLL ", "#define HUMMING_CONSUMER_STAGE_UNROLL "] {
+                if l.starts_with(k) { l = format!("{k}{st}"); }
+            }
+            for k in ["  static constexpr auto kNumStages = ", "  static constexpr auto kProducerStageUnroll = ", "  static constexpr auto kConsumerStageUnroll = "] {
+                if l.starts_with(k) { l = format!("{k}{st}u;"); }
+            }
+            for k in ["extern \"C\" __constant__ uint32_t NUM_STAGES = ", "extern \"C\" __constant__ uint32_t PRODUCER_STAGE_UNROLL = ", "extern \"C\" __constant__ uint32_t CONSUMER_STAGE_UNROLL = "] {
+                if l.starts_with(k) { l = format!("{k}{st};"); }
+            }
+        }
+        if let (Some(n), Some(bm), Some(wm0), Some(wn0)) = (wn, bm, wm0, wn0) {
+            if l.trim() == format!("Shape<{wm0}, {wn0}, {wk}>,") { l = format!("    Shape<{bm}, {n}, {wk}>,"); }
+            if l.starts_with("extern \"C\" __constant__ uint32_t WARP_SHAPE_M = ") { l = format!("extern \"C\" __constant__ uint32_t WARP_SHAPE_M = {bm};"); }
+            if l.starts_with("extern \"C\" __constant__ uint32_t WARP_SHAPE_N = ") { l = format!("extern \"C\" __constant__ uint32_t WARP_SHAPE_N = {n};"); }
+        }
+        out.push(l);
+    }
+    let mut expr = expr;
+    if let (Some(n), Some(bm), Some(wm0), Some(wn0)) = (wn, bm, wm0, wn0) {
+        expr = expr.replacen(&format!("Shape<{wm0}, {wn0}, {wk}>, Shape<0"), &format!("Shape<{bm}, {n}, {wk}>, Shape<0"), 1);
+    }
+    (out.join("\n") + "\n", expr)
 }
 
 /// The generated module's NVRTC options for this GPU: the L4's flags with this GPU's architecture (sm_120 runs the
@@ -184,6 +261,7 @@ fn compile(gpu: &Cuda, inc: &str, name: &str, key: &'static str, n: Option<usize
     let fill = |s: &str| match n { Some(n) => s.replace("@N@", &n.to_string()), None => s.to_string() };
     let src = fill(gen(&format!("{name}.cu")));
     let expr = fill(gen(&format!("{name}.expr")).trim());
+    let (src, expr) = if name.starts_with("repack") { (src, expr) } else { tune(src, expr, name.starts_with("dense"), hum_pdl_on(gpu), gpu.cc()) };
     let opts = flags(gpu, inc, name);
     let tag = match n { Some(n) => format!("humming-{name}-{n}"), None => format!("humming-{name}") };
     gpu.kernels_named(&tag, &src, &opts, HEADERS, &[(key, &expr)], 0)

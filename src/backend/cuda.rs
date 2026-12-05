@@ -20,6 +20,10 @@ pub struct Cuda {
     /// programmatic dependent launch (compute capability 9.0+; LOKAL_PDL=0 turns it off): a kernel may start
     /// while the one before it finishes, and waits for it (griddepcontrol) before reading anything
     pdl: bool,
+    /// PDL for the launches now (off while a long prompt step runs: there it costs time on sm_120)
+    pdl_now: std::sync::atomic::AtomicBool,
+    /// the next launch with PDL whatever `pdl_now` says (after a kernel that releases its dependents early)
+    pdl_next: std::sync::atomic::AtomicBool,
     ordinal: i32,
     /// virtual memory: pages mapped into reserved ranges on demand (`page` 0: not supported)
     vmm: Mutex<Vmm>,
@@ -156,7 +160,7 @@ impl Cuda {
             let ev = || result::event::create(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING);
             (st, ev()?, ev()?)
         };
-        Ok(Self { ctx, stream, allocs: Mutex::new(Vec::new()), graphs: Mutex::new(Vec::new()), name, cc, prof, pdl, ordinal, vmm,
+        Ok(Self { ctx, stream, allocs: Mutex::new(Vec::new()), graphs: Mutex::new(Vec::new()), name, cc, prof, pdl, pdl_now: std::sync::atomic::AtomicBool::new(pdl), pdl_next: std::sync::atomic::AtomicBool::new(false), ordinal, vmm,
                   side, side_pending: std::sync::atomic::AtomicBool::new(false),
                   on_side: std::sync::atomic::AtomicBool::new(false) })
     }
@@ -289,7 +293,22 @@ impl Cuda {
     /// Launches kernel `k` of `ks` on the stream (block = 1-D threads).
     pub fn launch(&self, ks: &Kernels, k: &'static str, grid: (u32, u32, u32), block: u32, smem: u32, args: Args)
                   -> crate::Result<()> {
-        self.launch_with(ks, k, grid, block, smem, args, self.pdl)
+        let pdl = self.pdl_now.load(std::sync::atomic::Ordering::Relaxed) || self.pdl_next.swap(false, std::sync::atomic::Ordering::Relaxed);
+        self.launch_with(ks, k, grid, block, smem, args, pdl)
+    }
+
+    /// Whether this GPU and LOKAL_PDL allow programmatic dependent launch at all.
+    pub fn pdl_ok(&self) -> bool {
+        self.pdl
+    }
+
+    /// A launch that lets the next `launch` overlap its tail (the kernel releases its dependents early); itself with
+    /// PDL only when `early` (a kernel that reads some inputs before it waits must not start early after their writer).
+    pub fn launch_pdl_chain(&self, ks: &Kernels, k: &'static str, grid: (u32, u32, u32), block: u32, smem: u32, args: Args,
+                            early: bool) -> crate::Result<()> {
+        self.launch_with(ks, k, grid, block, smem, args, early && self.pdl)?;
+        self.pdl_next.store(self.pdl, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// `launch`, with programmatic dependent launch only when `pdl` (kernels that never wait must not use it).
@@ -570,6 +589,10 @@ impl Device for Cuda {
         let mut gs = self.graphs.lock().unwrap();
         gs.push(g);
         Ok(gs.len() - 1)
+    }
+
+    fn set_pdl(&self, on: bool) {
+        self.pdl_now.store(on && self.pdl, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn profile_reset(&self) {
