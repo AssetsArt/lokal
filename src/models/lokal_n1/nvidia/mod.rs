@@ -1300,8 +1300,19 @@ impl Ops for Nvidia {
             if par {
                 self.gpu.side_end()?;
             }
-        } else if let Some(yh) = (np > 0 && t >= MMA_MIN).then(|| self.moe_humming(x, 0, np, np, p, none, offs, pairs, a, 0, 0, t, idx))
-            .transpose()?.flatten()
+        } else if let Some(yh) = (np > 0 && t >= MMA_MIN).then(|| {
+            // a prompt: the P experts' GEMMs on the side stream beside the low-rank experts (LOKAL_LB_PAR=1 / 0;
+            // default on sm_12x: G4 lb3 1K prompt 11.0k -> 12.0k tok/s)
+            let ppar = std::env::var("LOKAL_LB_PAR").map(|v| v == "1").unwrap_or(self.gpu.cc().0 == 12);
+            if ppar {
+                self.gpu.side_begin()?;
+            }
+            let r = self.moe_humming(x, 0, np, np, p, none, offs, pairs, a, 0, 0, t, idx);
+            if ppar {
+                self.gpu.side_end()?;
+            }
+            r
+        }).transpose()?.flatten()
         {
             ph = Some(yh);
         } else {
@@ -1336,9 +1347,11 @@ impl Ops for Nvidia {
             let t8 = (8 * t) as u32;
             // a prompt: each expert's 64-token tiles spread over z blocks (z, z + Z, ...) so experts with many tokens
             // do not run alone at the end of the grid (LOKAL_LB_Z, default 8; 1 = one block per expert and row range;
-            // L4 lb3: 1K prompt 2,370 -> 2,515 tok/s, 4K 2,428 -> 2,587; 16 and 32 no better)
+            // L4 lb3: 1K prompt 2,370 -> 2,515 tok/s, 4K 2,428 -> 2,587; 16 and 32 no better; sm_12x default 32: G4 lb3
+            // 4K 14.9k -> 15.5k, 64 slower)
+            let z0 = if self.gpu.cc().0 == 12 { 32u32 } else { 8 };
             let z = if kv == "lb_v_mx" {
-                std::env::var("LOKAL_LB_Z").ok().and_then(|v| v.parse().ok()).unwrap_or(8u32).clamp(1, 64).min(div(t, 64).max(1))
+                std::env::var("LOKAL_LB_Z").ok().and_then(|v| v.parse().ok()).unwrap_or(z0).clamp(1, 64).min(div(t, 64).max(1))
             } else { 1 };
             // the input scales g folded into the first products' weights (each token's row read by all its experts)
             // unless LOKAL_LB_FOLD_OFF: then lb_scale_h writes x * g per pair and path. Only for prompts and steps of
@@ -1374,6 +1387,7 @@ impl Ops for Nvidia {
             if let Some(yh) = ph.filter(|_| ku2 == "lb_u2_mx2" && std::env::var_os("LOKAL_LB_YH_OFF").is_none()) {
                 self.go("lb_u2_mx2h", (div(c.hidden, wu2), n as u32, z), 256, 0,
                         Args::default().p(lbt).i(ldt as i64).p(offs).p(pairs).i(np as i64).raw(lb_bytes(lb)).p(yh))?;
+                self.gpu.join_side()?;
                 if self.views_off.load(std::sync::atomic::Ordering::Relaxed) || std::env::var_os("LOKAL_WSUM_OFF").is_some() {
                     self.go("moe_sum_h", (t as u32, 1, 1), (c.hidden / 8) as u32, 0, Args::default().p(yh).p(wt).p(y))?;
                 } else {
