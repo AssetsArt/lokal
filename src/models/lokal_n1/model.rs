@@ -303,6 +303,14 @@ pub struct Model {
 /// G4 lb3, 1 reply: 49K tokens 52 -> 111 tok/s, 73K 40 -> 103.
 const FAR_MIN: usize = 2048;
 
+/// Verify steps of at most this many rows run on the few-token (decode) kernels, longer ones on the prompt kernels
+/// (LOKAL_VFEW_MAX; default all: G4 lb3 chat, greedy 8 / 16 replies +6% / +8% over the prompt kernels, 24-32 even;
+/// sampled +7% / +11% / +6% / even)
+fn vfew_max() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("LOKAL_VFEW_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX))
+}
+
 /// Verify steps attend with Ops::attend_conv (LOKAL_VATT=0: attend_b per row, as before)
 fn vatt_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -864,7 +872,7 @@ impl Model {
                 xv = xq;
             }
         }
-        let few = (matches!(rows, Rows::Batch) && t >= FEW_MIN) || (matches!(rows, Rows::Verify(_)) && t <= 32);
+        let few = (matches!(rows, Rows::Batch) && t >= FEW_MIN) || (matches!(rows, Rows::Verify(_)) && t <= vfew_max());
         // the gates and the q/k/v norms in one pass when the backend can (prompts)
         let mut normed = false;
         if let (Some(gs), Some(_)) = (&ly.gates, msgs) {
@@ -1015,7 +1023,7 @@ impl Model {
             g.moe_p4lb(s.xn, s.idx, ne, ly.n_p, p4, lb, s.offs, s.pairs, s.a, s.lbt, s.lbx, s.ypair, t)?;
             conv(s.ypair, ly.mconv, sc.cm, out, true, resid, s.wt, 2)?;
         } else if let Some(lb) = ly.p3lb {
-            let batch = (matches!(rows, Rows::Batch) || (matches!(rows, Rows::Verify(_)) && t <= 32)).then_some((s.xh, s.ah));
+            let batch = (matches!(rows, Rows::Batch) || (matches!(rows, Rows::Verify(_)) && t <= vfew_max())).then_some((s.xh, s.ah));
             if g.moe_p3lb(s.xn, s.idx, ne, ly.n_p, ly.p, lb, s.offs, s.pairs, s.a, s.lbt, s.lbx, s.ypair, t, batch, s.wt, s.y)? {
                 conv(s.y, ly.mconv, sc.cm, out, true, resid, 0, 2)?;
             } else {
