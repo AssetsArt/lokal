@@ -37,7 +37,7 @@ Options:
       --draft REPO|DIR   a DFlash2 drafter for speculative decoding (e.g. incoai/Inkling-2-Mini-DFlash2)
       --kv-bits N        bits per cached key/value of the full-attention layers: 16, 8 or 4 [16]
                          (4: about 1/4 of the memory per token, e.g. --ctx 1048576 in ~8 GB)
-      --effort X         thinking effort: 0-0.99 or none|low|medium|high|max [0.7] (serve: for requests without reasoning_effort)
+      --effort X         thinking effort: 0-0.99 or none|minimal|low|medium|high|xhigh|max [medium] (serve: for requests without reasoning_effort)
   -t, --temp X           temperature [1.0]  (0 = greedy)
       --top-p X          [1.0]
   -n, --max-tokens N     [8192]
@@ -86,7 +86,7 @@ fn args() -> Result<Args> {
         kv_bits: 16,
         chunk: 4096, // prompt tokens per step: 4096 reads 4K-8K prompts 4-6% faster than 1024 on an L4 (fuller expert tiles); about 2.4 GB of scratch
         parallel: 0,
-        effort: "0.7".into(),
+        effort: "medium".into(),
         params: Params::default(),
         host: "127.0.0.1".into(),
         port: 8000,

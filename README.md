@@ -91,7 +91,7 @@ lokal bench -m MODEL [options]          prompt-reading and writing speed
 | `--kv-bits 16\|8\|4` | 16 | bits per cached key/value (4: about a quarter of the memory) |
 | `--draft REPO\|DIR` | | DFlash2 drafter for speculative decoding |
 | `--parallel N` | as many as fit, up to 32 | conversations written at once |
-| `--effort X` | 0.7 | thinking effort: 0-0.99 or `none` `low` `medium` `high` `max` |
+| `--effort X` | `medium` | thinking effort: 0-0.99 or `none` `minimal` `low` `medium` `high` `xhigh` `max` (names map to numbers in the model's chat template) |
 | `-t, --temp X` | 1.0 | temperature (0: greedy) |
 | `--top-p X` | 1.0 | |
 | `-n, --max-tokens N` | 8192 | |
