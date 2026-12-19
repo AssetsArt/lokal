@@ -97,3 +97,79 @@ extern "C" __global__ void context_values(const float *s,const float *kv,int pos
         }
     }
 }
+
+// Every warp projects four rows for four tokens. The FMA and reduction
+// order per entry are the same as in the single-row kernels.
+template<int N,int T>
+struct Dots { float a[N][T]; };
+
+template<int N,int T,int separation>
+__device__ __forceinline__ Dots<N,T> block_dots(const float *x, const Weight *w, int count) {
+    Dots<N,T> dst={};
+    int lane=threadIdx.x%32;
+    #pragma unroll 4
+    for(int j=lane;j<1024;j+=32){
+        float xx[T];
+        #pragma unroll
+        for(int t=0;t<T;t++)xx[t]=x[min(t,count-1)*1024+j];
+        #pragma unroll
+        for(int row=0;row<N;row++){
+            float v=value(w[1024*(row% (N/2) + (row/(N/2))*separation)+j]);
+            #pragma unroll
+            for(int t=0;t<T;t++)dst.a[row][t]=__fmaf_rn(v,xx[t],dst.a[row][t]);
+        }
+    }
+    #pragma unroll
+    for(int r=0;r<N;r++){
+        #pragma unroll
+        for(int t=0;t<T;t++)dst.a[r][t]=sum(dst.a[r][t]);
+    }
+    return dst;
+}
+
+extern "C" __global__ void context_qkv(const float *x, const Weight *q,const Weight *k,const Weight *v,
+                         float *out,unsigned char *kv,int pos,const uint4 *paths,int count){
+    constexpr int N=4,T=4;
+    int group=blockIdx.x*(blockDim.x/32)+threadIdx.x/32;
+    int h=group/(64/N), b=(group%(64/N))*(N/2);
+    int row=h*64+b;
+    int first=blockIdx.z*T;
+    const Weight *m=row<1024?q+row*1024:row<1536?k+(row-1024)*1024:v+(row-1536)*1024;
+    auto dot=block_dots<N,T,32>(x+first*1024,m,count-first);
+    if(threadIdx.x%32==0){
+        #pragma unroll
+        for(int r=0;r<N/2;r++){
+            #pragma unroll
+            for(int t=0;t<T;t++){
+                int z=first+t;
+                if(z>=count) break;
+                float a=dot.a[r][t],d=dot.a[r+N/2][t];
+                if(row<1536){
+                    int logical=paths ? int(paths[z].x) : pos+z;
+                    float theta=logical*powf(10000.f,-(b+r)/32.f);
+                    // Match the reference RoPE contraction on both half heads.
+                    float u=__fmaf_rn(a,cosf(theta),__fmul_rn(-d,sinf(theta)));
+                    float v2=__fmaf_rn(d,cosf(theta),__fmul_rn(a,sinf(theta)));
+                    a=u;d=v2;
+                }
+                float *dst=row<1024?out+z*1024+row:((float*)(kv+kv_offset(pos+z)))+row-1024;
+                dst[r]=a; dst[r+32]=d;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void context_project(const float *src,const Weight *w,float *dst,int count){
+    int row=(blockIdx.x*4+threadIdx.x/32)*4;
+    int token=blockIdx.z*4;
+    auto dot=block_dots<4,4,2>(src+token*1024,w+row*1024,count-token);
+    if(threadIdx.x%32==0){
+        #pragma unroll
+        for(int t=0;t<4;t++){
+            if(token+t>=count) break;
+            #pragma unroll
+            for(int r=0;r<4;r++)
+                dst[(token+t)*1024+row+r]+=.22f*dot.a[r][t];
+        }
+    }
+}

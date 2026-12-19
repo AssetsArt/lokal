@@ -61,7 +61,7 @@ def main():
     # Include partial projection groups and tiles ending exactly on a boundary.
     branches = [
         dict(task="qa", prefix=[302] * n, options=[([6], 1), ([8, 7], 2), ([8, 1], 2)])
-        for n in (1, 2, 3, 4, 42, 43, 44, 106, 107, 108)
+        for n in (1, 2, 3, 4, 42, 43, 44, 106, 107, 108, 127, 128, 129, 191, 256, 511)
     ]
     # 8 null tokens + 3 separators + 10 option tokens = 21 non-prefix rows.
     branch_rows = rows + branches

@@ -2,7 +2,7 @@
 
 Example command
     python3 tools/measure_granite_systemone.py --base-port 8001 --lokal-port 8000
-Run each model with lokal v0.4.1, --ctx 4096 --parallel 1.
+Run each model with lokal v0.4.2, --ctx 4096 --parallel 1.
 Use separate idle ports on the same GPU. Only one request runs at a time.
 """
 import argparse

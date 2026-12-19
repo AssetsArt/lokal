@@ -195,6 +195,8 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
                 "attend",
                 "branch_qkv",
                 "branch_attend",
+                "context_qkv",
+                "context_project",
                 "context_stage",
                 "context_scores",
                 "context_softmax",
@@ -210,6 +212,8 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
         &source(layouts.text),
         &[
             "branch_project",
+            "context_qkv",
+            "context_project",
             "context_stage",
             "context_scores",
             "context_softmax",
@@ -520,11 +524,8 @@ impl Granite {
                 a().p(self.x).p(l.pre).p(self.y),
             )?;
         }
-        let grouped_qkv = tree || long;
         let params = if tree {
             self.input_ids + (TILE * 4) as u64
-        } else if long {
-            0
         } else {
             self.input_ids
         };
@@ -535,32 +536,24 @@ impl Granite {
             .p(l.v)
             .p(self.query)
             .p(self.kv_stage.unwrap_or(kv))
-            .i(pos as i64)
-            .p(params);
-        self.d.launch(
-            kv_ks,
-            if grouped_qkv {
-                "branch_qkv"
-            } else {
-                "qkv_project"
-            },
+            .i(pos as i64);
+        let tiled = long || (tree && batch >= 16);
+        let (kernel, grid, args) = if tiled {
             (
-                512,
-                1,
-                if grouped_qkv {
-                    batch.div_ceil(4)
-                } else {
-                    batch
-                } as u32,
-            ),
-            128,
-            0,
-            if grouped_qkv {
-                args.i(batch as i64)
-            } else {
-                args
-            },
-        )?;
+                "context_qkv",
+                (128, 1, batch.div_ceil(4) as u32),
+                args.p(if tree { params } else { 0 }).i(batch as i64),
+            )
+        } else if tree {
+            (
+                "branch_qkv",
+                (512, 1, batch.div_ceil(4) as u32),
+                args.p(params).i(batch as i64),
+            )
+        } else {
+            ("qkv_project", (512, 1, batch as u32), args.p(params))
+        };
+        self.d.launch(kv_ks, kernel, grid, 128, 0, args)?;
         if let Some(stage) = self.kv_stage {
             self.launch(
                 batch,
@@ -586,7 +579,15 @@ impl Granite {
                     .p(self.attention),
             )?;
         }
-        if grouped_qkv {
+        if tiled {
+            self.launch(
+                batch.div_ceil(4),
+                "context_project",
+                64,
+                128,
+                a().p(self.attention).p(l.o).p(self.x).i(batch as i64),
+            )?;
+        } else if tree {
             self.branch_project(batch, self.attention, l.o, self.x, 1024, 0.22, true)?;
         } else {
             self.project(batch, self.attention, l.o, self.x, 1024, 0.22, true)?;
@@ -767,6 +768,7 @@ impl Granite {
             && self.kv.is_decision(slot)
             && batch == TILE
             && pos >= 64
+            && pos % 64 == 0
             && branch.is_none_or(|v| v.1);
         self.launch(
             batch,
