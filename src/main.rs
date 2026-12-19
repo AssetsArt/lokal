@@ -29,6 +29,7 @@ Usage:
   lokal serve -m MODEL [options]          OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/models)
   lokal run   -m MODEL [options] -p TEXT  one reply to TEXT (-p -: TEXT from stdin)
   lokal rank  -m MODEL -p TEXT --choice A --choice B [--task qa|story]
+  lokal rank-ids -m MODEL                rank pre-tokenized alternatives from JSON lines on stdin
   lokal bench -m MODEL [options]          prompt-reading and writing speed
 
   e.g. lokal serve -m assetsart/lokal-n1-inkling-2-mini
@@ -650,6 +651,19 @@ fn main() {
             let (mut engine, _) = load(&a)?;
             let req = rank::Request { prompt, choices: a.choices, task: a.task };
             println!("{}", serde_json::to_string(&engine.rank(&req)?)?);
+            Ok(())
+        })(),
+        "rank-ids" => (|| -> Result<()> {
+            let (mut engine, _) = load(&a)?;
+            for line in std::io::stdin().lock().lines() {
+                let req: rank::TokenRequest = serde_json::from_str(&line?)?;
+                let input = req.validate(engine.model.max_ctx(), engine.tok.get_vocab_size(true))?;
+                let scores = engine.model.rank(0, &input)?;
+                if scores.is_empty() || scores.iter().any(|x| !x.is_finite()) {
+                    return Err("invalid score".into());
+                }
+                println!("{}", serde_json::to_string(&scores)?);
+            }
             Ok(())
         })(),
         "bench" => bench(a),

@@ -173,6 +173,13 @@ impl Cuda {
         prop
     }
 
+    /// Uploads and allocation fills use the default stream. Order the next
+    /// compute kernel after them even when another process is using the GPU.
+    pub fn wait_for_initialization(&self) -> crate::Result<()> {
+        self.stream.join(&self.ctx.default_stream())?;
+        Ok(())
+    }
+
     /// Compiles (or takes from the cache) a model's kernel source and looks up `names`; the kernels
     /// in `big_smem` may use as much dynamic shared memory as the GPU allows one block.
     pub fn kernels(&self, tag: &str, src: &str, names: &[&'static str], big_smem: &[&'static str]) -> crate::Result<Kernels> {

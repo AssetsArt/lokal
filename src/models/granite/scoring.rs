@@ -1,6 +1,6 @@
 //! The two fixed supervised choice heads. Statistics are centered over the supplied choices.
 //! Answer branches reuse the same KV prefix and overwrite the suffix from its first position.
-use super::{archive::Head, Granite, WIDTH};
+use super::{archive::Head, Granite, TILE, VOCAB, WIDTH};
 use crate::backend::Device;
 use crate::models::Model;
 use crate::rank::{Input, Task};
@@ -118,28 +118,49 @@ impl Granite {
         let first = self.logits(0)?;
         let mut out = Vec::new();
         for (tokens, chars) in &input.choices {
-            let mut z = first.clone();
+            let mut prev = first.clone();
             let mut stats = Vec::new();
             let mut sum = vec![0f32; 5 * WIDTH];
             let mut last = sum.clone();
-            for (j, &token) in tokens.iter().enumerate() {
-                stats.push(token_stats(&z, token as usize));
-                self.token(slot, token, prefix.len() + j, Some(0), capture)?;
-                z = self.logits(0)?;
+            let mut tail = sum.clone();
+            let mut ids = tokens.clone();
+            if capture {
+                ids.push(sep);
+            }
+            for (chunk, tile) in ids.chunks(TILE).enumerate() {
+                let start = chunk * TILE;
+                self.tile(slot, tile, prefix.len() + start, Some(0), capture, true)?;
+                let mut logits = vec![0f32; tile.len() * VOCAB];
+                self.d
+                    .read(self.logits, bytemuck::cast_slice_mut(&mut logits))?;
+                let mut hidden = vec![0f32; if capture { tile.len() * 5 * WIDTH } else { 0 }];
                 if capture {
                     self.d
-                        .read(self.taps, bytemuck::cast_slice_mut(&mut last))?;
-                    for (x, v) in sum.iter_mut().zip(&last) {
-                        *x += v;
+                        .read(self.taps, bytemuck::cast_slice_mut(&mut hidden))?;
+                }
+                for (j, &token) in tile.iter().enumerate() {
+                    let separator = start + j == tokens.len();
+                    if !separator {
+                        stats.push(token_stats(&prev, token as usize));
+                        prev.copy_from_slice(&logits[j * VOCAB..(j + 1) * VOCAB]);
+                    }
+                    if capture {
+                        for site in 0..5 {
+                            let base = (site * tile.len() + j) * WIDTH;
+                            let state = &hidden[base..base + WIDTH];
+                            let dst = if separator { &mut tail } else { &mut last };
+                            dst[site * WIDTH..(site + 1) * WIDTH].copy_from_slice(state);
+                            if !separator {
+                                for (x, v) in sum[site * WIDTH..].iter_mut().zip(state) {
+                                    *x += v;
+                                }
+                            }
+                        }
                     }
                 }
             }
-            let scalar = statistics(&stats, *chars, token_stats(&z, sep as usize)[0]);
+            let scalar = statistics(&stats, *chars, token_stats(&prev, sep as usize)[0]);
             let hidden = if capture {
-                let mut tail = vec![0f32; 5 * WIDTH];
-                self.token(slot, sep, prefix.len() + tokens.len(), None, true)?;
-                self.d
-                    .read(self.taps, bytemuck::cast_slice_mut(&mut tail))?;
                 pool(&sum, &last, &tail)
             } else {
                 Vec::new()

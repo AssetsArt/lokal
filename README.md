@@ -77,14 +77,23 @@ Or chat in the terminal:
 
 ## Granite text completion and choice ranking
 
-The [lokal-n1 collection](https://huggingface.co/collections/assetsart/lokal-n1-6b0ee868bdfd056c2fcdfc7b)
-includes a text-only research model based on IBM Granite. It uses shared middle layers three times per token
-and two trained choice scorers. Its download includes `model.safetensors`, `experts.zip` and the tokenizer.
-The complete download is about 809 MB. The native loader reconstructs dense FP32 experts at startup.
-Allow about 7 GB of GPU memory for one 4,096-token slot.
+The private lokal-n1 Granite checkpoint uses three passes through the same middle layers and
+two trained choice scorers. The download includes `model.safetensors`, `experts.zip` and the
+tokenizer (about 809 MB total). Use an authorized local directory or an authenticated Hub cache.
+
+The native CUDA loader keeps experts packed on device. It maps ternary and two-bit codes to
+two-bit lanes and three-bit codes to nibbles. The coefficients retain their original values.
+The kernel rotates activations using the signed Hadamard transform, then applies each
+selected expert and its low-rank correction separately. The token table and projections
+use BF16 storage only when every FP32 value in those tensors has zero low bits.
+The main arithmetic and all 48 KV planes remain FP32.
+
+A single 4,096-position slot needs about 1.45 GB for tensors and scratch buffers, excluding
+CUDA context, graph memory and allocator overhead. This is a storage calculation. Measure
+peak GPU usage on the target device, especially when enabling additional slots.
 
 ```sh
-M=assetsart/lokal-n1-granite-3.0-1b-a400m
+M=./lokal-n1-granite-3.0-1b-a400m
 ./target/release/lokal rank -m "$M" --task qa -p 'Which material conducts electricity best?' \
   --choice rubber --choice copper --choice glass --choice wood
 ./target/release/lokal rank -m "$M" --task story -p 'The gardener planted a seed and then' \
@@ -113,6 +122,30 @@ Neither model is instruction-tuned. Use `--raw` or `/v1/completions` to control 
 Images, tools, reasoning effort, draft models and compressed KV caches are unavailable. Granite uses
 FP32 KV, at most 4,096 positions and one slot by default. More slots reserve independent caches with
 `--parallel`. Their steps run sequentially. The original model uses 24 cache planes and the recurrent model uses 48.
+
+For exact evaluation inputs, `lokal rank-ids -m "$M"` reads one JSON object per line and
+writes an array of scores for each. Provide a task, prompt token IDs and a list of
+`[token_ids, character_count]` pairs. Include the leading space in answer tokenization.
+Exclude the space from the character count. Supply a fully formatted prefix.
+
+```sh
+printf '%s\n' '{"task":"story","prefix":[322,124],"options":[[[23],1],[[24],1]]}' | ./target/release/lokal rank-ids -m "$M"
+```
+
+Prompt processing runs in tiles of up to 64 tokens. In tiles of 16 or more, up to four
+tokens using the same expert share the unpacking of its weights. Single-slot incremental
+generation uses a captured CUDA graph. Set `LOKAL_NO_GRAPH=1` for a direct-launch comparison or
+`LOKAL_GRANITE_F32=1` to retain FP32 storage for the otherwise losslessly compacted weights.
+Both settings retain the compressed experts on lokal-n1 Granite.
+
+To test GPU execution with the private checkpoint, run the following from the repository
+root. The check compares synchronized and ordinary loads, FP32 and compact storage, tile
+boundaries, reordered requests and greedy completions with and without graph replay.
+
+```sh
+python3 tools/check_granite.py "$M"
+LOKAL_BENCH_SIZES=64 ./target/release/lokal bench -m "$M" --ctx 4096 -n 32
+```
 
 ## Commands
 

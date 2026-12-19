@@ -24,6 +24,8 @@ pub const BASE: Arch = Arch {
 };
 const VOCAB: usize = 49152;
 const WIDTH: usize = 1024;
+// Cap the temporary workspace independently of the configured context length.
+const TILE: usize = 64;
 
 fn validate(c: &serde_json::Value, opt: &Options) -> Result<bool> {
     let research = c["model_type"] == ARCH.model_type;
@@ -96,6 +98,7 @@ struct Granite {
     ks: Kernels,
     layers: Vec<Layer>,
     table: Ptr,
+    table_row_bytes: u64,
     norm: Ptr,
     archive: Option<Archive>,
     gates: Ptr,
@@ -103,17 +106,27 @@ struct Granite {
     slots: usize,
     kv: Ptr,
     // Only the cache and output logits persist across calls. One workspace is shared by all slots.
+    decode: Option<usize>,
+    input_ids: Ptr,
     x: Ptr,
     y: Ptr,
-    qkv: Ptr,
+    query: Ptr,
     attention: Ptr,
     ids: Ptr,
     weights: Ptr,
     inter: Ptr,
+    transformed: Ptr,
+    rank_tmp: Ptr,
+    active: Ptr,
+    groups: Ptr,
     prefix: Ptr,
     mid: Ptr,
     taps: Ptr,
     logits: Ptr,
+}
+
+fn exact_bf16(data: &[u8]) -> bool {
+    data.len() % 4 == 0 && data.chunks_exact(4).all(|w| w[0] == 0 && w[1] == 0)
 }
 
 fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
@@ -121,23 +134,6 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
     let research = validate(&cfg, o)?;
     let Gpu::Cuda(d) = gpu;
     d.set_pdl(false);
-    let ks = d.kernels(
-        "granite",
-        include_str!("nvidia/kernels.cu"),
-        &[
-            "unpack_expert",
-            "embed",
-            "granite_norm",
-            "project",
-            "rope",
-            "attend",
-            "route",
-            "gate_up",
-            "down",
-            "revisit",
-        ],
-        &[],
-    )?;
     let files = if research || dir.join("model.safetensors").is_file() {
         vec![Weights::open(dir)?]
     } else {
@@ -146,12 +142,68 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
             Weights::from_file(&dir.join("model-00002-of-00002.safetensors"))?,
         ]
     };
+    // Both pinned releases store BF16-exact projections in FP32 containers.
+    // For any other checkpoint preserve every bit by falling back to FP32.
+    let compact_key = |k: &str| {
+        k == "model.embed_tokens.weight"
+            || k.contains(".self_attn.")
+            || k.ends_with(".input_linear.weight")
+            || k.ends_with(".output_linear.weight")
+    };
+    let compact = std::env::var_os("LOKAL_GRANITE_F32").is_none()
+        && files.iter().all(|f| {
+            f.names()
+                .filter(|k| compact_key(k))
+                .all(|k| f.bytes(k).is_ok_and(exact_bf16))
+        });
+    let source = if compact {
+        concat!(
+            "#define GRANITE_BF16 1\n",
+            include_str!("nvidia/kernels.cu")
+        )
+    } else {
+        include_str!("nvidia/kernels.cu")
+    };
+    let ks = d.kernels(
+        "granite",
+        source,
+        &[
+            "set_token",
+            "greedy",
+            "pack_expert",
+            "rotate_down",
+            "group_tokens",
+            "grouped_gu",
+            "grouped_down",
+            "packed_gu",
+            "packed_down",
+            "embed",
+            "granite_norm",
+            "project",
+            "qkv_project",
+            "combine",
+            "attend",
+            "route",
+            "gate_up",
+            "down",
+            "revisit",
+        ],
+        &[],
+    )?;
     let weight = |key: &str, shape: &[usize]| -> Result<Ptr> {
         let f = files
             .iter()
             .find(|w| w.has(key))
             .ok_or_else(|| format!("missing tensor {key}"))?;
-        d.upload(f.f32_bytes(key, shape)?)
+        let raw = f.f32_bytes(key, shape)?;
+        if compact && compact_key(key) {
+            let data: Vec<u16> = raw
+                .chunks_exact(4)
+                .map(|word| u16::from_le_bytes([word[2], word[3]]))
+                .collect();
+            return d.upload(bytemuck::cast_slice(&data));
+        }
+        d.upload(raw)
     };
     let mut archive = research
         .then(|| Archive::open(&dir.join("experts.zip")))
@@ -166,9 +218,7 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
         let projection = |label: &str, name: &str, cols| -> Result<Ptr> {
             if let Some(p) = &packed {
                 let signs = weight(&format!("rotations.{i}.{label}"), &[cols])?;
-                let matrix = p.projection(d, &ks, i, label, signs)?;
-                d.free(signs)?;
-                Ok(matrix)
+                p.projection(d, &ks, i, label, signs)
             } else {
                 w(name, &[32, WIDTH, cols])
             }
@@ -206,81 +256,247 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
     };
     let slots = o.slots.max(1);
     let alloc = |n| d.alloc(n * 4);
-    Ok(Box::new(Granite {
+    let mut model = Granite {
         d: d.clone(),
         ks,
         layers,
         table,
+        table_row_bytes: if compact { 2048 } else { 4096 },
         norm,
         archive,
         gates,
         ctx: o.ctx,
         slots,
         kv: alloc(slots * if research { 48 } else { 24 } * o.ctx * WIDTH)?,
-        x: alloc(WIDTH)?,
-        y: alloc(WIDTH)?,
-        qkv: alloc(2048)?,
-        attention: alloc(WIDTH)?,
-        ids: alloc(8)?,
-        weights: alloc(8)?,
-        inter: alloc(4096)?,
-        prefix: alloc(WIDTH)?,
-        mid: alloc(WIDTH)?,
-        taps: alloc(5 * WIDTH)?,
-        logits: alloc(slots * VOCAB)?,
-    }))
+        decode: None,
+        input_ids: alloc(TILE)?,
+        x: alloc(TILE * WIDTH)?,
+        y: alloc(TILE * WIDTH)?,
+        query: alloc(TILE * WIDTH)?,
+        attention: alloc(TILE * WIDTH)?,
+        ids: alloc(TILE * 8)?,
+        weights: alloc(TILE * 8)?,
+        inter: alloc(TILE * 8192)?,
+        transformed: alloc(TILE * 4096)?,
+        rank_tmp: alloc(TILE * 8 * 12)?,
+        groups: alloc(1 + TILE * 8 + 32 * 3)?,
+        active: alloc(TILE * 16 * 12)?, // 16 Expert descriptors per token
+        prefix: alloc(TILE * WIDTH)?,
+        mid: alloc(TILE * WIDTH)?,
+        taps: alloc(TILE * 5 * WIDTH)?,
+        logits: alloc(slots.max(TILE) * VOCAB)?,
+    };
+    d.wait_for_initialization()?;
+    // Capture only the single-slot incremental path. The token and position
+    // are runtime inputs, and no host copy or allocation is part of the graph.
+    if slots == 1
+        && std::env::var_os("LOKAL_NO_GRAPH").is_none()
+        && std::env::var_os("LOKAL_PROFILE").is_none()
+    {
+        d.begin_record()?;
+        let captured = model.forward(
+            1,
+            0,
+            -1,
+            Some(0),
+            false,
+            false,
+            model.table,
+            model.input_ids,
+        );
+        let id = d.end_record()?;
+        captured?;
+        model.decode = Some(id);
+    }
+    Ok(Box::new(model))
 }
 
 impl Granite {
-    fn launch(&self, kernel: &'static str, blocks: u32, threads: u32, args: Args) -> Result<()> {
-        self.d
-            .launch(&self.ks, kernel, (blocks, 1, 1), threads, 0, args)
-    }
-
-    fn project(&self, x: Ptr, w: Ptr, y: Ptr, n: usize, scale: f32, add: bool) -> Result<()> {
-        self.launch(
-            "project",
-            (n / 8) as u32,
-            256,
-            Args::default().p(x).p(w).p(y).f(scale).i(add as i64),
+    fn launch(
+        &self,
+        batch: usize,
+        kernel: &'static str,
+        blocks: u32,
+        threads: u32,
+        args: Args,
+    ) -> Result<()> {
+        self.d.launch(
+            &self.ks,
+            kernel,
+            (blocks, 1, batch as u32),
+            threads,
+            0,
+            args,
         )
     }
 
-    fn layer(&self, l: &Layer, kv: Ptr, pos: usize) -> Result<()> {
-        let a = Args::default;
-        self.launch("granite_norm", 1, 1024, a().p(self.x).p(l.pre).p(self.y))?;
-        self.project(self.y, l.q, self.qkv, 1024, 1., false)?;
-        self.project(self.y, l.k, self.qkv + 4096, 512, 1., false)?;
-        self.project(self.y, l.v, self.qkv + 6144, 512, 1., false)?;
-        self.launch("rope", 1, 1024, a().p(self.qkv).p(kv).i(pos as i64))?;
+    fn project(
+        &self,
+        batch: usize,
+        x: Ptr,
+        w: Ptr,
+        y: Ptr,
+        n: usize,
+        scale: f32,
+        add: bool,
+    ) -> Result<()> {
         self.launch(
+            batch,
+            "project",
+            (n / 8) as u32,
+            256,
+            Args::default()
+                .p(x)
+                .p(w)
+                .p(y)
+                .f(scale)
+                .i(add as i64)
+                .i(n as i64),
+        )
+    }
+
+    fn layer(
+        &self,
+        batch: usize,
+        l: &Layer,
+        kv: Ptr,
+        pos: i32,
+        ready: bool,
+        next: Ptr,
+    ) -> Result<()> {
+        let a = Args::default;
+        if !ready {
+            self.launch(
+                batch,
+                "granite_norm",
+                1,
+                1024,
+                a().p(self.x).p(l.pre).p(self.y),
+            )?;
+        }
+        self.launch(
+            batch,
+            "qkv_project",
+            512,
+            128,
+            a().p(self.y)
+                .p(l.q)
+                .p(l.k)
+                .p(l.v)
+                .p(self.query)
+                .p(kv)
+                .i(pos as i64)
+                .p(self.input_ids),
+        )?;
+        self.launch(
+            batch,
             "attend",
             16,
             256,
-            a().p(self.qkv).p(kv).i(pos as i64).p(self.attention),
+            a().p(self.query)
+                .p(kv)
+                .i(pos as i64)
+                .p(self.input_ids)
+                .p(self.attention),
         )?;
-        self.project(self.attention, l.o, self.x, 1024, 0.22, true)?;
-        self.launch("granite_norm", 1, 1024, a().p(self.x).p(l.post).p(self.y))?;
+        self.project(batch, self.attention, l.o, self.x, 1024, 0.22, true)?;
+        let packed = self.archive.is_some();
         self.launch(
+            batch,
             "route",
             1,
             1024,
-            a().p(self.y)
+            a().p(self.x)
+                .p(l.post)
                 .p(l.router)
                 .p(l.channel)
                 .p(l.expert)
                 .p(self.ids)
-                .p(self.weights),
+                .p(self.weights)
+                .p(if packed { l.gu } else { 0 })
+                .p(if packed { self.transformed } else { self.y })
+                .p(self.rank_tmp)
+                .p(l.down)
+                .p(self.active),
         )?;
+        if packed {
+            let grouped = batch >= 16;
+            if grouped {
+                self.launch(
+                    1,
+                    "group_tokens",
+                    1,
+                    512,
+                    a().p(self.ids).p(self.groups).i((batch * 8) as i64),
+                )?;
+            }
+            let grid = |blocks| {
+                if grouped {
+                    // Rounding each expert up to four costs at most 32 * 3 extra slots.
+                    (blocks, (batch * 2 + 24) as u32, 1)
+                } else {
+                    (8, blocks, batch as u32)
+                }
+            };
+            let args = a()
+                .p(self.transformed)
+                .p(self.active)
+                .p(self.rank_tmp)
+                .p(self.inter);
+            self.d.launch(
+                &self.ks,
+                if grouped { "grouped_gu" } else { "packed_gu" },
+                grid(128),
+                128,
+                0,
+                if grouped { args.p(self.groups) } else { args },
+            )?;
+            self.launch(
+                batch,
+                "rotate_down",
+                8,
+                512,
+                a().p(self.inter)
+                    .p(self.active)
+                    .p(self.transformed)
+                    .p(self.rank_tmp),
+            )?;
+            let args = a()
+                .p(self.transformed)
+                .p(self.active)
+                .p(self.rank_tmp)
+                .p(self.weights)
+                .p(self.inter);
+            self.d.launch(
+                &self.ks,
+                if grouped {
+                    "grouped_down"
+                } else {
+                    "packed_down"
+                },
+                grid(256),
+                128,
+                0,
+                if grouped { args.p(self.groups) } else { args },
+            )?;
+            return self.launch(
+                batch,
+                "combine",
+                1,
+                1024,
+                a().p(self.inter).p(l.channel).p(self.x).p(next).p(self.y),
+            );
+        }
         self.d.launch(
             &self.ks,
             "gate_up",
-            (64, 8, 1),
+            (64, 8, batch as u32),
             256,
             0,
             a().p(self.y).p(l.gu).p(self.ids).p(self.inter),
         )?;
         self.launch(
+            batch,
             "down",
             128,
             256,
@@ -293,37 +509,81 @@ impl Granite {
         )
     }
 
-    fn token(
+    // All positions in this tile share one sequence. Each layer stores every
+    // K/V before launching attention, whose per-row bound enforces causality.
+    fn tile(
         &self,
         slot: usize,
-        token: u32,
+        tokens: &[u32],
         pos: usize,
         row: Option<usize>,
         capture: bool,
+        all_logits: bool,
     ) -> Result<()> {
-        if token as usize >= VOCAB
+        let batch = tokens.len();
+        if batch == 0
+            || batch > TILE
+            || tokens.iter().any(|&t| t as usize >= VOCAB)
             || slot >= self.slots
-            || pos >= self.ctx
-            || row.is_some_and(|r| r >= self.slots)
+            || batch > self.ctx.saturating_sub(pos)
+            || row.is_some_and(|r| r >= self.slots || (all_logits && r != 0))
         {
             return Err("Granite token, position or slot out of range".into());
         }
+        if batch == 1 && !capture && !all_logits && row == Some(0) {
+            if let Some(id) = self.decode {
+                self.launch(
+                    1,
+                    "set_token",
+                    1,
+                    1,
+                    Args::default()
+                        .p(self.input_ids)
+                        .i(tokens[0] as i64)
+                        .i(pos as i64),
+                )?;
+                return self.d.replay(id);
+            }
+        }
+        let (table, ids) = if batch == 1 {
+            (self.table + tokens[0] as u64 * self.table_row_bytes, 0)
+        } else {
+            self.d.write(self.input_ids, bytemuck::cast_slice(tokens))?;
+            (self.table, self.input_ids)
+        };
+        self.forward(
+            batch, slot, pos as i32, row, capture, all_logits, table, ids,
+        )
+    }
+
+    fn forward(
+        &self,
+        batch: usize,
+        slot: usize,
+        pos: i32,
+        row: Option<usize>,
+        capture: bool,
+        all_logits: bool,
+        table: Ptr,
+        ids: Ptr,
+    ) -> Result<()> {
         self.launch(
+            batch,
             "embed",
             1,
             1024,
-            Args::default()
-                .p(self.x)
-                .p(self.table + token as u64 * 4096),
+            Args::default().p(self.x).p(table).p(ids),
         )?;
         let repeated = self.archive.is_some();
         let depth = if repeated { 48 } else { 24 };
+        let mut ready = false;
         for step in 0..depth {
             let (i, site) = visit(step, repeated);
             if repeated {
                 match step {
-                    6 => self.d.copy(self.prefix, self.x, 4096)?,
+                    6 => self.d.copy(self.prefix, self.x, batch * 4096)?,
                     18 | 30 => self.launch(
+                        batch,
                         "revisit",
                         1,
                         1024,
@@ -337,24 +597,39 @@ impl Granite {
                 }
             }
             let kv = self.kv + ((slot * depth + step) * self.ctx * WIDTH * 4) as u64;
-            self.layer(&self.layers[i], kv, pos)?;
+            // Revisit gates modify the residual before their first layer.
+            // Other packed steps can consume the preceding fused RMSNorm.
+            let next = if repeated && !matches!(step + 1, 18 | 30 | 48) {
+                self.layers[visit(step + 1, true).0].pre
+            } else {
+                0
+            };
+            self.layer(batch, &self.layers[i], kv, pos, ready, next)?;
+            ready = next != 0;
             if repeated && (step == 11 || step == 23) {
-                self.d.copy(self.mid, self.x, 4096)?;
+                self.d.copy(self.mid, self.x, batch * 4096)?;
             }
             if capture {
                 if let Some(j) = site {
-                    self.d.copy(self.taps + (j * 4096) as u64, self.x, 4096)?;
+                    self.d
+                        .copy(self.taps + (j * batch * 4096) as u64, self.x, batch * 4096)?;
                 }
             }
         }
         if let Some(r) = row {
+            let n = if all_logits { batch } else { 1 };
             self.launch(
+                n,
                 "granite_norm",
                 1,
                 1024,
-                Args::default().p(self.x).p(self.norm).p(self.y),
+                Args::default()
+                    .p(self.x + ((batch - n) * 4096) as u64)
+                    .p(self.norm)
+                    .p(self.y),
             )?;
             self.project(
+                n,
                 self.y,
                 self.table,
                 self.logits + (r * VOCAB * 4) as u64,
@@ -401,14 +676,22 @@ impl Model for Granite {
         if !embeds.is_empty() || ids.is_empty() || ids.len() > self.ctx.saturating_sub(pos) {
             return Err("Granite expects a nonempty text prompt within the context".into());
         }
-        for (i, &id) in ids.iter().enumerate() {
-            self.token(slot, id, pos + i, (i + 1 == ids.len()).then_some(0), false)?;
+        for (i, tile) in ids.chunks(TILE).enumerate() {
+            let start = i * TILE;
+            self.tile(
+                slot,
+                tile,
+                pos + start,
+                (start + tile.len() == ids.len()).then_some(0),
+                false,
+                false,
+            )?;
         }
         Ok(())
     }
     fn step(&mut self, rows: &[(usize, u32, usize)]) -> Result<()> {
         for (row, &(slot, id, pos)) in rows.iter().enumerate() {
-            self.token(slot, id, pos, Some(row), false)?;
+            self.tile(slot, &[id], pos, Some(row), false, false)?;
         }
         Ok(())
     }
@@ -424,19 +707,33 @@ impl Model for Granite {
         Ok(out)
     }
     fn argmax(&self, rows: usize) -> Result<Vec<u32>> {
-        (0..rows)
-            .map(|r| {
-                Ok(self
-                    .logits(r)?
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .unwrap()
-                    .0 as u32)
-            })
-            .collect()
+        if rows > self.slots {
+            return Err("Granite logit row out of range".into());
+        }
+        if rows == 0 {
+            return Ok(vec![]);
+        }
+        // Reuse the input ID scratch once the queued projections have consumed it.
+        self.launch(
+            1,
+            "greedy",
+            rows as u32,
+            512,
+            Args::default().p(self.logits).p(self.input_ids),
+        )?;
+        let mut ids = vec![0u32; rows];
+        self.d
+            .read(self.input_ids, bytemuck::cast_slice_mut(&mut ids))?;
+        Ok(ids)
     }
     fn rank(&mut self, slot: usize, input: &crate::rank::Input) -> Result<Vec<f32>> {
+        if input
+            .choices
+            .iter()
+            .any(|(ids, _)| ids.iter().any(|&x| x as usize >= VOCAB))
+        {
+            return Err("Granite choice outside vocabulary".into());
+        }
         self.score(slot, input)
     }
 }
@@ -444,6 +741,14 @@ impl Model for Granite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_storage_only_when_projection_is_exact() {
+        let bytes = [0.5f32, -2., -0., 1.125];
+        assert!(exact_bf16(bytemuck::cast_slice(&bytes)));
+        assert!(!exact_bf16(&1.00001f32.to_le_bytes()));
+        assert!(!exact_bf16(&[0, 0, 0]));
+    }
+
     #[test]
     fn middle_visits_have_separate_cache_rows_and_taps() {
         let plan: Vec<_> = (0..48).map(|s| visit(s, true)).collect();

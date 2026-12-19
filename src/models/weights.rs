@@ -30,6 +30,10 @@ impl Weights {
         Ok(t.data())
     }
 
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.st.names().into_iter()
+    }
+
     pub fn has(&self, name: &str) -> bool { self.st.tensor(name).is_ok() }
 
     pub fn bytes(&self, name: &str) -> crate::Result<&[u8]> {

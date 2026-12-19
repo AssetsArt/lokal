@@ -139,10 +139,24 @@ impl<'a> Packed<'a> {
             Ok(self.device
                 + (get(k)?.data().as_ptr() as usize - self.bytes.as_ptr() as usize) as u64)
         };
-        let dst = d.alloc(32 * 1024 * cols * 4)?;
+        // Each warp consumes four groups of 32 inputs per 128-coefficient block.
+        // Preserve every integer. Only the layout changes (trits -> pairs of bits,
+        // three-bit symbols -> nibbles). Never allocate a dense expert matrix.
+        let plan = get("plan")?;
+        let count = 1024 * cols;
+        let wide = plan.data().iter().filter(|&&x| x == 255).count();
+        let ranks: usize = plan.data().iter().map(|&x| (x as i8).max(0) as usize).sum();
+        let mut codes = d.alloc((32 + wide) * count / 4)?;
+        let scales = d.alloc(32 * count / 128 * 4)?;
+        let left = d.alloc(ranks * 1024 * 4)?;
+        let right = d.alloc(ranks * cols * 4)?;
+        // The pack kernels run on the nonblocking compute stream. In
+        // particular, do not let allocation zero-fills race their writes.
+        d.wait_for_initialization()?;
+        let mut descriptors = Vec::<u64>::with_capacity(32 * 6);
         let mut counts = [0usize; 4];
         let mut offset = 0;
-        for (e, &plan) in get("plan")?.data().iter().enumerate() {
+        for (e, &plan) in plan.data().iter().enumerate() {
             let (bits, rank) = match plan as i8 {
                 -2 => (1, 0),
                 -1 => (3, 0),
@@ -154,8 +168,16 @@ impl<'a> Packed<'a> {
                 1 => (1024 * cols).div_ceil(5),
                 _ => 1024 * cols * bits / 8,
             };
+            let scale = scales + (e * count / 128 * 4) as u64;
+            let a = left + (offset * 1024 * 4) as u64;
+            let b = right + (offset * cols * 4) as u64;
+            // Must match Expert in kernels.cu.
+            descriptors.extend([codes, scale, a, b, signs, (rank as u64) << 32 | bits as u64]);
             let mut args = Args::default()
-                .p(dst + (e * 1024 * cols * 4) as u64)
+                .p(codes)
+                .p(scale)
+                .p(a)
+                .p(b)
                 .p(addr(&format!("{bits}.codes"))? + (n * bytes) as u64)
                 .p(addr(&format!("{bits}.bounds"))? + (n * cols / 4) as u64)
                 .p(addr(&format!("{bits}.scale_codes"))? + (n * cols * 4) as u64);
@@ -163,17 +185,17 @@ impl<'a> Packed<'a> {
                 args = args.p(if rank > 0 { addr(name)? } else { 0 });
             }
             args = args
-                .p(signs)
                 .i(cols as i64)
                 .i(bits as i64)
                 .i(offset as i64)
                 .i(rank as i64)
                 .f(self.gain);
-            d.launch(ks, "unpack_expert", (1024, 1, 1), 512, 0, args)?;
+            d.launch(ks, "pack_expert", (1024, 1, 1), 256, 0, args)?;
+            codes += (count / if bits == 3 { 2 } else { 4 }) as u64;
             counts[bits] += 1;
             offset += rank;
         }
-        Ok(dst)
+        d.upload(bytemuck::cast_slice(&descriptors))
     }
 }
 
