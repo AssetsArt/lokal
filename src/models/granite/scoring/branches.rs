@@ -200,7 +200,13 @@ impl Plan {
                 false,
                 model.table,
                 model.input_ids,
-                Some(selected),
+                Some((
+                    selected,
+                    tile.iter().enumerate().all(|(j, row)| {
+                        let [logical, state, start, len] = row.path.map(|i| i as usize);
+                        logical == base + j && (len == 0 || start == state)
+                    }),
+                )),
             )?;
             if selected > 0 {
                 // Once the last layer has finished, Q and attention scratch

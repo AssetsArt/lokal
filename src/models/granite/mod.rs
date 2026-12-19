@@ -99,6 +99,7 @@ struct Granite {
     ks: Kernels,
     decision_ks: Option<Kernels>,
     branch_scoring: bool,
+    long_scratch: Ptr,
     null_kv: Ptr,
     null_stats: Vec<[f32; 4]>,
     layers: Vec<Layer>,
@@ -180,6 +181,7 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
             source.push_str("#define GRANITE_BF16 1\n");
         }
         source.push_str(include_str!("nvidia/kernels.cu"));
+        source.push_str(include_str!("nvidia/context.cu"));
         source
     };
     // Only the KV writer and reader depend on precision. Both paths share
@@ -188,7 +190,16 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
         Some(d.kernels(
             "granite",
             &source(layouts.decision),
-            &["qkv_project", "attend", "branch_qkv", "branch_attend"],
+            &[
+                "qkv_project",
+                "attend",
+                "branch_qkv",
+                "branch_attend",
+                "context_stage",
+                "context_scores",
+                "context_softmax",
+                "context_values",
+            ],
             &[],
         )?)
     } else {
@@ -199,6 +210,10 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
         &source(layouts.text),
         &[
             "branch_project",
+            "context_stage",
+            "context_scores",
+            "context_softmax",
+            "context_values",
             "branch_stats",
             "branch_norm",
             "branch_qkv",
@@ -300,6 +315,14 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
         ks,
         decision_ks,
         branch_scoring,
+        long_scratch: if branch_scoring
+            && o.ctx >= 128
+            && std::env::var_os("LOKAL_NO_LONG_ATTENTION").is_none()
+        {
+            alloc(2 * o.ctx * WIDTH)?
+        } else {
+            0
+        },
         null_kv: if branch_scoring {
             alloc(48 * archive.as_ref().unwrap().null.len() * WIDTH)?
         } else {
@@ -434,6 +457,47 @@ impl Granite {
         )
     }
 
+    // A complete causal tile has 64 query tokens. Each pair of query
+    // heads shares a key/value head. Keep the exact FP32 reduction order.
+    fn long_attention(&self, ks: &Kernels, kv: Ptr, offset: i32) -> Result<()> {
+        let n = offset as u32 + TILE as u32;
+        let storage = self.long_scratch;
+        let scores = storage + n as u64 * WIDTH as u64 * 4;
+        let a = Args::default;
+        self.d.launch(
+            ks,
+            "context_stage",
+            (n / 16, 8, 1),
+            256,
+            0,
+            a().p(kv).p(storage).i(n as i64),
+        )?;
+        self.d.launch(
+            ks,
+            "context_scores",
+            (n.div_ceil(128), 8, 32),
+            128,
+            0,
+            a().p(self.query).p(storage).i(offset as i64).p(scores),
+        )?;
+        self.d.launch(
+            ks,
+            "context_softmax",
+            (1024, 1, 1),
+            256,
+            0,
+            a().p(scores).i(offset as i64),
+        )?;
+        self.d.launch(
+            ks,
+            "context_values",
+            (64, 8, 1),
+            256,
+            0,
+            a().p(scores).p(storage).i(offset as i64).p(self.attention),
+        )
+    }
+
     fn layer(
         &self,
         batch: usize,
@@ -444,6 +508,7 @@ impl Granite {
         ready: bool,
         next: Ptr,
         tree: bool,
+        long: bool,
     ) -> Result<()> {
         let a = Args::default;
         if !ready {
@@ -455,8 +520,11 @@ impl Granite {
                 a().p(self.x).p(l.pre).p(self.y),
             )?;
         }
+        let grouped_qkv = tree || long;
         let params = if tree {
             self.input_ids + (TILE * 4) as u64
+        } else if long {
+            0
         } else {
             self.input_ids
         };
@@ -471,11 +539,27 @@ impl Granite {
             .p(params);
         self.d.launch(
             kv_ks,
-            if tree { "branch_qkv" } else { "qkv_project" },
-            (512, 1, if tree { batch.div_ceil(4) } else { batch } as u32),
+            if grouped_qkv {
+                "branch_qkv"
+            } else {
+                "qkv_project"
+            },
+            (
+                512,
+                1,
+                if grouped_qkv {
+                    batch.div_ceil(4)
+                } else {
+                    batch
+                } as u32,
+            ),
             128,
             0,
-            if tree { args.i(batch as i64) } else { args },
+            if grouped_qkv {
+                args.i(batch as i64)
+            } else {
+                args
+            },
         )?;
         if let Some(stage) = self.kv_stage {
             self.launch(
@@ -486,19 +570,23 @@ impl Granite {
                 a().p(stage).p(kv).i(pos as i64).p(self.input_ids),
             )?;
         }
-        self.d.launch(
-            kv_ks,
-            if tree { "branch_attend" } else { "attend" },
-            (16, 1, batch as u32),
-            256,
-            0,
-            a().p(self.query)
-                .p(kv)
-                .i(pos as i64)
-                .p(params)
-                .p(self.attention),
-        )?;
-        if tree {
+        if long {
+            self.long_attention(kv_ks, kv, pos)?;
+        } else {
+            self.d.launch(
+                kv_ks,
+                if tree { "branch_attend" } else { "attend" },
+                (16, 1, batch as u32),
+                256,
+                0,
+                a().p(self.query)
+                    .p(kv)
+                    .i(pos as i64)
+                    .p(params)
+                    .p(self.attention),
+            )?;
+        }
+        if grouped_qkv {
             self.branch_project(batch, self.attention, l.o, self.x, 1024, 0.22, true)?;
         } else {
             self.project(batch, self.attention, l.o, self.x, 1024, 0.22, true)?;
@@ -672,8 +760,14 @@ impl Granite {
         all_logits: bool,
         table: Ptr,
         ids: Ptr,
-        branch_rows: Option<usize>,
+        branch: Option<(usize, bool)>,
     ) -> Result<()> {
+        let branch_rows = branch.map(|v| v.0);
+        let long = self.long_scratch != 0
+            && self.kv.is_decision(slot)
+            && batch == TILE
+            && pos >= 64
+            && branch.is_none_or(|v| v.1);
         self.launch(
             batch,
             "embed",
@@ -725,6 +819,7 @@ impl Granite {
                 ready,
                 next,
                 branch_rows.is_some(),
+                long,
             )?;
             ready = next != 0;
             if repeated && (step == 11 || step == 23) {

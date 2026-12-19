@@ -274,7 +274,7 @@ extern "C" __global__ void branch_qkv(const float *x, const Weight *q, const Wei
             if(z>=count) break;
             float a=dot.v[r];
             if(row<1536) {
-                float theta=int(paths[z].x)*powf(10000.f,-pair/32.f);
+                float theta=(paths ? int(paths[z].x) : offset+z)*powf(10000.f,-pair/32.f);
                 float b=half_pair[warp^2][r];
                 a=a*cosf(theta)+(warp<2 ? -b : b)*sinf(theta);
             }
