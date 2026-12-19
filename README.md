@@ -57,8 +57,7 @@ Start Granite once, then try either example in another terminal.
 ./lokal serve -m lokal-n1-granite
 ```
 
-<details>
-<summary><b>Text completion</b> · <code>POST /v1/completions</code></summary>
+### Text completion · `POST /v1/completions`
 
 ```sh
 curl -s http://127.0.0.1:8000/v1/completions \
@@ -72,10 +71,7 @@ curl -s http://127.0.0.1:8000/v1/completions \
 
 In our test, `choices[0].text` continued the sentence with `10:30`.
 
-</details>
-
-<details>
-<summary><b>System One decisions</b> · <code>POST /v1/systemone</code></summary>
+### System One decisions · `POST /v1/systemone`
 
 ```sh
 curl -s http://127.0.0.1:8000/v1/systemone \
@@ -92,6 +88,6 @@ In our test, `answers.metal.noul` was **0.9784**. Values closer to 1 favor yes.
 
 [More examples](docs/guide.md#system-one-for-text-and-json) cover label selection and ordered scores.
 
-</details>
+---
 
 [Granite paper](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m/resolve/main/lokal-n1-granite.pdf) · [Build from source](docs/guide.md#build-from-source) · [Migrating from v0.3.0](docs/guide.md#migrating-from-v030) · [MIT license](LICENSE)
