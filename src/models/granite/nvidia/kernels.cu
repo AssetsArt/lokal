@@ -207,15 +207,99 @@ extern "C" __global__ void qkv_project(const float *x, const Weight *q, const We
     }
 }
 
+// A packed row contains its logical position, the state length, the
+// physical start of its question and that question's length. K/V storage
+// stays contiguous. Attention reads only the ancestors in the original order.
+__device__ __forceinline__ int ancestor(uint4 path, int physical, int p) {
+    if (p<int(path.y)) return p;
+    if (p<int(path.y+path.w)) return int(path.z)+p-int(path.y);
+    return physical+p-int(path.x);
+}
+
+// Reuse a weight across four independent tokens. Retain the same warp
+// reduction and per-lane multiply-add order as project_dot.
+constexpr int ROWS=4;
+struct RowDots { float v[ROWS]; };
+__device__ __forceinline__ RowDots row_dots(const float *x, const Weight *w, int first, int count) {
+    RowDots a={};
+    #pragma unroll 8
+    for(int j=0;j<1024;j+=32) {
+        int k=j+threadIdx.x%32;
+        float v=value(w[k]);
+        #pragma unroll
+        for (int r=0;r<ROWS;r++) a.v[r]+=x[min(first+r,count-1)*1024+k]*v;
+    }
+    #pragma unroll
+    for(int r=0;r<ROWS;r++) a.v[r]=sum(a.v[r]);
+    return a;
+}
+
+extern "C" __global__ void branch_project(const float *x, const Weight *matrix, float *out,
+                                            float scale, int residual, int stride, int count) {
+    int first=blockIdx.z*ROWS, row=blockIdx.x*8+threadIdx.x/32;
+    auto a=row_dots(x,matrix+row*1024,first,count);
+    if(threadIdx.x%32==0) {
+        #pragma unroll
+        for (int r=0;r<ROWS;r++) if (first+r<count) {
+            int dst=(first+r)*stride+row;
+            out[dst]=(residual ? out[dst] : 0.f)+scale*a.v[r];
+        }
+    }
+}
+
+extern "C" __global__ void branch_norm(const float *x, const float *w, float *y, const unsigned *indices) {
+    int z=blockIdx.z, i=threadIdx.x;
+    float v=x[indices[z]*1024+i];
+    y[z*1024+i]=v*rsqrtf(ms(v)+1.e-6f)*w[i];
+}
+
+extern "C" __global__ void branch_qkv(const float *x, const Weight *q, const Weight *k,
+                                      const Weight *v, float *out, unsigned char *kv,
+                                      int offset, const uint4 *paths, int count) {
+    int first=blockIdx.z*ROWS, warp=threadIdx.x/32, h=blockIdx.x/16;
+    int pair=2*(blockIdx.x%16)+warp%2;
+    int row=h*64+pair+(warp/2)*32;
+    const Weight *m=row<1024 ? q+row*1024 : row<1536 ? k+(row-1024)*1024 : v+(row-1536)*1024;
+    auto dot=row_dots(x,m,first,count);
+    __shared__ float half_pair[4][ROWS];
+    if(!(threadIdx.x%32)) {
+        #pragma unroll
+        for(int r=0;r<ROWS;r++) half_pair[warp][r]=dot.v[r];
+    }
+    __syncthreads();
+    if(threadIdx.x%32==0) {
+        #pragma unroll
+        for(int r=0;r<ROWS;r++) {
+            int z=first+r;
+            if(z>=count) break;
+            float a=dot.v[r];
+            if(row<1536) {
+                float theta=int(paths[z].x)*powf(10000.f,-pair/32.f);
+                float b=half_pair[warp^2][r];
+                a=a*cosf(theta)+(warp<2 ? -b : b)*sinf(theta);
+            }
+            if(row<1024) out[z*1024+row]=a;
+            else ((float*)(kv+kv_offset(offset+z)))[row-1024]=a;
+        }
+    }
+}
+
 // One block per query head. Eight warps split the causal prefix, including this token.
-extern "C" __global__ void attend(const float *q, const unsigned char *kv, int pos, const unsigned *params, float *out) {
+template<bool tree>
+__device__ __forceinline__ void attention(const float *q, const unsigned char *kv, int pos, const unsigned *params, float *out) {
     if (pos<0) pos=params[1];
     int z=blockIdx.z; q+=z*1024; out+=z*1024; pos+=z;
+    int physical=pos;
+    uint4 path={};
+    if constexpr(tree) {
+        path=((const uint4*)params)[z];
+        pos=int(path.x);
+    }
     __shared__ float scores[4096];
     __shared__ float inv;
     int t=threadIdx.x, h=blockIdx.x, group=(h/2)*64;
     for(int p=t/32; p<=pos; p+=8) {
-        const unsigned char *row=kv+kv_offset(p);
+        const unsigned char *row=kv+kv_offset(tree ? ancestor(path,physical,p) : p);
         int j=t%32;
         float v=0.f;
         #pragma unroll
@@ -244,10 +328,18 @@ extern "C" __global__ void attend(const float *q, const unsigned char *kv, int p
     }
     __syncthreads();
     float v=0;
-    for(int p=t/64;p<=pos;p+=4) v+=scores[p]*inv*kv_read(kv+kv_offset(p),512+group+t%64);
+    for(int p=t/64;p<=pos;p+=4) v+=scores[p]*inv*kv_read(kv+kv_offset(tree ? ancestor(path,physical,p) : p),512+group+t%64);
     partial[t]=v;
     __syncthreads();
     if(t<64) out[h*64+t]=(partial[t]+partial[t+64])+(partial[t+128]+partial[t+192]);
+}
+
+extern "C" __global__ void attend(const float *q, const unsigned char *kv, int pos, const unsigned *params, float *out) {
+    attention<false>(q,kv,pos,params,out);
+}
+
+extern "C" __global__ void branch_attend(const float *q, const unsigned char *kv, int pos, const unsigned *params, float *out) {
+    attention<true>(q,kv,pos,params,out);
 }
 
 // The signs are shared across all experts of a projection. Ping-pong

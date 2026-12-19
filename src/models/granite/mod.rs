@@ -98,6 +98,7 @@ struct Granite {
     d: Arc<Cuda>,
     ks: Kernels,
     decision_ks: Option<Kernels>,
+    branch_scoring: bool,
     layers: Vec<Layer>,
     table: Ptr,
     table_row_bytes: u64,
@@ -185,7 +186,7 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
         Some(d.kernels(
             "granite",
             &source(layouts.decision),
-            &["qkv_project", "attend"],
+            &["qkv_project", "attend", "branch_qkv", "branch_attend"],
             &[],
         )?)
     } else {
@@ -195,6 +196,10 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
         "granite",
         &source(layouts.text),
         &[
+            "branch_project",
+            "branch_norm",
+            "branch_qkv",
+            "branch_attend",
             "set_token",
             "greedy",
             "pack_expert",
@@ -288,6 +293,9 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
         d: d.clone(),
         ks,
         decision_ks,
+        branch_scoring: research
+            && o.kv_bits.unwrap_or(32) == 32
+            && std::env::var_os("LOKAL_SERIAL_CHOICES").is_none(),
         layers,
         table,
         table_row_bytes: if compact { 2048 } else { 4096 },
@@ -303,7 +311,7 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
             None
         },
         decode: None,
-        input_ids: alloc(TILE)?,
+        input_ids: alloc(TILE * 6)?, // IDs, four path words and a logit index per row
         x: alloc(TILE * WIDTH)?,
         y: alloc(TILE * WIDTH)?,
         query: alloc(TILE * WIDTH)?,
@@ -337,6 +345,7 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
             false,
             model.table,
             model.input_ids,
+            None,
         );
         let id = d.end_record()?;
         captured?;
@@ -389,6 +398,32 @@ impl Granite {
         )
     }
 
+    fn branch_project(
+        &self,
+        count: usize,
+        x: Ptr,
+        matrix: Ptr,
+        out: Ptr,
+        stride: usize,
+        scale: f32,
+        add: bool,
+    ) -> Result<()> {
+        self.launch(
+            count.div_ceil(4),
+            "branch_project",
+            (stride / 8) as u32,
+            256,
+            Args::default()
+                .p(x)
+                .p(matrix)
+                .p(out)
+                .f(scale)
+                .i(add as i64)
+                .i(stride as i64)
+                .i(count as i64),
+        )
+    }
+
     fn layer(
         &self,
         batch: usize,
@@ -398,6 +433,7 @@ impl Granite {
         pos: i32,
         ready: bool,
         next: Ptr,
+        tree: bool,
     ) -> Result<()> {
         let a = Args::default;
         if !ready {
@@ -409,20 +445,27 @@ impl Granite {
                 a().p(self.x).p(l.pre).p(self.y),
             )?;
         }
+        let params = if tree {
+            self.input_ids + (TILE * 4) as u64
+        } else {
+            self.input_ids
+        };
+        let args = a()
+            .p(self.y)
+            .p(l.q)
+            .p(l.k)
+            .p(l.v)
+            .p(self.query)
+            .p(self.kv_stage.unwrap_or(kv))
+            .i(pos as i64)
+            .p(params);
         self.d.launch(
             kv_ks,
-            "qkv_project",
-            (512, 1, batch as u32),
+            if tree { "branch_qkv" } else { "qkv_project" },
+            (512, 1, if tree { batch.div_ceil(4) } else { batch } as u32),
             128,
             0,
-            a().p(self.y)
-                .p(l.q)
-                .p(l.k)
-                .p(l.v)
-                .p(self.query)
-                .p(self.kv_stage.unwrap_or(kv))
-                .i(pos as i64)
-                .p(self.input_ids),
+            if tree { args.i(batch as i64) } else { args },
         )?;
         if let Some(stage) = self.kv_stage {
             self.launch(
@@ -435,17 +478,21 @@ impl Granite {
         }
         self.d.launch(
             kv_ks,
-            "attend",
+            if tree { "branch_attend" } else { "attend" },
             (16, 1, batch as u32),
             256,
             0,
             a().p(self.query)
                 .p(kv)
                 .i(pos as i64)
-                .p(self.input_ids)
+                .p(params)
                 .p(self.attention),
         )?;
-        self.project(batch, self.attention, l.o, self.x, 1024, 0.22, true)?;
+        if tree {
+            self.branch_project(batch, self.attention, l.o, self.x, 1024, 0.22, true)?;
+        } else {
+            self.project(batch, self.attention, l.o, self.x, 1024, 0.22, true)?;
+        }
         let packed = self.archive.is_some();
         self.launch(
             batch,
@@ -601,7 +648,7 @@ impl Granite {
             (self.table, self.input_ids)
         };
         self.forward(
-            batch, slot, pos as i32, row, capture, all_logits, table, ids,
+            batch, slot, pos as i32, row, capture, all_logits, table, ids, None,
         )
     }
 
@@ -615,6 +662,7 @@ impl Granite {
         all_logits: bool,
         table: Ptr,
         ids: Ptr,
+        branch_rows: Option<usize>,
     ) -> Result<()> {
         self.launch(
             batch,
@@ -658,7 +706,16 @@ impl Granite {
             } else {
                 0
             };
-            self.layer(batch, &self.layers[i], kv_ks, kv, pos, ready, next)?;
+            self.layer(
+                batch,
+                &self.layers[i],
+                kv_ks,
+                kv,
+                pos,
+                ready,
+                next,
+                branch_rows.is_some(),
+            )?;
             ready = next != 0;
             if repeated && (step == 11 || step == 23) {
                 self.d.copy(self.mid, self.x, batch * 4096)?;
@@ -670,7 +727,22 @@ impl Granite {
                 }
             }
         }
-        if let Some(r) = row {
+        if let Some(n) = branch_rows {
+            if n > 0 {
+                self.launch(
+                    n,
+                    "branch_norm",
+                    1,
+                    1024,
+                    Args::default()
+                        .p(self.x)
+                        .p(self.norm)
+                        .p(self.y)
+                        .p(self.input_ids + (5 * TILE * 4) as u64),
+                )?;
+                self.branch_project(n, self.y, self.table, self.logits, VOCAB, 1. / 6., false)?;
+            }
+        } else if let Some(r) = row {
             let n = if all_logits { batch } else { 1 };
             self.launch(
                 n,

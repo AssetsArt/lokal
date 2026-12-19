@@ -7,11 +7,13 @@ use crate::models::Model;
 use crate::Result;
 use half::f16;
 
+mod branches;
+
 fn rounded(x: f32) -> f32 {
     f16::from_f32(x).to_f32()
 }
 
-fn token_stats(z: &[f32], id: usize) -> [f32; 4] {
+fn distribution(z: &[f32]) -> [f32; 3] {
     let best = z.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let (mut den, mut moment) = (0f64, 0f64);
     for &v in z {
@@ -21,12 +23,20 @@ fn token_stats(z: &[f32], id: usize) -> [f32; 4] {
         moment += p * d;
     }
     let log = den.ln() as f32;
+    [best, log, log - (moment / den) as f32]
+}
+
+fn sample(z: &[f32], id: usize, [best, log, entropy]: [f32; 3]) -> [f32; 4] {
     [
         z[id] - best - log,
         -log,
-        log - (moment / den) as f32,
+        entropy,
         (z[id] == best) as u8 as f32,
     ]
+}
+
+fn token_stats(z: &[f32], id: usize) -> [f32; 4] {
+    sample(z, id, distribution(z))
 }
 
 fn statistics(values: &[[f32; 4]], chars: usize, stop: f32) -> Vec<f32> {
@@ -184,6 +194,13 @@ impl Granite {
         state: &[u32],
         questions: &[Input],
     ) -> Result<Vec<Vec<f32>>> {
+        if self.branch_scoring {
+            if let Some(tree) =
+                branches::Plan::new(self.ctx, state, questions, self.archive.as_ref().unwrap())
+            {
+                return tree.evaluate(self, slot, questions);
+            }
+        }
         let sep = self.archive.as_ref().map_or(203, |a| a.sep);
         // The QA head compares choices to a content-free prompt. Compute all
         // those small baselines first, before installing the shared state KV.
