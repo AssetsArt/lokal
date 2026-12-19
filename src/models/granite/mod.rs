@@ -197,6 +197,7 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
         &source(layouts.text),
         &[
             "branch_project",
+            "branch_stats",
             "branch_norm",
             "branch_qkv",
             "branch_attend",

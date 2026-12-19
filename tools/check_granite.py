@@ -42,6 +42,7 @@ def main():
             input=stdin, text=True, env={**env, **settings},
         )
 
+    os.environ.pop("LOKAL_SERIAL_CHOICES", None)
     rows = list(cases())
 
     def score(inputs, ctx, *flags, **settings):
@@ -55,6 +56,21 @@ def main():
             if len(scores) != len(row["options"]) or not all(map(math.isfinite, scores)):
                 raise ValueError("malformed ranking result")
         return answers
+
+    # First compare disjoint causal paths to the pre-existing serial scorer.
+    # Include partial projection groups and tiles ending exactly on a boundary.
+    branches = [
+        dict(task="qa", prefix=[302] * n, options=[([6], 1), ([8, 7], 2), ([8, 1], 2)])
+        for n in (1, 2, 3, 4, 42, 43, 44, 106, 107, 108)
+    ]
+    # 8 null tokens + 3 separators + 10 option tokens = 21 non-prefix rows.
+    branch_rows = rows + branches
+    serial = score(branch_rows, 4096, LOKAL_SERIAL_CHOICES="1")
+    if score(branch_rows, 4096) != serial:
+        raise ValueError("batched and serial choice scores differ")
+    if score(branch_rows, 4096, "--kv-static", "--kv-bits", "32") != serial:
+        raise ValueError("static FP32 choice scores differ from serial")
+    print(f"Passed {len(branch_rows)} batched vs serial choices on dynamic and static FP32")
 
     # Reuse slots in different orders. Compare against forced synchronization
     # to catch initialization mistakes with nonblocking CUDA streams.

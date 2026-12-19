@@ -653,3 +653,55 @@ extern "C" __global__ void greedy(const float *logits, unsigned *ids) {
         if(!t) ids[blockIdx.x]=unsigned(best);
     }
 }
+
+// One block per distinct distribution. Retain the FP32 subtraction and
+// double-precision exponential and moments used by the reference scorer.
+// Multiple outgoing tokens (e.g. every first choice) share one reduction.
+extern "C" __global__ void branch_stats(const float *logits, const unsigned *edges, float4 *stats) {
+    int t=threadIdx.x, lane=t%32, warp=t/32;
+    const float *row=logits+blockIdx.x*49152;
+    __shared__ float maxima[32], best, logz, entropy;
+    __shared__ double sums[32], moments[32];
+    float hi=-3.402823e38f;
+    for(int j=t;j<49152;j+=1024) hi=fmaxf(hi,row[j]);
+    for(int i=16;i;i>>=1) hi=fmaxf(hi,__shfl_down_sync(0xffffffff,hi,i));
+    if(!lane) maxima[warp]=hi;
+    __syncthreads();
+    if(!warp) {
+        hi=maxima[lane];
+        for(int i=16;i;i>>=1) hi=fmaxf(hi,__shfl_down_sync(0xffffffff,hi,i));
+        if(!lane) best=hi;
+    }
+    __syncthreads();
+    double den=0.,moment=0.;
+    #pragma unroll 4
+    for(int j=t;j<49152;j+=1024) {
+        double d=double(row[j]-best);
+        double p=exp(d);
+        den+=p;
+        moment+=p*d;
+    }
+    for(int i=16;i;i>>=1) {
+        den+=__shfl_down_sync(0xffffffff,den,i);
+        moment+=__shfl_down_sync(0xffffffff,moment,i);
+    }
+    if(!lane) { sums[warp]=den; moments[warp]=moment; }
+    __syncthreads();
+    if(!warp) {
+        den=sums[lane]; moment=moments[lane];
+        for(int i=16;i;i>>=1) {
+            den+=__shfl_down_sync(0xffffffff,den,i);
+            moment+=__shfl_down_sync(0xffffffff,moment,i);
+        }
+        if(!lane) {
+            logz=float(log(den));
+            entropy=logz-float(moment/den);
+        }
+    }
+    __syncthreads();
+    const unsigned *ids=edges+gridDim.x+1;
+    for(unsigned i=edges[blockIdx.x]+t;i<edges[blockIdx.x+1];i+=1024) {
+        float v=row[ids[i]];
+        stats[i]=make_float4(v-best-logz,-logz,entropy,float(v==best));
+    }
+}

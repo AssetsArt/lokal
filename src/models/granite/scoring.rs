@@ -1,5 +1,5 @@
 //! The two fixed supervised choice heads. Statistics are centered over the supplied choices.
-//! Answer branches reuse the same KV prefix and overwrite the suffix from its first position.
+//! Batch branches that fit one slot. Otherwise overwrite the suffix for each choice.
 use super::{archive::Head, Granite, TILE, VOCAB, WIDTH};
 use crate::backend::Device;
 use crate::decision::{Input, Task};
@@ -13,7 +13,7 @@ fn rounded(x: f32) -> f32 {
     f16::from_f32(x).to_f32()
 }
 
-fn distribution(z: &[f32]) -> [f32; 3] {
+fn token_stats(z: &[f32], id: usize) -> [f32; 4] {
     let best = z.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let (mut den, mut moment) = (0f64, 0f64);
     for &v in z {
@@ -23,20 +23,13 @@ fn distribution(z: &[f32]) -> [f32; 3] {
         moment += p * d;
     }
     let log = den.ln() as f32;
-    [best, log, log - (moment / den) as f32]
-}
-
-fn sample(z: &[f32], id: usize, [best, log, entropy]: [f32; 3]) -> [f32; 4] {
+    let entropy = log - (moment / den) as f32;
     [
         z[id] - best - log,
         -log,
         entropy,
         (z[id] == best) as u8 as f32,
     ]
-}
-
-fn token_stats(z: &[f32], id: usize) -> [f32; 4] {
-    sample(z, id, distribution(z))
 }
 
 fn statistics(values: &[[f32; 4]], chars: usize, stop: f32) -> Vec<f32> {

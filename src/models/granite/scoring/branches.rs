@@ -1,5 +1,6 @@
 //! Batch disjoint causal paths for a decision. There is no reuse between requests.
 use super::*;
+use crate::backend::cuda::Args;
 use crate::models::granite::archive::Archive;
 
 struct Row {
@@ -162,18 +163,38 @@ impl Plan {
                 Some(selected),
             )?;
             if selected > 0 {
-                let mut z = vec![0f32; selected * VOCAB];
+                // Once the last layer has finished, Q and attention scratch
+                // can hold the edge list and four statistics per edge. One
+                // answer edge per plan row bounds both buffers by the context.
+                let mut edges = vec![0u32; selected + 1];
+                let mut indices = Vec::new();
+                for (k, row) in tile.iter().filter(|r| !r.targets.is_empty()).enumerate() {
+                    for &(token, index) in &row.targets {
+                        edges.push(token);
+                        indices.push(index);
+                    }
+                    edges[k + 1] = indices.len() as u32;
+                }
+                let mut values = vec![[0f32; 4]; indices.len()];
+                if edges.len() > TILE * WIDTH || values.len() * 4 > TILE * WIDTH {
+                    return Err("Granite choice statistics exceed scratch space".into());
+                }
+                model.d.write(model.query, bytemuck::cast_slice(&edges))?;
+                model.launch(
+                    1,
+                    "branch_stats",
+                    selected as u32,
+                    1024,
+                    Args::default()
+                        .p(model.logits)
+                        .p(model.query)
+                        .p(model.attention),
+                )?;
                 model
                     .d
-                    .read(model.logits, bytemuck::cast_slice_mut(&mut z))?;
-                for (logits, row) in z
-                    .chunks_exact(VOCAB)
-                    .zip(tile.iter().filter(|r| !r.targets.is_empty()))
-                {
-                    let dist = distribution(logits);
-                    for &(token, index) in &row.targets {
-                        self.stats[index] = sample(logits, token as usize, dist);
-                    }
+                    .read(model.attention, bytemuck::cast_slice_mut(&mut values))?;
+                for (index, value) in indices.into_iter().zip(values) {
+                    self.stats[index] = value;
                 }
             }
             model.d.read(
@@ -240,5 +261,106 @@ impl Plan {
             results.push(classify(head, &features));
         }
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn archive() -> Archive {
+        let head = || Head {
+            scalar: vec![],
+            hidden: vec![],
+        };
+        Archive {
+            experts: vec![],
+            channel: vec![],
+            gains: vec![],
+            gates: vec![],
+            qa: head(),
+            story: head(),
+            null: vec![40, 41, 42],
+            sep: 203,
+            gain: 1.,
+        }
+    }
+    fn question(task: Task, id: u32) -> Input {
+        Input {
+            task,
+            prefix: vec![id, id + 1],
+            choices: vec![(vec![5, 6], 2), (vec![5], 1)],
+        }
+    }
+    // Reconstruct a complete visible sequence from a row's four path words.
+    fn visible(plan: &Plan, index: usize) -> Vec<u32> {
+        let [pos, state, question, len] = plan.rows[index].path.map(|x| x as usize);
+        let mut seq = plan.rows[..state]
+            .iter()
+            .map(|r| r.token)
+            .collect::<Vec<_>>();
+        seq.extend(plan.rows[question..question + len].iter().map(|r| r.token));
+        let first = index + 1 - (pos + 1 - seq.len());
+        seq.extend(plan.rows[first..=index].iter().map(|r| r.token));
+        seq
+    }
+
+    #[test]
+    fn isolate_questions_priors_and_answers() {
+        let a = archive();
+        let qs = [
+            question(Task::Qa, 12),
+            question(Task::Story, 15),
+            question(Task::Qa, 18),
+        ];
+        let shared = vec![9; 63];
+        let p = Plan::new(4096, &shared, &qs, &a).unwrap();
+        assert_eq!(p.rows.len(), 63 + 3 + 3 * (2 + 5) + 2 * 3);
+        let mut stats = vec![0; p.stats.len()];
+        for (i, r) in p.rows.iter().enumerate() {
+            for &(token, key) in &r.targets {
+                assert_eq!(stats[key], 0);
+                stats[key] = token;
+                assert_eq!(visible(&p, i).len(), r.path[0] as usize + 1);
+            }
+        }
+        let mut answers = p.answers.iter();
+        for q in &qs {
+            for (tokens, _) in &q.choices {
+                let ans = answers.next().unwrap();
+                assert_eq!(ans.prior.is_some(), q.task == Task::Qa);
+                let mut suffix = tokens.clone();
+                suffix.push(a.sep);
+                let mut path = shared.clone();
+                path.extend(&q.prefix);
+                for (j, &t) in suffix.iter().enumerate() {
+                    path.push(t);
+                    assert_eq!(visible(&p, ans.first + j), path);
+                    assert_eq!(stats[ans.stat + j], t);
+                    if let Some(offset) = ans.prior {
+                        assert_eq!(stats[offset + j], t);
+                        if j < tokens.len() {
+                            let mut prior = a.null.clone();
+                            prior.extend(&tokens[..=j]);
+                            assert_eq!(visible(&p, ans.first - tokens.len() + j), prior);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(answers.next().is_none());
+        assert!(!stats.contains(&0));
+    }
+
+    #[test]
+    fn branch_budget_counts_null_and_separator_rows() {
+        let a = archive();
+        let qs = [question(Task::Qa, 1)];
+        assert!(Plan::new(12, &[], &qs, &a).is_none());
+        let p = Plan::new(13, &[], &qs, &a).unwrap();
+        assert_eq!(p.rows.len(), 13);
+        assert_eq!(visible(&p, 12), vec![1, 2, 5, 203]);
+        let qs = [question(Task::Story, 1)];
+        assert_eq!(Plan::new(7, &[], &qs, &a).unwrap().rows.len(), 7);
     }
 }
