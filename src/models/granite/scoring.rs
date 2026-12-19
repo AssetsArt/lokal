@@ -1,0 +1,207 @@
+//! The two fixed supervised choice heads. Statistics are centered over the supplied choices.
+//! Answer branches reuse the same KV prefix and overwrite the suffix from its first position.
+use super::{archive::Head, Granite, WIDTH};
+use crate::backend::Device;
+use crate::models::Model;
+use crate::rank::{Input, Task};
+use crate::Result;
+use half::f16;
+
+fn rounded(x: f32) -> f32 {
+    f16::from_f32(x).to_f32()
+}
+
+fn token_stats(z: &[f32], id: usize) -> [f32; 4] {
+    let best = z.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let (mut den, mut moment) = (0f64, 0f64);
+    for &v in z {
+        let d = (v - best) as f64;
+        let p = d.exp();
+        den += p;
+        moment += p * d;
+    }
+    let log = den.ln() as f32;
+    [
+        z[id] - best - log,
+        -log,
+        log - (moment / den) as f32,
+        (z[id] == best) as u8 as f32,
+    ]
+}
+
+fn statistics(values: &[[f32; 4]], chars: usize, stop: f32) -> Vec<f32> {
+    let n = values.len() as f32;
+    let mut sums = [0f32; 4];
+    let (mut lo, mut hi, mut sq) = (f32::INFINITY, f32::NEG_INFINITY, 0f32);
+    for v in values {
+        for j in 0..4 {
+            sums[j] += v[j];
+        }
+        lo = lo.min(v[0]);
+        hi = hi.max(v[0]);
+        sq += v[0] * v[0];
+    }
+    let total = sums[0];
+    let mean = total / n;
+    vec![
+        total / chars as f32,
+        mean,
+        total,
+        values[0][0],
+        values[values.len() - 1][0],
+        lo,
+        hi,
+        (sq / n - mean * mean).max(0.).sqrt(),
+        sums[1] / n,
+        sums[2] / n,
+        sums[3] / n,
+        stop,
+        n.ln(),
+        (chars as f32).ln(),
+        total / n.sqrt(),
+        (total + stop) / (n + 1.),
+    ]
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn pool(sum: &[f32], last: &[f32], sep: &[f32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(15 * WIDTH);
+    for i in 0..5 {
+        for state in [sum, last, sep] {
+            let x = &state[i * WIDTH..(i + 1) * WIDTH];
+            let scale = 32. / dot(x, x).sqrt().max(1e-12);
+            out.extend(x.iter().map(|v| rounded(v * scale)));
+        }
+    }
+    out
+}
+
+struct Features {
+    scalar: Vec<f32>,
+    hidden: Vec<f32>,
+}
+
+fn classify(head: &Head, rows: &[Features]) -> Vec<f32> {
+    let n = rows.len() as f32;
+    let width = head.scalar.len() / 2;
+    let mut out: Vec<_> = rows.iter().map(|x| dot(&x.hidden, &head.hidden)).collect();
+    for j in 0..width {
+        let mean = rows.iter().map(|x| rounded(x.scalar[j])).sum::<f32>() / n;
+        let rms = (rows
+            .iter()
+            .map(|x| (rounded(x.scalar[j]) - mean).powi(2))
+            .sum::<f32>()
+            / n)
+            .sqrt()
+            .max(0.01);
+        for (score, x) in out.iter_mut().zip(rows) {
+            let centered = rounded(x.scalar[j]) - mean;
+            *score += centered * head.scalar[j] + (centered / rms) * head.scalar[j + width];
+        }
+    }
+    out
+}
+
+impl Granite {
+    fn features(
+        &mut self,
+        slot: usize,
+        prefix: &[u32],
+        input: &Input,
+        capture: bool,
+        sep: u32,
+    ) -> Result<Vec<Features>> {
+        self.prefill(slot, prefix, 0, &[])?;
+        let first = self.logits(0)?;
+        let mut out = Vec::new();
+        for (tokens, chars) in &input.choices {
+            let mut z = first.clone();
+            let mut stats = Vec::new();
+            let mut sum = vec![0f32; 5 * WIDTH];
+            let mut last = sum.clone();
+            for (j, &token) in tokens.iter().enumerate() {
+                stats.push(token_stats(&z, token as usize));
+                self.token(slot, token, prefix.len() + j, Some(0), capture)?;
+                z = self.logits(0)?;
+                if capture {
+                    self.d
+                        .read(self.taps, bytemuck::cast_slice_mut(&mut last))?;
+                    for (x, v) in sum.iter_mut().zip(&last) {
+                        *x += v;
+                    }
+                }
+            }
+            let scalar = statistics(&stats, *chars, token_stats(&z, sep as usize)[0]);
+            let hidden = if capture {
+                let mut tail = vec![0f32; 5 * WIDTH];
+                self.token(slot, sep, prefix.len() + tokens.len(), None, true)?;
+                self.d
+                    .read(self.taps, bytemuck::cast_slice_mut(&mut tail))?;
+                pool(&sum, &last, &tail)
+            } else {
+                Vec::new()
+            };
+            out.push(Features { scalar, hidden });
+        }
+        Ok(out)
+    }
+
+    pub(super) fn score(&mut self, slot: usize, input: &Input) -> Result<Vec<f32>> {
+        let sep = self.archive.as_ref().map_or(203, |a| a.sep);
+        let mut rows = self.features(slot, &input.prefix, input, self.archive.is_some(), sep)?;
+        let Some(a) = &self.archive else {
+            return Ok(rows.iter().map(|v| v.scalar[0]).collect());
+        };
+        if input.task == Task::Qa {
+            let null = a.null.clone();
+            let prior = self.features(slot, &null, input, false, sep)?;
+            for (x, p) in rows.iter_mut().zip(prior) {
+                let diff: Vec<_> = x.scalar.iter().zip(&p.scalar).map(|(a, b)| a - b).collect();
+                x.scalar.extend(p.scalar);
+                x.scalar.extend(diff);
+            }
+        }
+        let a = self.archive.as_ref().unwrap();
+        Ok(classify(
+            if input.task == Task::Qa {
+                &a.qa
+            } else {
+                &a.story
+            },
+            &rows,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scalar_features_and_permutation() {
+        let z = token_stats(&[0., 0.], 0);
+        assert!((z[2] - 2f32.ln()).abs() < 1e-6);
+        let f = statistics(&[z, z], 3, -1.);
+        assert_eq!(f.len(), 16);
+        assert_eq!(f[7], 0.);
+        let head = Head {
+            scalar: vec![1., 2.],
+            hidden: vec![0.5],
+        };
+        let mut rows = vec![
+            Features {
+                scalar: vec![3.],
+                hidden: vec![1.],
+            },
+            Features {
+                scalar: vec![1.],
+                hidden: vec![2.],
+            },
+        ];
+        assert_eq!(classify(&head, &rows), [3.5, -2.]);
+        rows.reverse();
+        assert_eq!(classify(&head, &rows), [-2., 3.5]);
+    }
+}

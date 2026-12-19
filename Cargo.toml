@@ -2,7 +2,7 @@
 name = "lokal"
 version = "0.2.0"
 edition = "2021"
-description = "Run lokal-n1 on your own GPU, fast: one binary, an OpenAI-compatible server and a terminal chat"
+description = "Run lokal-n1 and IBM Granite on your own GPU, fast: one binary, an OpenAI-compatible server and a terminal chat"
 license = "MIT"
 readme = "README.md"
 keywords = ["llm", "inference", "local", "cuda", "moe"]
@@ -18,6 +18,10 @@ tokenizers = "0.23"
 minijinja = { version = "2", features = ["loop_controls", "builtins", "json", "macros", "multi_template"] }
 rand = "0.9"
 libloading = "0.8"
+bytemuck = "1"
+half = "2"
+sha2 = "0.10"
+zip = { version = "9", default-features = false, features = ["lzma"] }
 
 # Images in chat messages: decoding, base64 data URLs, http(s) URLs (reqwest is already in the tree via hf-hub)
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }

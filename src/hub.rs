@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 const FILES: &[&str] = &[
     "config.json",
     "model.safetensors",
+    "model.safetensors.index.json",
+    "model-00001-of-00002.safetensors",
+    "model-00002-of-00002.safetensors",
+    "experts.zip",
     "tokenizer.json",
     "tokenizer_config.json",
     "chat_template.jinja",

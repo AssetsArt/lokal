@@ -10,12 +10,24 @@ pub struct Weights {
 
 impl Weights {
     pub fn open(dir: &std::path::Path) -> crate::Result<Self> {
-        let f = std::fs::File::open(dir.join("model.safetensors"))?;
+        Self::from_file(&dir.join("model.safetensors"))
+    }
+
+    pub fn from_file(path: &std::path::Path) -> crate::Result<Self> {
+        let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let map = Box::new(unsafe { Mmap::map(&f)? });
         // The map lives in a Box owned by the struct, so its bytes outlive `st`.
         let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
         let st = SafeTensors::deserialize(bytes)?;
         Ok(Self { _map: map, st })
+    }
+
+    pub fn f32_bytes(&self, name: &str, shape: &[usize]) -> crate::Result<&[u8]> {
+        let t = self.st.tensor(name)?;
+        if t.dtype() != Dtype::F32 || t.shape() != shape {
+            return Err(format!("{name}: expected F32 {shape:?}, got {:?} {:?}", t.dtype(), t.shape()).into());
+        }
+        Ok(t.data())
     }
 
     pub fn has(&self, name: &str) -> bool { self.st.tensor(name).is_ok() }

@@ -24,12 +24,14 @@ One Rust binary with its own CUDA kernels · OpenAI-compatible server · termina
 | Model | Repo | Drafter (`--draft`) |
 |---|---|---|
 | lokal-n1-inkling-2-mini | [`assetsart/lokal-n1-inkling-2-mini`](https://huggingface.co/assetsart/lokal-n1-inkling-2-mini) | [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) |
+| lokal-n1 Granite 3.0 1B A400M | [`assetsart/lokal-n1-granite-3.0-1b-a400m`](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m) | — |
+| IBM Granite 3.0 1B A400M Base | [`ibm-granite/granite-3.0-1b-a400m-base`](https://huggingface.co/ibm-granite/granite-3.0-1b-a400m-base) | — |
 
 Measured speeds: [bench/](bench/).
 
 ## Install
 
-Linux with an NVIDIA GPU (Ampere or newer) and a CUDA 12 or 13 driver, plus Rust 1.80+:
+Linux with an NVIDIA GPU (Ampere or newer), a CUDA 12 or 13 driver and a current stable Rust toolchain:
 
 ```sh
 git clone https://github.com/AssetsArt/lokal && cd lokal
@@ -73,12 +75,52 @@ Or chat in the terminal:
 ./target/release/lokal chat -m assetsart/lokal-n1-inkling-2-mini --bash   # with a bash tool
 ```
 
+## Granite text completion and choice ranking
+
+The [lokal-n1 collection](https://huggingface.co/collections/assetsart/lokal-n1-6b0ee868bdfd056c2fcdfc7b)
+includes a text-only research model based on IBM Granite. It uses shared middle layers three times per token
+and two trained choice scorers. Its download includes `model.safetensors`, `experts.zip` and the tokenizer.
+The complete download is about 809 MB. The native loader reconstructs dense FP32 experts at startup.
+Allow about 7 GB of GPU memory for one 4,096-token slot.
+
+```sh
+M=assetsart/lokal-n1-granite-3.0-1b-a400m
+./target/release/lokal rank -m "$M" --task qa -p 'Which material conducts electricity best?' \
+  --choice rubber --choice copper --choice glass --choice wood
+./target/release/lokal rank -m "$M" --task story -p 'The gardener planted a seed and then' \
+  --choice 'watered the soil.' --choice 'froze the calendar.' --choice 'repainted the clouds.'
+./target/release/lokal run -m "$M" --raw -p 'The morning train arrived at' -t 0 -n 16
+./target/release/lokal serve -m "$M" --port 8000
+```
+
+For a running server, `/v1/rank` is a lokal extension. It returns a zero-based `index`, `answer` and
+relative `scores` in the input order. Supply 2–8 distinct choices. The default task is `qa`.
+
+```sh
+curl http://127.0.0.1:8000/v1/rank -H 'Content-Type: application/json' -d '{
+  "task": "qa", "prompt": "Which material conducts electricity best?",
+  "choices": ["rubber", "copper", "glass", "wood"]
+}'
+```
+
+The example returns `copper`. The QA scorer also measures the choices with a content-free question.
+The story scorer uses the supplied context directly. For comparison, set `M=ibm-granite/granite-3.0-1b-a400m-base`
+to use the original checkpoint and rank by log likelihood per character. Scores are specific to each question
+and model. The two decision rules use different supervision.
+
+Both Granite variants use plain text completions and a simple Question/Answer format for chat.
+Neither model is instruction-tuned. Use `--raw` or `/v1/completions` to control the exact prefix.
+Images, tools, reasoning effort, draft models and compressed KV caches are unavailable. Granite uses
+FP32 KV, at most 4,096 positions and one slot by default. More slots reserve independent caches with
+`--parallel`. Their steps run sequentially. The original model uses 24 cache planes and the recurrent model uses 48.
+
 ## Commands
 
 ```
 lokal serve -m MODEL [options]          OpenAI-compatible server
 lokal chat  -m MODEL [options]          chat in the terminal
 lokal run   -m MODEL [options] -p TEXT  one reply (-p -: from stdin; --image FILE; --raw: no chat template)
+lokal rank  -m MODEL -p TEXT --choice X --choice Y  rank choices (Granite)
 lokal bench -m MODEL [options]          prompt-reading and writing speed
 ```
 
@@ -87,10 +129,10 @@ lokal bench -m MODEL [options]          prompt-reading and writing speed
 | Option | Default | |
 |---|---|---|
 | `-m, --model REPO\|DIR` | | Hugging Face repo or local folder |
-| `--ctx N` | 32768 | context length in tokens |
-| `--kv-bits 16\|8\|4` | 16 | bits per cached key/value (4: about a quarter of the memory) |
+| `--ctx N` | 32768 (Granite 4096) | context length in tokens |
+| `--kv-bits 16\|8\|4\|32` | 16 (Granite 32 only) | bits per cached key/value (4: about a quarter of the memory) |
 | `--draft REPO\|DIR` | | DFlash2 drafter for speculative decoding |
-| `--parallel N` | as many as fit, up to 32 | conversations written at once |
+| `--parallel N` | as many as fit, up to 32 (Granite 1) | conversations written at once |
 | `--effort X` | `medium` | thinking effort: 0-0.99 or `none` `minimal` `low` `medium` `high` `xhigh` `max` (names map to numbers in the model's chat template) |
 | `-t, --temp X` | 1.0 | temperature (0: greedy) |
 | `--top-p X` | 1.0 | |

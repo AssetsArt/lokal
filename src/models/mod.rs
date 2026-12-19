@@ -2,6 +2,7 @@
 //! operations per platform (`<name>/nvidia/` with the kernel source) and an [`Arch`] entry in
 //! [`REGISTRY`], chosen by `model_type` in config.json.
 
+pub mod granite;
 pub mod lokal_n1;
 pub mod weights;
 
@@ -17,6 +18,10 @@ pub trait Model: Send {
     fn max_ctx(&self) -> usize;
     /// Conversations held at once.
     fn slots(&self) -> usize;
+    /// Rank supplied alternatives in a slot reserved by the engine.
+    fn rank(&mut self, _slot: usize, _input: &crate::rank::Input) -> crate::Result<Vec<f32>> {
+        Err("this model does not support ranking".into())
+    }
     /// The token that ends a reply.
     fn eos(&self) -> u32;
     /// Clears a slot's conversation state.
@@ -113,7 +118,7 @@ pub struct Arch {
 /// The error a model gives when its cache memory is used up (the engine then frees idle conversations and retries).
 pub const KV_FULL: &str = "cache memory full";
 
-pub const REGISTRY: &[Arch] = &[lokal_n1::ARCH];
+pub const REGISTRY: &[Arch] = &[lokal_n1::ARCH, granite::ARCH, granite::BASE];
 
 /// The architecture of the checkpoint in `dir`.
 pub fn arch(dir: &Path) -> crate::Result<&'static Arch> {

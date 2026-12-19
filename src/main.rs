@@ -12,6 +12,7 @@ mod engine;
 mod hub;
 mod media;
 mod models;
+mod rank;
 mod server;
 
 use engine::{Engine, Params};
@@ -21,21 +22,22 @@ use std::time::Instant;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const USAGE: &str = "lokal: run a model on your own GPU (supported: lokal-n1)
+const USAGE: &str = "lokal: run a model on your own GPU (lokal-n1, IBM Granite 3.0 1B A400M)
 
 Usage:
   lokal chat  -m MODEL [options]          chat in the terminal
   lokal serve -m MODEL [options]          OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/models)
   lokal run   -m MODEL [options] -p TEXT  one reply to TEXT (-p -: TEXT from stdin)
+  lokal rank  -m MODEL -p TEXT --choice A --choice B [--task qa|story]
   lokal bench -m MODEL [options]          prompt-reading and writing speed
 
   e.g. lokal serve -m assetsart/lokal-n1-inkling-2-mini
 
 Options:
   -m, --model REPO|DIR   Hugging Face repo or local folder (required)
-      --ctx N            context length in tokens [32768]
+      --ctx N            context length in tokens [32768, Granite 4096]
       --draft REPO|DIR   a DFlash2 drafter for speculative decoding (e.g. incoai/Inkling-2-Mini-DFlash2)
-      --kv-bits N        bits per cached key/value of the full-attention layers: 16, 8 or 4 [16]
+      --kv-bits N        bits per cached key/value of the full-attention layers: 16, 8 or 4 [16], Granite 32 only
                          (4: about 1/4 of the memory per token, e.g. --ctx 1048576 in ~8 GB)
       --effort X         thinking effort: 0-0.99 or none|minimal|low|medium|high|xhigh|max [medium] (serve: for requests without reasoning_effort)
   -t, --temp X           temperature [1.0]  (0 = greedy)
@@ -58,8 +60,10 @@ struct Args {
     cmd: String,
     model: String,
     draft: Option<String>,
-    ctx: usize,
-    kv_bits: usize,
+    ctx: Option<usize>,
+    choices: Vec<String>,
+    task: rank::Task,
+    kv_bits: Option<usize>,
     chunk: usize,
     parallel: usize,
     effort: String,
@@ -82,8 +86,10 @@ fn args() -> Result<Args> {
         cmd: String::new(),
         model: String::new(),
         draft: None,
-        ctx: 32768,
-        kv_bits: 16,
+        ctx: None,
+        choices: Vec::new(),
+        task: rank::Task::Qa,
+        kv_bits: None,
         chunk: 4096, // prompt tokens per step: 4096 reads 4K-8K prompts 4-6% faster than 1024 on an L4 (fuller expert tiles); about 2.4 GB of scratch
         parallel: 0,
         effort: "medium".into(),
@@ -114,8 +120,13 @@ fn args() -> Result<Args> {
             }
             "-m" | "--model" => a.model = v()?,
             "--draft" => a.draft = Some(v()?),
-            "--ctx" => a.ctx = v()?.parse()?,
-            "--kv-bits" => a.kv_bits = v()?.parse()?,
+            "--ctx" => a.ctx = Some(v()?.parse()?),
+            "--choice" => a.choices.push(v()?),
+            "--task" => a.task = match v()?.as_str() {
+                "story" => rank::Task::Story, "qa" => rank::Task::Qa,
+                _ => return Err("--task must be qa or story".into()),
+            },
+            "--kv-bits" => a.kv_bits = Some(v()?.parse()?),
             "--chunk" => a.chunk = v()?.parse()?,
             "--parallel" => a.parallel = v()?.parse()?,
             "--effort" => a.effort = v()?,
@@ -144,6 +155,9 @@ fn args() -> Result<Args> {
     if a.model.is_empty() {
         return Err(format!("no model given: use -m REPO|DIR, e.g. lokal {} -m assetsart/lokal-n1-inkling-2-mini", a.cmd).into());
     }
+    if a.cmd != "rank" && (!a.choices.is_empty() || a.task != rank::Task::Qa) {
+        return Err("--choice and --task are for lokal rank".into());
+    }
     if a.name.is_empty() {
         a.name = a.model.clone();
     }
@@ -170,7 +184,7 @@ fn load(a: &Args) -> Result<(Engine, chat::Template)> {
         t.elapsed().as_secs_f64(),
         (total - free) as f64 / 1e9,
         total as f64 / 1e9,
-        a.ctx,
+        e.model.max_ctx(),
         e.model.slots()
     );
     Ok((e, tpl))
@@ -627,6 +641,17 @@ fn main() {
     let r = args().and_then(|a| match a.cmd.as_str() {
         "chat" => chat_loop(a),
         "run" => run_once(a),
+        "rank" => (|| -> Result<()> {
+            let mut prompt = a.prompt.clone().ok_or("rank needs -p TEXT")?;
+            if prompt == "-" {
+                prompt.clear();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt)?;
+            }
+            let (mut engine, _) = load(&a)?;
+            let req = rank::Request { prompt, choices: a.choices, task: a.task };
+            println!("{}", serde_json::to_string(&engine.rank(&req)?)?);
+            Ok(())
+        })(),
         "bench" => bench(a),
         "check" => check(a),
         // development: the prompt token ids of {"messages", "tools", "effort"} on stdin (no GPU)

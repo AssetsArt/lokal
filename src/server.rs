@@ -31,8 +31,13 @@ struct Job {
     tx: amp::UnboundedSender<Ev>,
 }
 
+enum Work {
+    Generate(Job),
+    Rank(crate::rank::Request, tokio::sync::oneshot::Sender<crate::Result<crate::rank::Answer>>),
+}
+
 struct Shared {
-    jobs: mpsc::Sender<Job>,
+    jobs: mpsc::Sender<Work>,
     api_key: Option<String>,
     template: Template,
     tok: tokenizers::Tokenizer,
@@ -215,7 +220,7 @@ async fn chat_completions(sh: &'static Shared, req: Json) -> Response<Body> {
     }
     let p = params(&req, sh.max_ctx - prompt.len());
     let (tx, mut rx) = amp::unbounded_channel();
-    if sh.jobs.send(Job { prompt, images, params: p, tx }).is_err() {
+    if sh.jobs.send(Work::Generate(Job { prompt, images, params: p, tx })).is_err() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
     }
     let id = format!("chatcmpl-{:x}", now() ^ (std::process::id() as u64) << 20 ^ rand::random::<u32>() as u64);
@@ -316,7 +321,7 @@ async fn completions(sh: &'static Shared, req: Json) -> Response<Body> {
         p.max_tokens = 16;
     }
     let (tx, mut rx) = amp::unbounded_channel();
-    if sh.jobs.send(Job { prompt, images: Vec::new(), params: p, tx }).is_err() {
+    if sh.jobs.send(Work::Generate(Job { prompt, images: Vec::new(), params: p, tx })).is_err() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
     }
     let id = format!("cmpl-{:x}", now() ^ rand::random::<u32>() as u64);
@@ -371,6 +376,23 @@ async fn completions(sh: &'static Shared, req: Json) -> Response<Body> {
     sse_response(brx)
 }
 
+async fn rank(sh: &Shared, req: Json) -> Response<Body> {
+    if !matches!(sh.template.format, Format::Granite) {
+        return error(StatusCode::BAD_REQUEST, "this model does not support ranking");
+    }
+    let input: crate::rank::Request = match serde_json::from_value(req) {
+        Ok(r) => r,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let _ = sh.jobs.send(Work::Rank(input, tx));
+    match rx.await {
+        Ok(Ok(answer)) => full(StatusCode::OK, json!(answer)),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &e.to_string()),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "engine stopped"),
+    }
+}
+
 async fn handle(sh: &'static Shared, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
     let path = req.uri().path().trim_end_matches('/').to_string();
     let method = req.method().clone();
@@ -397,7 +419,7 @@ async fn handle(sh: &'static Shared, req: Request<Incoming>) -> Result<Response<
         (Method::GET, "/v1/models") => full(StatusCode::OK, json!({"object": "list", "data": [
             {"id": sh.name, "object": "model", "created": now(), "owned_by": "lokal", "max_model_len": sh.max_ctx}
         ]})),
-        (Method::POST, "/v1/chat/completions") | (Method::POST, "/v1/completions") => {
+        (Method::POST, "/v1/chat/completions" | "/v1/completions" | "/v1/rank") => {
             let body = match req.into_body().collect().await {
                 Ok(b) => b.to_bytes(),
                 Err(_) => return Ok(error(StatusCode::BAD_REQUEST, "could not read the body")),
@@ -406,7 +428,11 @@ async fn handle(sh: &'static Shared, req: Request<Incoming>) -> Result<Response<
                 Ok(j) => j,
                 Err(e) => return Ok(error(StatusCode::BAD_REQUEST, &format!("invalid JSON: {e}"))),
             };
-            if path == "/v1/chat/completions" { chat_completions(sh, j).await } else { completions(sh, j).await }
+            match path.as_str() {
+                "/v1/rank" => rank(sh, j).await,
+                "/v1/chat/completions" => chat_completions(sh, j).await,
+                _ => completions(sh, j).await,
+            }
         }
         _ => error(StatusCode::NOT_FOUND, "unknown route"),
     };
@@ -423,7 +449,7 @@ fn join_max() -> usize {
     std::env::var("LOKAL_JOIN_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(JOIN_MAX)
 }
 
-fn worker(mut engine: Engine, jobs: mpsc::Receiver<Job>) {
+fn worker(mut engine: Engine, jobs: mpsc::Receiver<Work>) {
     let mut active: Vec<(Seq, Job)> = Vec::new();
     loop {
         while engine.free_slots() > 0 {
@@ -436,6 +462,14 @@ fn worker(mut engine: Engine, jobs: mpsc::Receiver<Job>) {
                 match jobs.try_recv() {
                     Ok(j) => j,
                     Err(_) => break,
+                }
+            };
+            let job = match job {
+                Work::Generate(job) => job,
+                Work::Rank(req, tx) => {
+                    if !tx.is_closed() { let _ = tx.send(engine.rank(&req)); }
+                    // Let any active decodes make progress between ranking requests.
+                    break;
                 }
             };
             // while other replies are written, a short prompt is read along with them
@@ -484,7 +518,7 @@ fn worker(mut engine: Engine, jobs: mpsc::Receiver<Job>) {
 pub fn serve(engine: Engine, template: Template, name: String, host: &str, port: u16, api_key: Option<String>,
              cors: Option<String>, effort: serde_json::Value) -> crate::Result<()> {
     let _ = CORS.set(cors);
-    let (jtx, jrx) = mpsc::channel::<Job>();
+    let (jtx, jrx) = mpsc::channel::<Work>();
     let tok = engine.tok.clone();
     let max_ctx = engine.model.max_ctx();
     let image = engine.image;

@@ -76,7 +76,10 @@ fn tojson(v: Value, kwargs: minijinja::value::Kwargs) -> Result<Value, Error> {
 
 impl Template {
     pub fn load(dir: &std::path::Path, format: Format) -> crate::Result<Self> {
-        let src = std::fs::read_to_string(dir.join("chat_template.jinja"))?;
+        let src = match format {
+            Format::Granite => String::new(), // The base model has no chat template.
+            Format::Inkling => std::fs::read_to_string(dir.join("chat_template.jinja"))?,
+        };
         // `generation` blocks mark the assistant's tokens for training; they render their body.
         let src = src.replace("{%- generation -%}", "").replace("{%- endgeneration -%}", "");
         let mut env = Environment::new();
@@ -94,6 +97,10 @@ impl Template {
     pub fn render(&self, messages: &[Json], tools: Option<&Json>, effort: Option<&Json>) -> crate::Result<String> {
         let msgs: Vec<Json> = messages.iter().map(normalize).collect();
         let tools = tools.filter(|t| t.as_array().is_some_and(|a| !a.is_empty()));
+        if matches!(self.format, Format::Granite) {
+            if tools.is_some() { return Err("Granite Base does not support tool calls".into()); }
+            return granite_prompt(&msgs);
+        }
         let ctx = json!({
             "messages": msgs,
             "tools": tools,
@@ -136,6 +143,8 @@ pub fn effort_value(s: &str) -> Json {
 pub enum Format {
     /// `<|message_model|>NAME<|content_KIND|>BODY<|end_message|>` segments (Inkling 2, lokal-n1).
     Inkling,
+    /// Plain text, using the same short QA prefix as the research checkpoint.
+    Granite,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -166,6 +175,7 @@ impl Format {
     pub fn segments(self, raw: &str) -> Vec<Segment> {
         match self {
             Format::Inkling => inkling::segments(raw),
+            Format::Granite => vec![Segment { name: String::new(), kind: Kind::Text, body: raw.into(), closed: false }],
         }
     }
 
@@ -173,6 +183,7 @@ impl Format {
     pub fn tool_call(self, seg: &Segment, n: usize) -> Option<ToolCall> {
         match self {
             Format::Inkling => inkling::tool_call(seg, n),
+            Format::Granite => None,
         }
     }
 
@@ -206,5 +217,46 @@ impl Format {
             );
         }
         (m, calls)
+    }
+}
+
+// Granite 3.0 Base is a completion model. Keep the QA convention explicit and separate from Inkling.
+fn granite_prompt(messages: &[Json]) -> crate::Result<String> {
+    let mut lines = Vec::new();
+    for m in messages {
+        let text = match &m["content"] {
+            Json::String(s) => s.clone(),
+            Json::Array(parts) => parts.iter().map(|p| {
+                if p["type"] != "text" { return Err("Granite accepts text only"); }
+                p["text"].as_str().ok_or("missing text")
+            }).collect::<Result<Vec<_>,_>>()?.join(""),
+            _ => return Err("Granite accepts text only".into()),
+        };
+        if text.trim().is_empty() { return Err("empty message".into()); }
+        let label = match m["role"].as_str() {
+            Some("system") => "", Some("user") => "Question: ", Some("assistant") => "Answer: ",
+            _ => return Err("unsupported role for Granite".into()),
+        };
+        lines.push(format!("{label}{}", text.trim()));
+    }
+    if lines.is_empty() { return Err("expected at least one message".into()); }
+    lines.push("Answer:".into());
+    Ok(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod granite_tests {
+    use super::*;
+
+    #[test]
+    fn base_qa_and_plain_text() {
+        let template = Template::load(std::path::Path::new("."), Format::Granite).unwrap();
+        let messages = [json!({"role":"user","content":" A? "}),json!({"role":"assistant","content":"B."}),
+            json!({"role":"user","content":[{"type":"text","text":"C?"}]})];
+        assert_eq!(template.render(&messages, None, None).unwrap(), "Question: A?\nAnswer: B.\nQuestion: C?\nAnswer:");
+        assert!(template.render(&messages, Some(&json!([{}])), None).is_err());
+        let (reply, calls) = template.format.assistant_message("hello");
+        assert!(calls.is_empty());
+        assert_eq!(reply["content"],"hello");
     }
 }

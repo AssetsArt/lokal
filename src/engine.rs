@@ -177,9 +177,12 @@ fn sample(z: &[f32], p: &Params, rng: &mut impl Rng) -> u32 {
 impl Engine {
     /// `slots`: conversations held at once (0 = as many as fit in GPU memory).
     /// `draft`: a DFlash2 drafter's folder (speculative decoding).
-    pub fn load(dir: &std::path::Path, max_ctx: usize, chunk: usize, slots: usize, kv_bits: usize,
+    pub fn load(dir: &std::path::Path, max_ctx: Option<usize>, chunk: usize, slots: usize, kv_bits: Option<usize>,
                 draft: Option<std::path::PathBuf>) -> crate::Result<Self> {
         let arch = crate::models::arch(dir)?;
+        let granite = matches!(arch.format, Format::Granite);
+        let max_ctx = max_ctx.unwrap_or(if granite { 4096 } else { 32768 });
+        let kv_bits = kv_bits.unwrap_or(if granite { 32 } else { 16 });
         let gpu = crate::backend::open()?;
         let model = (arch.load)(dir, &gpu, &Options { ctx: max_ctx, chunk, slots, kv_bits, draft })?;
         let tok = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
@@ -316,6 +319,15 @@ impl Engine {
             s.ids.clear();
             s.imgs.clear();
         }
+    }
+
+    pub fn rank(&mut self, req: &crate::rank::Request) -> crate::Result<crate::rank::Answer> {
+        let input = req.encode(&self.tok, self.model.max_ctx())?;
+        // Ranking branches off a shared prefix, overwriting only an idle conversation's cache.
+        let (slot, _) = self.acquire(&[], &[])?;
+        let scores = self.model.rank(slot, &input);
+        self.release(slot, false);
+        req.answer(scores?)
     }
 
     /// Reads a prompt only (speed measurement); returns the cached count.
