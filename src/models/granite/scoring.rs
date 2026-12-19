@@ -13,7 +13,7 @@ fn rounded(x: f32) -> f32 {
     f16::from_f32(x).to_f32()
 }
 
-fn token_stats(z: &[f32], id: usize) -> [f32; 4] {
+fn token_distribution(z: &[f32]) -> impl Fn(usize) -> [f32; 4] + '_ {
     let best = z.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let (mut den, mut moment) = (0f64, 0f64);
     for &v in z {
@@ -24,12 +24,18 @@ fn token_stats(z: &[f32], id: usize) -> [f32; 4] {
     }
     let log = den.ln() as f32;
     let entropy = log - (moment / den) as f32;
-    [
-        z[id] - best - log,
-        -log,
-        entropy,
-        (z[id] == best) as u8 as f32,
-    ]
+    move |id| {
+        [
+            z[id] - best - log,
+            -log,
+            entropy,
+            (z[id] == best) as u8 as f32,
+        ]
+    }
+}
+
+fn token_stats(z: &[f32], id: usize) -> [f32; 4] {
+    token_distribution(z)(id)
 }
 
 fn statistics(values: &[[f32; 4]], chars: usize, stop: f32) -> Vec<f32> {

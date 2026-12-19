@@ -1,4 +1,4 @@
-//! Batch disjoint causal paths for a decision. There is no reuse between requests.
+//! Batch disjoint causal paths for a decision. Only the fixed, input-independent QA prompt persists.
 use super::*;
 use crate::backend::cuda::Args;
 use crate::models::granite::archive::Archive;
@@ -19,6 +19,7 @@ struct Answer {
 
 pub(super) struct Plan {
     rows: Vec<Row>,
+    prompt_len: usize,
     answers: Vec<Answer>,
     stats: Vec<[f32; 4]>,
 }
@@ -32,6 +33,7 @@ impl Plan {
     ) -> Option<Self> {
         let mut plan = Self {
             rows: Vec::new(),
+            prompt_len: 0,
             answers: Vec::new(),
             stats: Vec::new(),
         };
@@ -50,10 +52,12 @@ impl Plan {
         }
         plan.rows.reserve(total);
         plan.append(state, 0, 0, 0);
-        let null = plan.rows.len();
         if has_qa {
-            plan.append(&archive.null, 0, 0, 0);
+            plan.prompt_len = archive.null.len();
         }
+        let null = total - plan.prompt_len;
+        // Store the constant prefix at the end so all input-dependent rows
+        // are contiguous and the shared state still begins at position zero.
         for q in questions {
             let question = plan.rows.len();
             plan.append(&q.prefix, state.len(), 0, 0);
@@ -73,6 +77,15 @@ impl Plan {
                     true,
                 );
                 plan.answers.push(Answer { first, stat, prior });
+            }
+        }
+        if has_qa {
+            plan.append(&archive.null, 0, 0, 0);
+            for ans in &plan.answers {
+                if let Some(start) = ans.prior {
+                    let id = plan.rows[ans.first].token;
+                    plan.rows[total - 1].targets.push((id, start));
+                }
             }
         }
         debug_assert_eq!(plan.rows.len(), total);
@@ -120,7 +133,9 @@ impl Plan {
         let start = self.stats.len();
         let mut row = question + length - 1;
         for (j, id) in tokens.iter().copied().chain([sep]).enumerate() {
-            self.rows[row].targets.push((id, start + j));
+            if capture || j != 0 {
+                self.rows[row].targets.push((id, start + j));
+            }
             self.stats.push([0.; 4]);
             row = first + j;
         }
@@ -133,9 +148,34 @@ impl Plan {
         slot: usize,
         questions: &[Input],
     ) -> Result<Vec<Vec<f32>>> {
-        let mut hidden = vec![0f32; self.rows.len() * 5 * WIDTH];
+        let active = self.rows.len() - self.prompt_len;
+        let mut hidden = vec![0f32; active * 5 * WIDTH];
         model.kv.ensure(&model.d, slot, self.rows.len())?;
-        for (i, tile) in self.rows.chunks(TILE).enumerate() {
+        if self.prompt_len != 0 {
+            if model.null_stats.is_empty() {
+                // Compute the model's fixed null prompt once. No user text,
+                // choice token, question, or answer is part of this cache.
+                let ids = model.archive.as_ref().unwrap().null.clone();
+                model.prefill(slot, &ids, 0, &[])?;
+                let logits = model.logits(0)?;
+                let size = ids.len() * WIDTH * 4;
+                for step in 0..48 {
+                    model.d.copy(
+                        model.null_kv + (step * size) as u64,
+                        model.kv.plane(slot, step),
+                        size,
+                    )?;
+                }
+                model.null_stats = (0..VOCAB).map(token_distribution(&logits)).collect();
+            }
+            model
+                .kv
+                .install_prompt(&model.d, slot, model.null_kv, active, self.prompt_len)?;
+            for &(token, index) in &self.rows.last().unwrap().targets {
+                self.stats[index] = model.null_stats[token as usize];
+            }
+        }
+        for (i, tile) in self.rows[..active].chunks(TILE).enumerate() {
             let base = i * TILE;
             let n = tile.len();
             let mut params = [0u32; TILE * 6];
@@ -231,7 +271,7 @@ impl Plan {
                 for j in 0..=n {
                     let row = answer.first + j;
                     let base = row / TILE * TILE;
-                    let len = (self.rows.len() - base).min(TILE);
+                    let len = (active - base).min(TILE);
                     for site in 0..5 {
                         let off = (base * 5 + site * len + row - base) * WIDTH;
                         let src = &hidden[off..off + WIDTH];
@@ -359,7 +399,7 @@ mod tests {
         assert!(Plan::new(12, &[], &qs, &a).is_none());
         let p = Plan::new(13, &[], &qs, &a).unwrap();
         assert_eq!(p.rows.len(), 13);
-        assert_eq!(visible(&p, 12), vec![1, 2, 5, 203]);
+        assert_eq!(visible(&p, 9), vec![1, 2, 5, 203]);
         let qs = [question(Task::Story, 1)];
         assert_eq!(Plan::new(7, &[], &qs, &a).unwrap().rows.len(), 7);
     }

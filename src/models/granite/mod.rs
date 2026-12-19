@@ -99,6 +99,8 @@ struct Granite {
     ks: Kernels,
     decision_ks: Option<Kernels>,
     branch_scoring: bool,
+    null_kv: Ptr,
+    null_stats: Vec<[f32; 4]>,
     layers: Vec<Layer>,
     table: Ptr,
     table_row_bytes: u64,
@@ -290,13 +292,20 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
     };
     let slots = o.slots.max(1);
     let alloc = |n| d.alloc(n * 4);
+    let branch_scoring = research
+        && o.kv_bits.unwrap_or(32) == 32
+        && std::env::var_os("LOKAL_SERIAL_CHOICES").is_none();
     let mut model = Granite {
         d: d.clone(),
         ks,
         decision_ks,
-        branch_scoring: research
-            && o.kv_bits.unwrap_or(32) == 32
-            && std::env::var_os("LOKAL_SERIAL_CHOICES").is_none(),
+        branch_scoring,
+        null_kv: if branch_scoring {
+            alloc(48 * archive.as_ref().unwrap().null.len() * WIDTH)?
+        } else {
+            0
+        },
+        null_stats: Vec::new(),
         layers,
         table,
         table_row_bytes: if compact { 2048 } else { 4096 },

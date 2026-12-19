@@ -115,6 +115,35 @@ impl Cache {
         self.start + (slot * self.layouts.stride() + step * layout.block * layout.row) as u64
     }
 
+    // Copy the frozen QA prompt into the unused tail of a packed decision.
+    // Split at block boundaries, even when only one token crosses the page.
+    pub fn install_prompt(
+        &self,
+        d: &Cuda,
+        slot: usize,
+        src: Ptr,
+        start: usize,
+        n: usize,
+    ) -> Result<()> {
+        let l = self.layout(slot);
+        debug_assert!(self.is_decision(slot) && l.bits == 32);
+        for step in 0..l.depth {
+            let mut copied = 0;
+            while copied < n {
+                let p = start + copied;
+                let count = (l.block - p % l.block).min(n - copied);
+                let offset = (p / l.block * l.block * l.depth + p % l.block) * l.row;
+                d.copy(
+                    self.plane(slot, step) + offset as u64,
+                    src + ((step * n + copied) * l.row) as u64,
+                    count * l.row,
+                )?;
+                copied += count;
+            }
+        }
+        Ok(())
+    }
+
     // Map outside graph capture, before either direct launches or replay.
     pub fn ensure(&mut self, d: &Cuda, slot: usize, end: usize) -> Result<()> {
         let layout = self.layout(slot);
