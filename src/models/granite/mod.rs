@@ -71,7 +71,7 @@ fn validate(c: &serde_json::Value, opt: &Options) -> Result<bool> {
     if research && (c["expert_sha256"] != archive::SHA || c["loop_passes"] != 3) {
         return Err("expected the three-pass lokal-n1 Granite configuration".into());
     }
-    if opt.draft.is_some() || !matches!(opt.kv_bits, 32 | 16 | 8) {
+    if opt.draft.is_some() || !matches!(opt.kv_bits, None | Some(32 | 16 | 8)) {
         return Err("Granite requires --kv-bits 32, 16 or 8 and has no drafter".into());
     }
     if !(2..=4096).contains(&opt.ctx) || opt.slots > 32 {
@@ -97,6 +97,7 @@ struct Layer {
 struct Granite {
     d: Arc<Cuda>,
     ks: Kernels,
+    decision_ks: Option<Kernels>,
     layers: Vec<Layer>,
     table: Ptr,
     table_row_bytes: u64,
@@ -158,19 +159,41 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
                 .filter(|k| compact_key(k))
                 .all(|k| f.bytes(k).is_ok_and(exact_bf16))
         });
-    let page = if o.kv_dynamic { d.page() } else { 0 };
-    if o.kv_dynamic && page == 0 {
-        return Err("--kv-dynamic needs CUDA virtual memory (check LOKAL_VMM)".into());
-    }
-    let layout = kv::Layout::new(o.ctx, if research { 48 } else { 24 }, o.kv_bits, page);
-    let mut source = layout.defines();
-    if compact {
-        source.push_str("#define GRANITE_BF16 1\n");
-    }
-    source.push_str(include_str!("nvidia/kernels.cu"));
+    let page = match (o.kv_dynamic, d.page()) {
+        (Some(false), _) => 0,
+        (Some(true), 0) => {
+            return Err("--kv-dynamic needs CUDA virtual memory (check LOKAL_VMM)".into())
+        }
+        (None, 0) => {
+            eprintln!("CUDA virtual memory unavailable, using static Granite KV");
+            0
+        }
+        (_, size) => size,
+    };
+    let layouts = kv::Layouts::new(o.ctx, if research { 48 } else { 24 }, o.kv_bits, page);
+    let source = |layout: kv::Layout| {
+        let mut source = layout.defines();
+        if compact {
+            source.push_str("#define GRANITE_BF16 1\n");
+        }
+        source.push_str(include_str!("nvidia/kernels.cu"));
+        source
+    };
+    // Only the KV writer and reader depend on precision. Both paths share
+    // the same weights, scratch buffers, and per-slot address reservation.
+    let decision_ks = if o.kv_bits.is_none() {
+        Some(d.kernels(
+            "granite",
+            &source(layouts.decision),
+            &["qkv_project", "attend"],
+            &[],
+        )?)
+    } else {
+        None
+    };
     let ks = d.kernels(
         "granite",
-        &source,
+        &source(layouts.text),
         &[
             "set_token",
             "greedy",
@@ -264,6 +287,7 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
     let mut model = Granite {
         d: d.clone(),
         ks,
+        decision_ks,
         layers,
         table,
         table_row_bytes: if compact { 2048 } else { 4096 },
@@ -272,8 +296,8 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
         gates,
         ctx: o.ctx,
         slots,
-        kv: kv::Cache::new(d, layout, slots)?,
-        kv_stage: if o.kv_bits == 8 {
+        kv: kv::Cache::new(d, layouts, slots)?,
+        kv_stage: if o.kv_bits == Some(8) {
             Some(alloc(TILE * WIDTH)?)
         } else {
             None
@@ -369,6 +393,7 @@ impl Granite {
         &self,
         batch: usize,
         l: &Layer,
+        kv_ks: &Kernels,
         kv: Ptr,
         pos: i32,
         ready: bool,
@@ -384,11 +409,12 @@ impl Granite {
                 a().p(self.x).p(l.pre).p(self.y),
             )?;
         }
-        self.launch(
-            batch,
+        self.d.launch(
+            kv_ks,
             "qkv_project",
-            512,
+            (512, 1, batch as u32),
             128,
+            0,
             a().p(self.y)
                 .p(l.q)
                 .p(l.k)
@@ -407,11 +433,12 @@ impl Granite {
                 a().p(stage).p(kv).i(pos as i64).p(self.input_ids),
             )?;
         }
-        self.launch(
-            batch,
+        self.d.launch(
+            kv_ks,
             "attend",
-            16,
+            (16, 1, batch as u32),
             256,
+            0,
             a().p(self.query)
                 .p(kv)
                 .i(pos as i64)
@@ -550,7 +577,9 @@ impl Granite {
             return Err("Granite token, position or slot out of range".into());
         }
         self.kv.ensure(&self.d, slot, pos + batch)?;
-        if batch == 1 && !capture && !all_logits && row == Some(0) {
+        // The recorded graph is specialized for the text layout. A one-token
+        // decision prefix must use the decision kernels as well.
+        if batch == 1 && !capture && !all_logits && row == Some(0) && !self.kv.is_decision(slot) {
             if let Some(id) = self.decode {
                 self.launch(
                     1,
@@ -594,6 +623,11 @@ impl Granite {
             1024,
             Args::default().p(self.x).p(table).p(ids),
         )?;
+        let kv_ks = if self.kv.is_decision(slot) {
+            self.decision_ks.as_ref().unwrap_or(&self.ks)
+        } else {
+            &self.ks
+        };
         let repeated = self.archive.is_some();
         let depth = if repeated { 48 } else { 24 };
         let mut ready = false;
@@ -624,7 +658,7 @@ impl Granite {
             } else {
                 0
             };
-            self.layer(batch, &self.layers[i], kv, pos, ready, next)?;
+            self.layer(batch, &self.layers[i], kv_ks, kv, pos, ready, next)?;
             ready = next != 0;
             if repeated && (step == 11 || step == 23) {
                 self.d.copy(self.mid, self.x, batch * 4096)?;
@@ -761,6 +795,10 @@ impl Model for Granite {
             return Err("Granite token outside vocabulary".into());
         }
         // Decisions cannot reuse their branch cache after returning.
+        if slot >= self.slots {
+            return Err("Granite decision slot out of range".into());
+        }
+        self.kv.begin_decision(&self.d, slot)?;
         let result = self.score_questions(slot, state, questions);
         self.kv.reset(&self.d, slot)?;
         result

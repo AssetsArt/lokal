@@ -44,38 +44,85 @@ impl Layout {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Layouts {
+    pub text: Layout,
+    pub decision: Layout,
+}
+
+impl Layouts {
+    pub fn new(ctx: usize, depth: usize, bits: Option<usize>, page: usize) -> Self {
+        Self {
+            text: Layout::new(ctx, depth, bits.unwrap_or(16), page),
+            decision: Layout::new(ctx, depth, bits.unwrap_or(32), page),
+        }
+    }
+
+    // A slot holds one request at a time. Both formats use the same base
+    // address so a change of role cannot overwrite a neighboring slot.
+    fn stride(self) -> usize {
+        self.text.stride.max(self.decision.stride)
+    }
+}
+
+#[derive(Clone, Default)]
+struct Slot {
+    mapped: usize,
+    decision: bool,
+}
+
 pub(super) struct Cache {
-    layout: Layout,
+    layouts: Layouts,
     start: Ptr,
-    mapped: Vec<usize>,
+    slots: Vec<Slot>,
 }
 
 impl Cache {
-    pub fn new(d: &Cuda, layout: Layout, slots: usize) -> Result<Self> {
-        let size = slots * layout.stride;
-        let start = if layout.page == 0 {
+    pub fn new(d: &Cuda, layouts: Layouts, slots: usize) -> Result<Self> {
+        let size = slots * layouts.stride();
+        let start = if layouts.text.page == 0 {
             d.alloc(size)?
         } else {
             d.reserve(size)?
         };
         Ok(Self {
-            layout,
+            layouts,
             start,
-            mapped: vec![0; slots],
+            slots: vec![Slot::default(); slots],
         })
     }
 
+    pub fn begin_decision(&mut self, d: &Cuda, slot: usize) -> Result<()> {
+        self.reset(d, slot)?;
+        self.slots[slot].decision = true;
+        Ok(())
+    }
+
+    pub fn is_decision(&self, slot: usize) -> bool {
+        self.slots[slot].decision
+    }
+
+    fn layout(&self, slot: usize) -> Layout {
+        if self.is_decision(slot) {
+            self.layouts.decision
+        } else {
+            self.layouts.text
+        }
+    }
+
     pub fn plane(&self, slot: usize, step: usize) -> Ptr {
-        self.start + (slot * self.layout.stride + step * self.layout.block * self.layout.row) as u64
+        let layout = self.layout(slot);
+        self.start + (slot * self.layouts.stride() + step * layout.block * layout.row) as u64
     }
 
     // Map outside graph capture, before either direct launches or replay.
     pub fn ensure(&mut self, d: &Cuda, slot: usize, end: usize) -> Result<()> {
-        if self.layout.page == 0 {
+        let layout = self.layout(slot);
+        if layout.page == 0 {
             return Ok(());
         }
-        let need = self.layout.bytes(end);
-        let have = self.mapped[slot];
+        let need = layout.bytes(end);
+        let have = self.slots[slot].mapped;
         if need > have {
             if let Err(err) = d.map(self.plane(slot, 0) + have as u64, need - have) {
                 d.release_unused_pages()?;
@@ -85,16 +132,17 @@ impl Cache {
                 }
                 return Err(err);
             }
-            self.mapped[slot] = need;
+            self.slots[slot].mapped = need;
         }
         Ok(())
     }
 
     pub fn reset(&mut self, d: &Cuda, slot: usize) -> Result<()> {
-        let bytes = self.mapped[slot];
+        let bytes = self.slots[slot].mapped;
+        self.slots[slot].decision = false;
         if bytes > 0 {
             d.unmap(self.plane(slot, 0), bytes)?;
-            self.mapped[slot] = 0;
+            self.slots[slot].mapped = 0;
             d.release_unused_pages()?;
         }
         Ok(())
@@ -104,6 +152,34 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_precision_is_per_slot_and_overrides_are_shared() {
+        for page in [0, 2 << 20] {
+            let layouts = Layouts::new(4096, 48, None, page);
+            let mut cache = Cache {
+                layouts,
+                start: 0,
+                slots: vec![Slot::default(); 2],
+            };
+            cache.slots[0].decision = true;
+            assert_eq!(cache.layout(0).bits, 32);
+            assert_eq!(cache.layout(1).bits, 16);
+            let base = cache.plane(1, 0);
+            assert_eq!(base, 768 << 20);
+            assert_eq!(cache.layout(0).bytes(4096) as u64, base);
+            assert_eq!(cache.layout(1).bytes(4096), 384 << 20);
+            cache.slots[0].decision = false;
+            assert_eq!(cache.plane(1, 0), base);
+            assert_eq!(cache.layout(0).bits, 16);
+            for bits in [8, 16, 32] {
+                let pinned = Layouts::new(4096, 48, Some(bits), page);
+                assert_eq!(pinned.text.bits, bits);
+                assert_eq!(pinned.text.stride, pinned.decision.stride);
+                assert_eq!(pinned.decision.bits, bits);
+            }
+        }
+    }
 
     #[test]
     fn full_slot_bytes_and_paging() {

@@ -79,17 +79,21 @@ def main():
         # Greedy decoding crosses the first 64-token block boundary.
         decode = ("--raw", "-t", "0", "-n", "32", "--ctx", "161",
                   "-p", " the" * 63)
+        if score(rows, 160, LOKAL_VMM="0") != ref:
+            raise ValueError("static fallback changed the default decision scores")
         for bits in ("32", "16", "8"):
-            fixed = ("--kv-bits", bits)
-            paged = (*fixed, "--kv-dynamic")
+            fixed = ("--kv-bits", bits, "--kv-static")
+            paged = ("--kv-bits", bits, "--kv-dynamic")
             scores = score(rows + [full], 4096, *fixed)
-            if bits == "32" and scores[:-1] != ref:
+            if bits == "32" and (scores[:-1] != ref or scores != score(rows + [full], 4096)):
                 raise ValueError("explicit FP32 differs from default")
             if score([full] + rows, 4096, *paged) != scores[-1:] + scores[:-1]:
                 raise ValueError(f"{bits}-bit cache changed scores after a full slot")
             if score(rows, 161, *paged) != scores[:-1]:
                 raise ValueError(f"{bits}-bit cache changed scores with an uneven slot")
             expected = run("run", *decode, *fixed)
+            if bits == "16" and run("run", *decode) != expected:
+                raise ValueError("default text generation differs from explicit FP16")
             if not expected or run("run", *decode, *paged) != expected or run(
                 "run", *decode, *paged, LOKAL_NO_GRAPH="1"
             ) != expected:

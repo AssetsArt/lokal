@@ -99,9 +99,9 @@ pub struct Options {
     /// conversations held at once (0 = as many as fit)
     pub slots: usize,
     /// bits per cached key/value. Supported widths depend on the model.
-    pub kv_bits: usize,
-    /// Map Granite cache pages on demand instead of allocating the full context.
-    pub kv_dynamic: bool,
+    pub kv_bits: Option<usize>,
+    /// Granite: None uses CUDA virtual memory when available.
+    pub kv_dynamic: Option<bool>,
     /// a DFlash2 drafter's folder (speculative decoding)
     pub draft: Option<std::path::PathBuf>,
 }

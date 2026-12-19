@@ -2,7 +2,9 @@
 
 [Model and weights](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m) · [IBM Granite 3.0 1B A400M Base](https://huggingface.co/ibm-granite/granite-3.0-1b-a400m-base) · [Per-run measurements](lokal-n1-granite.csv)
 
-Both models ran with the same native lokal CUDA implementation on one Colab L4, driver 580.82.07. The checkpoint reuses layers 7–18 three times, making 48 layer visits. The base model makes 24. Both store the KV cache in FP32. The runtime uses BF16 for the token table and projection weights only when it can recover every FP32 bit.
+This comparison used FP32 KV throughout. See [v0.4.1 memory and speed](granite-kv.md) for the current defaults.
+
+Both models ran with the same native lokal CUDA implementation on one Colab L4, driver 580.82.07. The checkpoint reuses layers 7–18 three times, making 48 layer visits. The base model makes 24. The runtime uses BF16 for the token table and projection weights only when it can recover every FP32 bit.
 
 ## Single-stream performance
 
@@ -19,12 +21,12 @@ Peak memory is the maximum sampled increase in device use over idle, including l
 
 ## Reproduce
 
-From a release directory, run on an otherwise idle GPU. Repeat each command seven times to compare medians. For a source build, use `./target/release/lokal` in place of `./lokal`.
+Use v0.4.1 on an otherwise idle GPU. For v0.3.0 and v0.4.0, omit `--kv-static --kv-bits 32`. Repeat each command seven times to compare medians. For a source build, use `./target/release/lokal` in place of `./lokal`.
 
 ```sh
-LOKAL_BENCH_SIZES=64 LOKAL_BENCH_REPS=2 ./lokal bench -m lokal-n1-granite --ctx 4096 -n 32
-LOKAL_BENCH_SIZES=64 LOKAL_BENCH_REPS=2 ./lokal bench -m ibm-granite/granite-3.0-1b-a400m-base --ctx 4096 -n 32
-LOKAL_BENCH_SIZES=4096 LOKAL_BENCH_NOGEN=1 LOKAL_BENCH_REPS=1 ./lokal bench -m lokal-n1-granite --ctx 4096
+LOKAL_BENCH_SIZES=64 LOKAL_BENCH_REPS=2 ./lokal bench --kv-static --kv-bits 32 -m lokal-n1-granite --ctx 4096 -n 32
+LOKAL_BENCH_SIZES=64 LOKAL_BENCH_REPS=2 ./lokal bench --kv-static --kv-bits 32 -m ibm-granite/granite-3.0-1b-a400m-base --ctx 4096 -n 32
+LOKAL_BENCH_SIZES=4096 LOKAL_BENCH_NOGEN=1 LOKAL_BENCH_REPS=1 ./lokal bench --kv-static --kv-bits 32 -m lokal-n1-granite --ctx 4096
 ```
 
 The measurements used [the packed runtime](https://github.com/AssetsArt/lokal/commit/c49c4198936bcc7794db171ed480a6487bc23d82) with local snapshots. The shorthand names above are available in v0.3.0. The IBM snapshot was `d91cbed802d85eb1b32374623331f6ab2b37403a`. The [model checksums](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m/blob/main/SHA256SUMS) identify the compressed weights.

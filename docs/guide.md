@@ -4,15 +4,15 @@
 
 ## Install the Linux binary
 
-Use Linux x86-64, an NVIDIA GPU (Ampere or newer), a CUDA 12 or 13 driver and NVRTC. The first run downloads about 809 MB for Granite. The example uses v0.4.0.
+Use Linux x86-64, an NVIDIA GPU (Ampere or newer), a CUDA 12 or 13 driver and NVRTC. The first run downloads about 809 MB for Granite. The example uses v0.4.1.
 
 ```sh
-base=https://github.com/AssetsArt/lokal/releases/download/v0.4.0
-curl -fLO "$base/lokal-v0.4.0-linux-x86_64.tar.gz"
+base=https://github.com/AssetsArt/lokal/releases/download/v0.4.1
+curl -fLO "$base/lokal-v0.4.1-linux-x86_64.tar.gz"
 curl -fLO "$base/SHA256SUMS"
 sha256sum -c SHA256SUMS
-tar -xzf lokal-v0.4.0-linux-x86_64.tar.gz
-cd lokal-v0.4.0-linux-x86_64
+tar -xzf lokal-v0.4.1-linux-x86_64.tar.gz
+cd lokal-v0.4.1-linux-x86_64
 ./lokal models
 ```
 
@@ -117,35 +117,36 @@ two-bit lanes and three-bit codes to nibbles. The coefficients retain their orig
 The kernel rotates activations using the signed Hadamard transform, then applies each
 selected expert and its low-rank correction separately. The token table and projections
 use BF16 storage only when every FP32 value in those tensors has zero low bits.
-The main arithmetic stays in FP32. All 48 KV planes use FP32 by default.
-
-A single 4,096-position slot needs about 1.45 GB for tensors and scratch buffers, excluding
-CUDA context, graph memory and allocator overhead. The [L4 benchmark](../bench/lokal-n1-granite.md) measured 1.73 GB total device use above idle with one slot.
-Each additional full-length FP32 slot needs another 805 MB for its cache.
+The main arithmetic stays in FP32. During loading, the runtime stages one expert projection at a time.
 
 ### Granite KV memory
 
-These options require a build from this branch. For short requests, start with
-`--kv-dynamic` to keep the full 4,096-token limit and the default numerical precision.
+Starting with v0.4.1, one Granite server automatically selects the cache precision for each request.
+Both lokal-n1 Granite and IBM Granite Base use these defaults.
+
+| Request | Default | lokal-n1 cache at 4,096 tokens |
+|---|---|---:|
+| Chat and text completion, including the CLI | Dynamic FP16 | 384 MiB |
+| System One and offline `rank-ids` | Dynamic FP32 | 768 MiB |
+
+Each slot grows in 64-token blocks, rounded to CUDA pages. System One releases its pages
+when the request finishes. Text generation retains the conversation for a follow-up
+and releases its pages when the slot is replaced or evicted. Requests share model weights.
+The table counts only the cache. IBM Base uses half as many KV planes.
+See [measurements on one L4](../bench/granite-kv.md) for total GPU use.
+
+**Overrides.** `--kv-bits 32`, `16` or `8` fixes one precision for all Granite requests.
+FP16 and INT8 can change predictions. INT8 uses one scale per head and token, separately for
+keys and values, and needs 204 MiB for a full lokal-n1 slot. Use `--kv-static` for an
+up-front allocation. With automatic precision, a static slot reserves enough for FP32.
+The runtime falls back to static allocation when CUDA virtual memory is unavailable.
+Use `--kv-dynamic` to require CUDA virtual memory and fail if it is unavailable.
+
+To reproduce the v0.4.0 cache settings, run
 
 ```sh
-./target/release/lokal serve -m lokal-n1-granite --ctx 4096 --parallel 1 --kv-dynamic
+./target/release/lokal serve -m lokal-n1-granite --kv-static --kv-bits 32
 ```
-
-On GPUs with CUDA virtual memory support, each slot grows in 64-token blocks, rounded
-to device pages. System One releases its pages after the request. Text generation keeps
-them for a follow-up and releases them when a new conversation replaces the old one.
-At full context the cache occupies as much space as a static cache of the same precision.
-
-| Cache setting | lokal-n1 KV per 4,096-token slot | What changes |
-|---|---:|---|
-| `--kv-bits 32` | 768 MiB | Default precision |
-| `--kv-bits 16` | 384 MiB | Stores keys and values in FP16 |
-| `--kv-bits 8` | 204 MiB | INT8 with an FP32 scale per head, per token, separately for K and V |
-
-These figures cover KV data alone. IBM Base uses half as many planes. Either compressed
-format can change token predictions and close decisions. Cache precision and dynamic
-allocation can be selected independently. Omit `--kv-dynamic` to reserve the full cache at startup.
 
 ### OpenAI Python client
 
@@ -262,8 +263,9 @@ lokal bench -m MODEL [options]          prompt-reading and writing speed
 |---|---|---|
 | `-m, --model REPO\|DIR` | | Built-in name, Hugging Face repo or local folder |
 | `--ctx N` | 32768 (Granite 4096) | context length in tokens |
-| `--kv-bits N` | 16 (Granite 32) | Inkling supports 16, 8 and 4. Granite supports 32, 16 and 8. |
-| `--kv-dynamic` | off | Allocate Granite KV pages as needed with CUDA virtual memory. |
+| `--kv-bits N` | 16 (Granite decisions 32) | Override all requests. Inkling supports 16, 8 and 4. Granite supports 32, 16 and 8. |
+| `--kv-dynamic` | auto | Require on-demand allocation for Granite. |
+| `--kv-static` | off | Reserve the full Granite cache before serving. |
 | `--draft REPO\|DIR` | | DFlash2 drafter for speculative decoding |
 | `--parallel N` | as many as fit, up to 32 (Granite 1) | conversations written at once |
 | `--effort X` | `medium` | thinking effort: 0-0.99 or `none` `minimal` `low` `medium` `high` `xhigh` `max` (names map to numbers in the model's chat template) |

@@ -37,9 +37,11 @@ Usage:
 Options:
   -m, --model REPO|DIR   lokal-n1 name, Hugging Face repo or local folder
       --ctx N            context length in tokens [32768, Granite 4096]
-      --kv-dynamic       Granite: map KV memory in 64-token blocks on demand (requires CUDA VMM)
+      --kv-dynamic       Granite: require on-demand KV (default when CUDA VMM is available)
+      --kv-static        Granite: reserve the KV cache up front
       --draft REPO|DIR   a DFlash2 drafter for speculative decoding (e.g. incoai/Inkling-2-Mini-DFlash2)
-      --kv-bits N        bits per cached key/value: Inkling 16, 8 or 4 [16], Granite 32, 16 or 8 [32]
+      --kv-bits N        override KV bits for all requests: Inkling 16, 8 or 4 [16], Granite 32, 16 or 8
+                         Granite defaults to 16 for generation and 32 for System One and rank-ids
                          (4: about 1/4 of the memory per token, e.g. --ctx 1048576 in ~8 GB)
       --effort X         thinking effort: 0-0.99 or none|minimal|low|medium|high|xhigh|max [medium] (serve: for requests without reasoning_effort)
   -t, --temp X           temperature [1.0]  (0 = greedy)
@@ -65,7 +67,7 @@ struct Args {
     draft: Option<String>,
     ctx: Option<usize>,
     kv_bits: Option<usize>,
-    kv_dynamic: bool,
+    kv_dynamic: Option<bool>,
     chunk: usize,
     parallel: usize,
     effort: String,
@@ -90,7 +92,7 @@ fn args() -> Result<Args> {
         draft: None,
         ctx: None,
         kv_bits: None,
-        kv_dynamic: false,
+        kv_dynamic: None,
         chunk: 4096, // prompt tokens per step: 4096 reads 4K-8K prompts 4-6% faster than 1024 on an L4 (fuller expert tiles); about 2.4 GB of scratch
         parallel: 0,
         effort: "medium".into(),
@@ -126,7 +128,13 @@ fn args() -> Result<Args> {
             "-m" | "--model" => a.model = v()?,
             "--draft" => a.draft = Some(v()?),
             "--ctx" => a.ctx = Some(v()?.parse()?),
-            "--kv-dynamic" => a.kv_dynamic = true,
+            "--kv-dynamic" | "--kv-static" => {
+                let dynamic = x == "--kv-dynamic";
+                if a.kv_dynamic.is_some_and(|previous| previous != dynamic) {
+                    return Err("choose either --kv-dynamic or --kv-static".into());
+                }
+                a.kv_dynamic = Some(dynamic);
+            }
             "--kv-bits" => a.kv_bits = Some(v()?.parse()?),
             "--chunk" => a.chunk = v()?.parse()?,
             "--parallel" => a.parallel = v()?.parse()?,

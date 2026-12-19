@@ -23,5 +23,5 @@ pub const ARCH: Arch = Arch {
 };
 
 fn load(dir: &Path, gpu: &Gpu, o: &Options) -> crate::Result<Box<dyn Model>> {
-    Ok(Box::new(model::Model::load(dir, gpu, o.ctx, o.chunk, o.slots, o.kv_bits, o.draft.as_deref())?))
+    Ok(Box::new(model::Model::load(dir, gpu, o.ctx, o.chunk, o.slots, o.kv_bits.unwrap_or(16), o.draft.as_deref())?))
 }

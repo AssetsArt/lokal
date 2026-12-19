@@ -1,6 +1,6 @@
 [package]
 name = "lokal"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Run lokal-n1 and IBM Granite on your own GPU, fast: one binary, an OpenAI-compatible server and a terminal chat"
 license = "MIT"
