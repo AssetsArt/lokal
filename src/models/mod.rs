@@ -18,9 +18,9 @@ pub trait Model: Send {
     fn max_ctx(&self) -> usize;
     /// Conversations held at once.
     fn slots(&self) -> usize;
-    /// Rank supplied alternatives in a slot reserved by the engine.
-    fn rank(&mut self, _slot: usize, _input: &crate::rank::Input) -> crate::Result<Vec<f32>> {
-        Err("this model does not support ranking".into())
+    /// Score independent questions against one state in an idle slot.
+    fn decide(&mut self, _slot: usize, _state: &[u32], _questions: &[crate::decision::Input]) -> crate::Result<Vec<Vec<f32>>> {
+        Err("this model does not support System One decisions".into())
     }
     /// The token that ends a reply.
     fn eos(&self) -> u32;

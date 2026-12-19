@@ -12,7 +12,8 @@ mod engine;
 mod hub;
 mod media;
 mod models;
-mod rank;
+mod decision;
+mod systemone;
 mod server;
 
 use engine::{Engine, Params};
@@ -27,10 +28,8 @@ const USAGE: &str = "lokal: run a model on your own GPU (lokal-n1, IBM Granite 3
 Usage:
   lokal chat  -m MODEL [options]          chat in the terminal
   lokal models                            list built-in lokal-n1 names
-  lokal serve -m MODEL [options]          OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/models)
+  lokal serve -m MODEL [options]          OpenAI-compatible server and POST /v1/systemone (Granite)
   lokal run   -m MODEL [options] -p TEXT  one reply to TEXT (-p -: TEXT from stdin)
-  lokal rank  -m MODEL -p TEXT --choice A --choice B [--task qa|story]
-  lokal rank-ids -m MODEL                rank pre-tokenized alternatives from JSON lines on stdin
   lokal bench -m MODEL [options]          prompt-reading and writing speed
 
   e.g. lokal serve -m assetsart/lokal-n1-inkling-2-mini
@@ -64,8 +63,6 @@ struct Args {
     model: String,
     draft: Option<String>,
     ctx: Option<usize>,
-    choices: Vec<String>,
-    task: rank::Task,
     kv_bits: Option<usize>,
     chunk: usize,
     parallel: usize,
@@ -90,8 +87,6 @@ fn args() -> Result<Args> {
         model: String::new(),
         draft: None,
         ctx: None,
-        choices: Vec::new(),
-        task: rank::Task::Qa,
         kv_bits: None,
         chunk: 4096, // prompt tokens per step: 4096 reads 4K-8K prompts 4-6% faster than 1024 on an L4 (fuller expert tiles); about 2.4 GB of scratch
         parallel: 0,
@@ -128,11 +123,6 @@ fn args() -> Result<Args> {
             "-m" | "--model" => a.model = v()?,
             "--draft" => a.draft = Some(v()?),
             "--ctx" => a.ctx = Some(v()?.parse()?),
-            "--choice" => a.choices.push(v()?),
-            "--task" => a.task = match v()?.as_str() {
-                "story" => rank::Task::Story, "qa" => rank::Task::Qa,
-                _ => return Err("--task must be qa or story".into()),
-            },
             "--kv-bits" => a.kv_bits = Some(v()?.parse()?),
             "--chunk" => a.chunk = v()?.parse()?,
             "--parallel" => a.parallel = v()?.parse()?,
@@ -167,9 +157,6 @@ fn args() -> Result<Args> {
     }
     if a.model.is_empty() {
         return Err(format!("no model given: use -m REPO|DIR, e.g. lokal {} -m assetsart/lokal-n1-inkling-2-mini", a.cmd).into());
-    }
-    if a.cmd != "rank" && (!a.choices.is_empty() || a.task != rank::Task::Qa) {
-        return Err("--choice and --task are for lokal rank".into());
     }
     if a.name.is_empty() {
         a.name = a.model.clone();
@@ -654,23 +641,13 @@ fn main() {
     let r = args().and_then(|a| match a.cmd.as_str() {
         "chat" => chat_loop(a),
         "run" => run_once(a),
-        "rank" => (|| -> Result<()> {
-            let mut prompt = a.prompt.clone().ok_or("rank needs -p TEXT")?;
-            if prompt == "-" {
-                prompt.clear();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt)?;
-            }
-            let (mut engine, _) = load(&a)?;
-            let req = rank::Request { prompt, choices: a.choices, task: a.task };
-            println!("{}", serde_json::to_string(&engine.rank(&req)?)?);
-            Ok(())
-        })(),
+        // Internal evaluation hook for frozen token IDs in the Granite paper.
         "rank-ids" => (|| -> Result<()> {
             let (mut engine, _) = load(&a)?;
             for line in std::io::stdin().lock().lines() {
-                let req: rank::TokenRequest = serde_json::from_str(&line?)?;
+                let req: decision::TokenRequest = serde_json::from_str(&line?)?;
                 let input = req.validate(engine.model.max_ctx(), engine.tok.get_vocab_size(true))?;
-                let scores = engine.model.rank(0, &input)?;
+                let scores = engine.model.decide(0, &[], &[input])?.pop().ok_or("missing decision")?;
                 if scores.is_empty() || scores.iter().any(|x| !x.is_finite()) {
                     return Err("invalid score".into());
                 }

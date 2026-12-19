@@ -321,13 +321,11 @@ impl Engine {
         }
     }
 
-    pub fn rank(&mut self, req: &crate::rank::Request) -> crate::Result<crate::rank::Answer> {
-        let input = req.encode(&self.tok, self.model.max_ctx())?;
-        // Ranking branches off a shared prefix, overwriting only an idle conversation's cache.
+    pub fn decide(&mut self, batch: &crate::systemone::Batch) -> crate::Result<Vec<Vec<f32>>> {
         let (slot, _) = self.acquire(&[], &[])?;
-        let scores = self.model.rank(slot, &input);
+        let result = self.model.decide(slot, &batch.state, &batch.questions);
         self.release(slot, false);
-        req.answer(scores?)
+        result
     }
 
     /// Reads a prompt only (speed measurement); returns the cached count.

@@ -1,5 +1,5 @@
 //! OpenAI-compatible HTTP server: /v1/chat/completions (tools, reasoning, images, streaming),
-//! /v1/completions, /v1/models, /health. One GPU worker thread writes all active replies together.
+//! /v1/completions, /v1/models, /v1/systemone, /health. One GPU worker thread writes all active replies together.
 
 use crate::chat::{Format, Kind, Template};
 use crate::engine::{Engine, Image, Params, Seq, Stats};
@@ -33,7 +33,7 @@ struct Job {
 
 enum Work {
     Generate(Job),
-    Rank(crate::rank::Request, tokio::sync::oneshot::Sender<crate::Result<crate::rank::Answer>>),
+    Decide(crate::systemone::Batch, tokio::sync::oneshot::Sender<crate::Result<Vec<Vec<f32>>>>),
 }
 
 struct Shared {
@@ -376,19 +376,23 @@ async fn completions(sh: &'static Shared, req: Json) -> Response<Body> {
     sse_response(brx)
 }
 
-async fn rank(sh: &Shared, req: Json) -> Response<Body> {
+async fn systemone(sh: &Shared, req: Json) -> Response<Body> {
     if !matches!(sh.template.format, Format::Granite) {
-        return error(StatusCode::BAD_REQUEST, "this model does not support ranking");
+        return error(StatusCode::BAD_REQUEST, "System One requires a Granite model");
     }
-    let input: crate::rank::Request = match serde_json::from_value(req) {
+    let (batch, schema) = match crate::systemone::prepare(req, &sh.name, &sh.tok, sh.max_ctx) {
         Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let _ = sh.jobs.send(Work::Rank(input, tx));
+    if sh.jobs.send(Work::Decide(batch, tx)).is_err() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
+    }
     match rx.await {
-        Ok(Ok(answer)) => full(StatusCode::OK, json!(answer)),
-        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &e.to_string()),
+        Ok(result) => match result.and_then(|scores| schema.response(&sh.name, scores)) {
+            Ok(response) => full(StatusCode::OK, response),
+            Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        },
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "engine stopped"),
     }
 }
@@ -419,17 +423,34 @@ async fn handle(sh: &'static Shared, req: Request<Incoming>) -> Result<Response<
         (Method::GET, "/v1/models") => full(StatusCode::OK, json!({"object": "list", "data": [
             {"id": sh.name, "object": "model", "created": now(), "owned_by": "lokal", "max_model_len": sh.max_ctx}
         ]})),
-        (Method::POST, "/v1/chat/completions" | "/v1/completions" | "/v1/rank") => {
-            let body = match req.into_body().collect().await {
-                Ok(b) => b.to_bytes(),
-                Err(_) => return Ok(error(StatusCode::BAD_REQUEST, "could not read the body")),
+        (Method::POST, "/v1/chat/completions" | "/v1/completions" | "/v1/systemone") => {
+            let body = if path == "/v1/systemone" {
+                let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+                if header("content-type").starts_with("multipart/") {
+                    return Ok(error(StatusCode::BAD_REQUEST, crate::systemone::TEXT_ONLY));
+                }
+                if !matches!(header("content-encoding"), "" | "identity") {
+                    return Ok(error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "send uncompressed JSON (compression=False in the TypeSafe SDK)"));
+                }
+                // Bound memory before parsing a text-only request or expanding a tokenizer input.
+                match http_body_util::Limited::new(req.into_body(), 1024 * 1024).collect().await {
+                    Ok(b) => b.to_bytes(),
+                    Err(e) if e.is::<http_body_util::LengthLimitError>() =>
+                        return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, "System One requests are limited to 1 MiB")),
+                    Err(_) => return Ok(error(StatusCode::BAD_REQUEST, "could not read the body")),
+                }
+            } else {
+                match req.into_body().collect().await {
+                    Ok(b) => b.to_bytes(),
+                    Err(_) => return Ok(error(StatusCode::BAD_REQUEST, "could not read the body")),
+                }
             };
             let j: Json = match serde_json::from_slice(&body) {
                 Ok(j) => j,
                 Err(e) => return Ok(error(StatusCode::BAD_REQUEST, &format!("invalid JSON: {e}"))),
             };
             match path.as_str() {
-                "/v1/rank" => rank(sh, j).await,
+                "/v1/systemone" => systemone(sh, j).await,
                 "/v1/chat/completions" => chat_completions(sh, j).await,
                 _ => completions(sh, j).await,
             }
@@ -466,9 +487,9 @@ fn worker(mut engine: Engine, jobs: mpsc::Receiver<Work>) {
             };
             let job = match job {
                 Work::Generate(job) => job,
-                Work::Rank(req, tx) => {
-                    if !tx.is_closed() { let _ = tx.send(engine.rank(&req)); }
-                    // Let any active decodes make progress between ranking requests.
+                Work::Decide(batch, tx) => {
+                    if !tx.is_closed() { let _ = tx.send(engine.decide(&batch)); }
+                    // Let any active decodes make progress between decision batches.
                     break;
                 }
             };

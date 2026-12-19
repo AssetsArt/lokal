@@ -726,15 +726,14 @@ impl Model for Granite {
             .read(self.input_ids, bytemuck::cast_slice_mut(&mut ids))?;
         Ok(ids)
     }
-    fn rank(&mut self, slot: usize, input: &crate::rank::Input) -> Result<Vec<f32>> {
-        if input
-            .choices
-            .iter()
-            .any(|(ids, _)| ids.iter().any(|&x| x as usize >= VOCAB))
-        {
-            return Err("Granite choice outside vocabulary".into());
+    fn decide(&mut self, slot: usize, state: &[u32], questions: &[crate::decision::Input]) -> Result<Vec<Vec<f32>>> {
+        let ids = state.iter().chain(questions.iter().flat_map(|q| {
+            q.prefix.iter().chain(q.choices.iter().flat_map(|(tokens, _)| tokens.iter()))
+        }));
+        if ids.into_iter().any(|&id| id as usize >= VOCAB) {
+            return Err("Granite token outside vocabulary".into());
         }
-        self.score(slot, input)
+        self.score_questions(slot, state, questions)
     }
 }
 

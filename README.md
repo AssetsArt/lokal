@@ -4,9 +4,9 @@
 
 **The native CUDA runtime for [lokal-n1](https://huggingface.co/collections/assetsart/lokal-n1-6b0ee868bdfd056c2fcdfc7b).**
 
-One Rust binary · OpenAI-compatible server · terminal chat · choice ranking
+One Rust binary · OpenAI-compatible server · terminal chat · System One decisions
 
-[Download for Linux x86-64](https://github.com/AssetsArt/lokal/releases/tag/v0.3.0) · [Run Granite](#granite-text-completion-and-choice-ranking) · [Benchmarks](bench/)
+[Download for Linux x86-64](https://github.com/AssetsArt/lokal/releases/tag/v0.4.0) · [Run Granite](#granite-text-completion-and-system-one-decisions) · [Benchmarks](bench/)
 
 </div>
 
@@ -17,26 +17,43 @@ One Rust binary · OpenAI-compatible server · terminal chat · choice ranking
 On Linux x86-64 with an NVIDIA GPU (Ampere or newer), a CUDA 12 or 13 driver and NVRTC, download the release and try a question. The first run downloads about 809 MB from Hugging Face. No Python inference environment is required.
 
 ```sh
-base=https://github.com/AssetsArt/lokal/releases/download/v0.3.0
-curl -fLO "$base/lokal-v0.3.0-linux-x86_64.tar.gz"
+base=https://github.com/AssetsArt/lokal/releases/download/v0.4.0
+curl -fLO "$base/lokal-v0.4.0-linux-x86_64.tar.gz"
 curl -fLO "$base/SHA256SUMS"
 sha256sum -c SHA256SUMS
-tar -xzf lokal-v0.3.0-linux-x86_64.tar.gz
-cd lokal-v0.3.0-linux-x86_64
+tar -xzf lokal-v0.4.0-linux-x86_64.tar.gz
+cd lokal-v0.4.0-linux-x86_64
 ./lokal models
-./lokal rank -m lokal-n1-granite -p 'Which material conducts electricity best?' \
-  --choice rubber --choice copper --choice glass --choice wood
-```
-
-The answer is `copper` at zero-based index 1. For text completion or a local server, use the same name.
-
-```sh
-./lokal run -m lokal-n1-granite --raw -p 'The morning train arrived at' -t 0 -n 16
 ./lokal serve -m lokal-n1-granite --port 8000
 ```
 
+Leave the server running. From another terminal, ask three questions about the same text.
+
+```sh
+curl -sS http://127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -d '{
+  "model": "lokal-n1-granite",
+  "state": "A circuit needs a material that lets electric current flow.",
+  "questions": {
+    "material": {
+      "type": "choice",
+      "instructions": "Which material conducts electricity best?",
+      "criteria": {"rubber": null, "copper": null, "glass": null, "wood": null}
+    },
+    "is_metal": {"type": "noul", "instructions": "Is copper a metal?"},
+    "conductivity": {
+      "type": "score",
+      "instructions": "How well does copper conduct electricity?",
+      "criteria": ["poorly", "moderately", "very well"]
+    }
+  }
+}'
+```
+
+In our NVIDIA L4 run, `answers.material.choice` was `"copper"`, `answers.is_metal.noul` was `0.9568` and `answers.conductivity.score` was `1.6017` on a 0–2 scale. The server read 68 input tokens and generated zero tokens. These values describe one example. Test with your own inputs before relying on the scores.
+
 ## Features
 
+- **Granite decisions** with named questions, probabilities and ordered scores over text and JSON
 - **OpenAI-compatible server**: chat and text completions, tool calls, reasoning, images, streaming
 - **Many conversations at once**, each with its own cache; follow-up requests reuse it
 - **Speculative decoding** with a DFlash2 drafter (`--draft`)
@@ -100,7 +117,7 @@ Or chat in the terminal:
 ./target/release/lokal chat -m assetsart/lokal-n1-inkling-2-mini --bash   # with a bash tool
 ```
 
-## Granite text completion and choice ranking
+## Granite text completion and System One decisions
 
 The [lokal-n1 Granite checkpoint](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m) uses three passes through the same middle layers and
 two trained choice scorers. The download includes `model.safetensors`, `experts.zip` and the
@@ -117,30 +134,69 @@ A single 4,096-position slot needs about 1.45 GB for tensors and scratch buffers
 CUDA context, graph memory and allocator overhead. The [L4 benchmark](bench/lokal-n1-granite.md) measured 1.73 GB total device use above idle with one slot.
 Each additional full-length slot needs another 805 MB for its cache.
 
+The same server exposes OpenAI-compatible chat and text completions. Use the OpenAI Python client's generic `post` method for the separate [System One endpoint](https://docs.typesafe.ai/api/system-one).
+
+```python
+from typing import Any
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local")
+result = client.post("/systemone", cast_to=dict[str, Any], body={
+    "model": "lokal-n1-granite",
+    "state": {"wire": "copper", "insulator": "rubber"},
+    "questions": {
+        "metal": {"type": "noul", "instructions": "Is the wire made of metal?"}
+    }
+})
+print(result["answers"]["metal"]["noul"])
+```
+
+### System One for text and JSON
+
+`POST /v1/systemone` accepts the text and JSON subset of [TypeSafe System One](https://docs.typesafe.ai/api/system-one) used by [Clef](https://huggingface.co/Cloudflare/clef). The model remains Granite. The runtime encodes `state` once, branches from that shared context for each question, and scores the alternatives directly. It uses the trained QA head for lokal-n1 and log likelihood per character for IBM Granite Base. The questions run in sequence. There is no generated answer to parse.
+
+Set `model` to the ID from `GET /v1/models`. Use a string, object or array for `state`. Each key in `questions` names a result in `answers`. If you omit `instructions`, the question name serves as the prompt.
+
+| Type | Criteria | Result |
+|---|---|---|
+| `choice` | Map each label to a description or `null` to use the label alone | `choice` holds the winning label |
+| `noul` | Optional descriptions for `"true"` and `"false"` | `noul` gives the probability of yes |
+| `score` | An ordered list of level descriptions | `score` gives the expected zero-based index and `legend` describes each level |
+
+For `choice` and `score`, the answer also includes `probabilities` and `confidence` (the largest probability). These are relative softmax values. They can change with the wording or options and have no accuracy calibration. Token usage counts the shared state once, then the rendered questions and alternatives. Internal reference prompts and separators are excluded.
+
+Use uncompressed JSON up to 1 MiB. The full request must fit the context, including room for each branch's internal scoring step. Granite accepts text only. Media attachments and bounding-box questions are unsupported. [Clef Omni](https://huggingface.co/Cloudflare/clef-omni) uses its own vision and audio encoders.
+
+For the TypeSafe Python SDK, set the base URL to the server root.
+
+```python
+from typesafe_sdk import TypeSafeClient
+
+with TypeSafeClient(base_url="http://127.0.0.1:8000", model="lokal-n1-granite",
+                    api_key="local", compression=False) as client:
+    result = client.system_one(
+        state="A circuit needs a material that lets electric current flow.",
+        questions={"material": {
+            "type": "choice",
+            "instructions": "Which material conducts electricity best?",
+            "criteria": {"rubber": None, "copper": None, "glass": None, "wood": None},
+        }},
+    )
+    print(result.answers["material"].choice)
+```
+
+With `--api-key` enabled, use the configured key in either client. Run `python3 tools/check_systemone.py` against the server to check the API. Add `--sdks` with `openai` and `typesafe-sdk` installed to check both clients.
+
+**Migrating from [v0.3.0](https://github.com/AssetsArt/lokal/releases/tag/v0.3.0)**
+
+Version 0.4.0 removes `lokal rank` and `/v1/rank`. Start `lokal serve` once and send questions to `/v1/systemone`. For a standalone multiple-choice question, set `state` to `""`, put the old prompt in `instructions` and put the choices in `criteria` as labels with null descriptions. Read the selected label from `answers.<name>.choice`. The previous story scorer remains available for offline evaluation. Use v0.3.0 if your application still needs the old story API.
+
+### Text completion and evaluation
+
 ```sh
 M=lokal-n1-granite
-./target/release/lokal rank -m "$M" --task qa -p 'Which material conducts electricity best?' \
-  --choice rubber --choice copper --choice glass --choice wood
-./target/release/lokal rank -m "$M" --task story -p 'The gardener planted a seed and then' \
-  --choice 'watered the soil.' --choice 'froze the calendar.' --choice 'repainted the clouds.'
 ./target/release/lokal run -m "$M" --raw -p 'The morning train arrived at' -t 0 -n 16
-./target/release/lokal serve -m "$M" --port 8000
 ```
-
-For a running server, `/v1/rank` is a lokal extension. It returns a zero-based `index`, `answer` and
-relative `scores` in the input order. Supply 2–8 distinct choices. The default task is `qa`.
-
-```sh
-curl http://127.0.0.1:8000/v1/rank -H 'Content-Type: application/json' -d '{
-  "task": "qa", "prompt": "Which material conducts electricity best?",
-  "choices": ["rubber", "copper", "glass", "wood"]
-}'
-```
-
-The example returns `copper`. The QA scorer also measures the choices with a content-free question.
-The story scorer uses the supplied context directly. For comparison, set `M=ibm-granite/granite-3.0-1b-a400m-base`
-to use the original checkpoint and rank by log likelihood per character. Scores are specific to each question
-and model. The two decision rules use different supervision.
 
 Both Granite variants use plain text completions and a simple Question/Answer format for chat.
 Neither model is instruction-tuned. Use `--raw` or `/v1/completions` to control the exact prefix.
@@ -179,7 +235,6 @@ lokal models                            list the built-in lokal-n1 names
 lokal serve -m MODEL [options]          OpenAI-compatible server
 lokal chat  -m MODEL [options]          chat in the terminal
 lokal run   -m MODEL [options] -p TEXT  one reply (-p -: from stdin; --image FILE; --raw: no chat template)
-lokal rank  -m MODEL -p TEXT --choice X --choice Y  rank choices (Granite)
 lokal bench -m MODEL [options]          prompt-reading and writing speed
 ```
 
@@ -208,10 +263,10 @@ lokal bench -m MODEL [options]          prompt-reading and writing speed
 |---|---|
 | `POST /v1/chat/completions` | messages with text and images, `tools`, `reasoning_effort`, `temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `stream` |
 | `POST /v1/completions` | raw text completion |
-| `POST /v1/rank` | Granite choice ranking with `qa` or `story` |
+| `POST /v1/systemone` | Granite decisions over text and JSON with `choice`, `score` and `noul` |
 | `GET /v1/models`, `GET /health` | |
 
-Replies carry `reasoning_content` (the thinking) and `tool_calls`. Images are OpenAI content parts
+Inkling chat replies can carry `reasoning_content` (the thinking) and `tool_calls`. Images are OpenAI content parts
 (`image_url` with a base64 `data:` URL). A request that extends an earlier conversation reuses its cache
 (`usage.prompt_tokens_details.cached_tokens`).
 

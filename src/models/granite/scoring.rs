@@ -2,8 +2,8 @@
 //! Answer branches reuse the same KV prefix and overwrite the suffix from its first position.
 use super::{archive::Head, Granite, TILE, VOCAB, WIDTH};
 use crate::backend::Device;
+use crate::decision::{Input, Task};
 use crate::models::Model;
-use crate::rank::{Input, Task};
 use crate::Result;
 use half::f16;
 
@@ -110,11 +110,12 @@ impl Granite {
         &mut self,
         slot: usize,
         prefix: &[u32],
+        offset: usize,
         input: &Input,
         capture: bool,
         sep: u32,
     ) -> Result<Vec<Features>> {
-        self.prefill(slot, prefix, 0, &[])?;
+        self.prefill(slot, prefix, offset, &[])?;
         let first = self.logits(0)?;
         let mut out = Vec::new();
         for (tokens, chars) in &input.choices {
@@ -129,7 +130,14 @@ impl Granite {
             }
             for (chunk, tile) in ids.chunks(TILE).enumerate() {
                 let start = chunk * TILE;
-                self.tile(slot, tile, prefix.len() + start, Some(0), capture, true)?;
+                self.tile(
+                    slot,
+                    tile,
+                    offset + prefix.len() + start,
+                    Some(0),
+                    capture,
+                    true,
+                )?;
                 let mut logits = vec![0f32; tile.len() * VOCAB];
                 self.d
                     .read(self.logits, bytemuck::cast_slice_mut(&mut logits))?;
@@ -170,30 +178,46 @@ impl Granite {
         Ok(out)
     }
 
-    pub(super) fn score(&mut self, slot: usize, input: &Input) -> Result<Vec<f32>> {
+    pub(super) fn score_questions(
+        &mut self,
+        slot: usize,
+        state: &[u32],
+        questions: &[Input],
+    ) -> Result<Vec<Vec<f32>>> {
         let sep = self.archive.as_ref().map_or(203, |a| a.sep);
-        let mut rows = self.features(slot, &input.prefix, input, self.archive.is_some(), sep)?;
-        let Some(a) = &self.archive else {
-            return Ok(rows.iter().map(|v| v.scalar[0]).collect());
-        };
-        if input.task == Task::Qa {
-            let null = a.null.clone();
-            let prior = self.features(slot, &null, input, false, sep)?;
+        // The QA head compares choices to a content-free prompt. Compute all
+        // those small baselines first, before installing the shared state KV.
+        let null = self.archive.as_ref().map(|a| a.null.clone());
+        let mut priors = Vec::with_capacity(questions.len());
+        for q in questions {
+            let prior = match (&null, q.task) {
+                (Some(prefix), Task::Qa) => self.features(slot, prefix, 0, q, false, sep)?,
+                _ => Vec::new(),
+            };
+            priors.push(prior);
+        }
+        if !state.is_empty() {
+            self.prefill(slot, state, 0, &[])?;
+        }
+        let mut results = Vec::with_capacity(questions.len());
+        for (q, prior) in questions.iter().zip(priors) {
+            // Every question overwrites the same suffix. The prefix and all
+            // 48 KV histories below state.len() remain untouched.
+            let mut rows =
+                self.features(slot, &q.prefix, state.len(), q, self.archive.is_some(), sep)?;
+            let Some(a) = &self.archive else {
+                results.push(rows.iter().map(|v| v.scalar[0]).collect());
+                continue;
+            };
             for (x, p) in rows.iter_mut().zip(prior) {
                 let diff: Vec<_> = x.scalar.iter().zip(&p.scalar).map(|(a, b)| a - b).collect();
                 x.scalar.extend(p.scalar);
                 x.scalar.extend(diff);
             }
+            let head = if q.task == Task::Qa { &a.qa } else { &a.story };
+            results.push(classify(head, &rows));
         }
-        let a = self.archive.as_ref().unwrap();
-        Ok(classify(
-            if input.task == Task::Qa {
-                &a.qa
-            } else {
-                &a.story
-            },
-            &rows,
-        ))
+        Ok(results)
     }
 }
 
