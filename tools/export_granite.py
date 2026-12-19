@@ -1,6 +1,6 @@
 """Combine the frozen expert archive with Granite's non-expert tensors for lokal-n1.
 
-Usage: python tools/export_granite.py ARCHIVE.zip OUT_DIR [--base LOCAL_IBM_SNAPSHOT]
+Usage: python tools/export_granite.py experts.zip OUT_DIR [--base LOCAL_IBM_SNAPSHOT]
 Packaging only. Inference uses the Rust binary.
 """
 
@@ -18,6 +18,7 @@ from safetensors.torch import save_file
 
 BASE = "ibm-granite/granite-3.0-1b-a400m-base"
 REVISION = "d91cbed802d85eb1b32374623331f6ab2b37403a"
+PACKED_SHA = "14ef65b05bf2e7351021ae90ffb143c4c21d03e45740a13e238a645ae03d35ef"
 ARCHIVE = "8ace3056187141a53c2c23bd17b12a9cb9bef8f734b457a0496a94776e922e85"
 
 
@@ -52,8 +53,9 @@ def pack(archive, path):
 
 def export(archive, out, base=None):
     with archive.open("rb") as f:
-        if hashlib.file_digest(f, "sha256").hexdigest() != ARCHIVE:
-            raise ValueError("Expected the frozen ARCHIVE.zip")
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    if digest not in (ARCHIVE, PACKED_SHA):
+        raise ValueError("Expected the frozen lokal-n1 Granite experts.zip")
     with zipfile.ZipFile(archive) as z:
         if z.testzip():
             raise ValueError("Corrupt expert archive")
@@ -99,7 +101,11 @@ def export(archive, out, base=None):
         torch_dtype="float32",
     )
     out.mkdir(exist_ok=False, parents=True)
-    config["expert_sha256"] = pack(archive, out / "experts.zip")
+    if digest == PACKED_SHA:
+        shutil.copyfile(archive, out / "experts.zip")
+    elif pack(archive, out / "experts.zip") != PACKED_SHA:
+        raise ValueError("Packed expert checksum mismatch")
+    config["expert_sha256"] = PACKED_SHA
     (out / "config.json").write_text(json.dumps(config, indent=2) + "\n")
     save_file(tensors, out / "model.safetensors", metadata={"format": "pt"})
     for name in (

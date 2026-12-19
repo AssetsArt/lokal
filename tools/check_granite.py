@@ -1,4 +1,4 @@
-"""Exercise the private Granite CUDA runtime using a local model directory."""
+"""Exercise the Granite CUDA runtime using a local model directory."""
 
 import argparse
 import json

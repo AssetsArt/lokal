@@ -26,6 +26,7 @@ const USAGE: &str = "lokal: run a model on your own GPU (lokal-n1, IBM Granite 3
 
 Usage:
   lokal chat  -m MODEL [options]          chat in the terminal
+  lokal models                            list built-in lokal-n1 names
   lokal serve -m MODEL [options]          OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/models)
   lokal run   -m MODEL [options] -p TEXT  one reply to TEXT (-p -: TEXT from stdin)
   lokal rank  -m MODEL -p TEXT --choice A --choice B [--task qa|story]
@@ -35,7 +36,7 @@ Usage:
   e.g. lokal serve -m assetsart/lokal-n1-inkling-2-mini
 
 Options:
-  -m, --model REPO|DIR   Hugging Face repo or local folder (required)
+  -m, --model REPO|DIR   lokal-n1 name, Hugging Face repo or local folder
       --ctx N            context length in tokens [32768, Granite 4096]
       --draft REPO|DIR   a DFlash2 drafter for speculative decoding (e.g. incoai/Inkling-2-Mini-DFlash2)
       --kv-bits N        bits per cached key/value of the full-attention layers: 16, 8 or 4 [16], Granite 32 only
@@ -54,6 +55,7 @@ Options:
       --bash             chat: give the model a bash tool (every command asks y/N first)
       --raw              run: TEXT is the whole prompt (no chat template)
       --image FILE       run: an image (PNG, JPEG, GIF, WebP, BMP) before TEXT; may be repeated
+  -V, --version
   -h, --help
 ";
 
@@ -115,6 +117,10 @@ fn args() -> Result<Args> {
     while let Some(x) = it.next() {
         let mut v = || it.next().ok_or_else(|| format!("{x} needs a value"));
         match x.as_str() {
+            "-V" | "--version" => {
+                println!("lokal {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -152,6 +158,12 @@ fn args() -> Result<Args> {
     }
     if a.cmd.is_empty() {
         a.cmd = "chat".into();
+    }
+    if a.cmd == "models" {
+        for (alias, repo) in hub::MODELS {
+            println!("{alias:<26} {repo}");
+        }
+        std::process::exit(0);
     }
     if a.model.is_empty() {
         return Err(format!("no model given: use -m REPO|DIR, e.g. lokal {} -m assetsart/lokal-n1-inkling-2-mini", a.cmd).into());

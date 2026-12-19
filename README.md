@@ -2,13 +2,38 @@
 
 # lokal
 
-**Run open models on your own GPU, fast.**
+**The native CUDA runtime for [lokal-n1](https://huggingface.co/collections/assetsart/lokal-n1-6b0ee868bdfd056c2fcdfc7b).**
 
-One Rust binary with its own CUDA kernels · OpenAI-compatible server · terminal chat
+One Rust binary · OpenAI-compatible server · terminal chat · choice ranking
+
+[Download for Linux x86-64](https://github.com/AssetsArt/lokal/releases/tag/v0.3.0) · [Run Granite](#granite-text-completion-and-choice-ranking) · [Benchmarks](bench/)
 
 </div>
 
 ---
+
+## Try lokal-n1 Granite
+
+On Linux x86-64 with an NVIDIA GPU (Ampere or newer), a CUDA 12 or 13 driver and NVRTC, download the release and try a question. The first run downloads about 809 MB from Hugging Face. No Python inference environment is required.
+
+```sh
+base=https://github.com/AssetsArt/lokal/releases/download/v0.3.0
+curl -fLO "$base/lokal-v0.3.0-linux-x86_64.tar.gz"
+curl -fLO "$base/SHA256SUMS"
+sha256sum -c SHA256SUMS
+tar -xzf lokal-v0.3.0-linux-x86_64.tar.gz
+cd lokal-v0.3.0-linux-x86_64
+./lokal models
+./lokal rank -m lokal-n1-granite -p 'Which material conducts electricity best?' \
+  --choice rubber --choice copper --choice glass --choice wood
+```
+
+The answer is `copper` at zero-based index 1. For text completion or a local server, use the same name.
+
+```sh
+./lokal run -m lokal-n1-granite --raw -p 'The morning train arrived at' -t 0 -n 16
+./lokal serve -m lokal-n1-granite --port 8000
+```
 
 ## Features
 
@@ -27,22 +52,22 @@ One Rust binary with its own CUDA kernels · OpenAI-compatible server · termina
 | lokal-n1 Granite 3.0 1B A400M | [`assetsart/lokal-n1-granite-3.0-1b-a400m`](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m) | — |
 | IBM Granite 3.0 1B A400M Base | [`ibm-granite/granite-3.0-1b-a400m-base`](https://huggingface.co/ibm-granite/granite-3.0-1b-a400m-base) | — |
 
-Measured speeds: [bench/](bench/).
+Use `lokal models` to list the built-in names. Both `lokal-n1-granite` and `lokal-n1-inkling-2-mini` work with `-m`. You can also supply the full Hugging Face ID or a local model directory. A matching local directory takes priority. See [benchmarks](bench/) for measurements.
 
-## Install
+## Build from source
 
 Linux with an NVIDIA GPU (Ampere or newer), a CUDA 12 or 13 driver and a current stable Rust toolchain:
 
 ```sh
 git clone https://github.com/AssetsArt/lokal && cd lokal
-cargo build --release
+cargo build --release --locked
 ```
 
 The kernels are compiled for your GPU on first start with NVRTC (cached in `~/.cache/lokal/kernels`). It comes
 with the CUDA toolkit, or `pip install nvidia-cuda-nvrtc-cu12`; set `LOKAL_NVRTC=/path/to/libnvrtc.so` if it is
 somewhere unusual.
 
-## Quick start
+## Inkling quick start
 
 Serve a model (downloaded into the Hugging Face cache on first use):
 
@@ -77,9 +102,9 @@ Or chat in the terminal:
 
 ## Granite text completion and choice ranking
 
-The private lokal-n1 Granite checkpoint uses three passes through the same middle layers and
+The [lokal-n1 Granite checkpoint](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m) uses three passes through the same middle layers and
 two trained choice scorers. The download includes `model.safetensors`, `experts.zip` and the
-tokenizer (about 809 MB total). Use an authorized local directory or an authenticated Hub cache.
+tokenizer (about 809 MB total). lokal downloads the files into the standard Hugging Face cache on first use.
 
 The native CUDA loader keeps experts packed on device. It maps ternary and two-bit codes to
 two-bit lanes and three-bit codes to nibbles. The coefficients retain their original values.
@@ -89,11 +114,11 @@ use BF16 storage only when every FP32 value in those tensors has zero low bits.
 The main arithmetic and all 48 KV planes remain FP32.
 
 A single 4,096-position slot needs about 1.45 GB for tensors and scratch buffers, excluding
-CUDA context, graph memory and allocator overhead. This is a storage calculation. Measure
-peak GPU usage on the target device, especially when enabling additional slots.
+CUDA context, graph memory and allocator overhead. The [L4 benchmark](bench/lokal-n1-granite.md) measured 1.73 GB total device use above idle with one slot.
+Each additional full-length slot needs another 805 MB for its cache.
 
 ```sh
-M=./lokal-n1-granite-3.0-1b-a400m
+M=lokal-n1-granite
 ./target/release/lokal rank -m "$M" --task qa -p 'Which material conducts electricity best?' \
   --choice rubber --choice copper --choice glass --choice wood
 ./target/release/lokal rank -m "$M" --task story -p 'The gardener planted a seed and then' \
@@ -138,18 +163,19 @@ generation uses a captured CUDA graph. Set `LOKAL_NO_GRAPH=1` for a direct-launc
 `LOKAL_GRANITE_F32=1` to retain FP32 storage for the otherwise losslessly compacted weights.
 Both settings retain the compressed experts on lokal-n1 Granite.
 
-To test GPU execution with the private checkpoint, run the following from the repository
-root. The check compares synchronized and ordinary loads, FP32 and compact storage, tile
+To test a local copy of the checkpoint, run the following from the repository root. The check compares synchronized and ordinary loads, FP32 and compact storage, tile
 boundaries, reordered requests and greedy completions with and without graph replay.
 
 ```sh
-python3 tools/check_granite.py "$M"
+hf download assetsart/lokal-n1-granite-3.0-1b-a400m --local-dir ./granite-files
+python3 tools/check_granite.py ./granite-files
 LOKAL_BENCH_SIZES=64 ./target/release/lokal bench -m "$M" --ctx 4096 -n 32
 ```
 
 ## Commands
 
 ```
+lokal models                            list the built-in lokal-n1 names
 lokal serve -m MODEL [options]          OpenAI-compatible server
 lokal chat  -m MODEL [options]          chat in the terminal
 lokal run   -m MODEL [options] -p TEXT  one reply (-p -: from stdin; --image FILE; --raw: no chat template)
@@ -161,7 +187,7 @@ lokal bench -m MODEL [options]          prompt-reading and writing speed
 
 | Option | Default | |
 |---|---|---|
-| `-m, --model REPO\|DIR` | | Hugging Face repo or local folder |
+| `-m, --model REPO\|DIR` | | Built-in name, Hugging Face repo or local folder |
 | `--ctx N` | 32768 (Granite 4096) | context length in tokens |
 | `--kv-bits 16\|8\|4\|32` | 16 (Granite 32 only) | bits per cached key/value (4: about a quarter of the memory) |
 | `--draft REPO\|DIR` | | DFlash2 drafter for speculative decoding |
@@ -182,6 +208,7 @@ lokal bench -m MODEL [options]          prompt-reading and writing speed
 |---|---|
 | `POST /v1/chat/completions` | messages with text and images, `tools`, `reasoning_effort`, `temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `stream` |
 | `POST /v1/completions` | raw text completion |
+| `POST /v1/rank` | Granite choice ranking with `qa` or `story` |
 | `GET /v1/models`, `GET /health` | |
 
 Replies carry `reasoning_content` (the thinking) and `tool_calls`. Images are OpenAI content parts
