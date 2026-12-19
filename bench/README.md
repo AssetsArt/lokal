@@ -4,4 +4,5 @@
 
 - [lokal-n1-inkling-2-mini](lokal-n1-inkling-2-mini.md)
 - [Granite dynamic KV memory and latency in v0.4.1](granite-kv.md)
-- [IBM Granite Base vs. lokal-n1 Granite on v0.4.1](lokal-n1-granite.md)
+- [IBM Granite Base vs. lokal-n1 Granite on v0.4.2](lokal-n1-granite.md)
+- [System One latency from 64 to 4,096 tokens](lokal-n1-granite.md#system-one-by-context-length)

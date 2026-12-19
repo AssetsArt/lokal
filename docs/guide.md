@@ -4,15 +4,15 @@
 
 ## Install the Linux binary
 
-Use Linux x86-64, an NVIDIA GPU (Ampere or newer), a CUDA 12 or 13 driver and NVRTC. The first run downloads about 809 MB for Granite. The example uses v0.4.1.
+Use Linux x86-64 with glibc 2.30 or newer, an NVIDIA GPU (Ampere or newer), a CUDA 12 or 13 driver and NVRTC. The first run downloads about 809 MB for Granite. The example uses v0.4.2.
 
 ```sh
-base=https://github.com/AssetsArt/lokal/releases/download/v0.4.1
-curl -fLO "$base/lokal-v0.4.1-linux-x86_64.tar.gz"
+base=https://github.com/AssetsArt/lokal/releases/download/v0.4.2
+curl -fLO "$base/lokal-v0.4.2-linux-x86_64.tar.gz"
 curl -fLO "$base/SHA256SUMS"
 sha256sum -c SHA256SUMS
-tar -xzf lokal-v0.4.1-linux-x86_64.tar.gz
-cd lokal-v0.4.1-linux-x86_64
+tar -xzf lokal-v0.4.2-linux-x86_64.tar.gz
+cd lokal-v0.4.2-linux-x86_64
 ./lokal models
 ```
 
@@ -133,6 +133,14 @@ Each slot grows in 64-token blocks, rounded to CUDA pages. System One releases i
 when the request finishes. Text generation retains the conversation for a follow-up
 and releases its pages when the slot is replaced or evicted. Requests share model weights.
 The table counts only the cache. IBM Base uses half as many KV planes.
+
+In v0.4.2, lokal-n1 evaluates choices together when their separate causal paths fit
+in a slot. It shares the input state and caches the model’s fixed reference prompt.
+A long contiguous prefix uses 64-token attention tiles with a shared workspace
+of up to 32 MiB at 4,096 tokens. If the paths do not fit together, the server
+scores the options separately. Both paths keep all three middle passes.
+This optimization applies to FP32 decisions with lokal-n1 Granite.
+
 See [IBM and lokal-n1 on one L4](../bench/lokal-n1-granite.md) for total GPU use above idle, or [compare v0.4.1 with v0.4.0](../bench/granite-kv.md) for the same model.
 
 **Overrides.** `--kv-bits 32`, `16` or `8` fixes one precision for all Granite requests.

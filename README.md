@@ -57,9 +57,11 @@ Start Granite once, then try either example in another terminal.
 ./lokal serve -m lokal-n1-granite
 ```
 
-**v0.4.1** chooses the [KV cache](docs/guide.md#granite-kv-memory) automatically. Text and chat use **FP16**. System One uses **FP32**.
+**v0.4.2** chooses the [KV cache](docs/guide.md#granite-kv-memory) automatically. Text and chat use **FP16**. System One uses **FP32**.
 
-On one L4, a 64-token prompt with 32 output tokens used **0.932 GB** above idle, [67.8% less than IBM Granite Base](bench/lokal-n1-granite.md). [Full-context measurements](bench/lokal-n1-granite.md#gpu-memory-above-idle) · [Changes from v0.4.0](bench/granite-kv.md)
+On one L4, System One answered a four-way question in **32.5 ms** versus 58.4 ms for IBM Granite Base. It also finished sooner at all eight tested lengths from 512 to 4,096 tokens. [Results and limits](bench/lokal-n1-granite.md)
+
+The largest sampled increase above idle was **1.763 GB** with one slot. The short decision used **0.970 GB**.
 
 ### Text completion · `POST /v1/completions`
 

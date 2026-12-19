@@ -1,6 +1,6 @@
 # Granite cache memory and speed in lokal v0.4.1
 
-This test compares two runtime versions with the same checkpoint. See the [paired model comparison](lokal-n1-granite.md) for IBM Granite Base and lokal-n1 on v0.4.1.
+This test compares two runtime versions with the same checkpoint. See the [paired model comparison](https://github.com/AssetsArt/lokal/blob/67ed2ecca70bb7e30d2fce1d33ae86ff631eb21c/bench/lokal-n1-granite.md) for IBM Granite Base and lokal-n1 on v0.4.1.
 
 On one Colab L4, the new defaults reduced peak GPU memory by **46.0%** for the short requests below. With every text cache block in use, the reduction was **23.3%**. Median decision latency increased by about 1 ms. [Recorded samples](granite-kv.csv) · [Cache settings](../docs/guide.md#granite-kv-memory)
 
