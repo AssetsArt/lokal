@@ -1,38 +1,68 @@
-# lokal-n1 Granite on NVIDIA L4
+# lokal-n1 Granite and IBM Granite Base
 
-[Model and weights](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m) · [IBM Granite 3.0 1B A400M Base](https://huggingface.co/ibm-granite/granite-3.0-1b-a400m-base) · [Per-run measurements](lokal-n1-granite.csv)
+[Research paper](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m/resolve/main/lokal-n1-granite.pdf) · [Generation samples](lokal-n1-granite.csv) · [Memory samples](granite-memory.csv) · [System One samples](granite-systemone.csv)
 
-This comparison used FP32 KV throughout. See [v0.4.1 memory and speed](granite-kv.md) for the current defaults.
+We tested both models with [lokal v0.4.1](https://github.com/AssetsArt/lokal/releases/tag/v0.4.1) on one Colab L4, driver 580.82.07. Both use one slot, a 4,096-token limit, dynamic FP16 KV for text and dynamic FP32 KV for decisions. The original visits 24 layers per token. The compressed model keeps all 768 experts and visits 48 layers by running layers 7–18 three times.
 
-Both models ran with the same native lokal CUDA implementation on one Colab L4, driver 580.82.07. The checkpoint reuses layers 7–18 three times, making 48 layer visits. The base model makes 24. The runtime uses BF16 for the token table and projection weights only when it can recover every FP32 bit.
+## GPU memory above idle
 
-## Single-stream performance
+| Workload | IBM Granite Base | lokal-n1 Granite | Reduction |
+| --- | ---: | ---: | ---: |
+| Ready to serve | 2.891 GB | 0.920 GB | 68.2% |
+| 64 tokens in, 32 out | 2.897 GB | 0.932 GB | 67.8% |
+| One four-way choice | 2.897 GB | 0.932 GB | 67.8% |
+| All text cache blocks in use | 3.092 GB | 1.322 GB | 57.2% |
+| All decision cache blocks in use | 3.294 GB | 1.725 GB | 47.6% |
 
-Medians of seven fresh processes per model. Each read uses the faster of two timed prefill attempts after warm-up. The decode test uses greedy output. The benchmark excludes model loading and first-use kernel compilation. We ran the base model first for three pairs and reversed the order for four pairs.
+The full text request used a repeated-token prompt extended to 4,095 tokens with one output token. The full decision request used 4,061 input tokens and generated none. Both occupied all 64 cache blocks. The short choice used 32 input tokens. System One released the pages after each response. Text completion retained the prefix for reuse. Each additional slot needs its own cache.
 
-| Model | Read 64 tokens (tok/s) | Write 32 tokens (tok/s) | Peak GPU memory (GB) |
-|---|---:|---:|---:|
-| IBM Granite Base | 1,228 | 247.9 | 3.297 |
-| lokal-n1 Granite | 1,170 | 249.4 | 1.728 |
+NVML sampled device use about every 6 ms for the CLI and every 4 ms for the server. We subtracted the 2.222 GB pre-launch reading, including the driver and an idle server. Values are decimal GB. Brief peaks can fall between samples. The full-context tests measure memory use on synthetic inputs.
 
-lokal-n1 used 47.6% less GPU memory. Decoding was 0.6% faster in this short test, while prefill was 4.7% slower. In a separate single run with 128 input and 128 output tokens, decode reached 227.7 tok/s for lokal-n1 and 232.2 for IBM Granite Base. The short decode result does not imply a general speedup.
+## Single-stream generation
 
-Peak memory is the maximum sampled increase in device use over idle, including loading, the CUDA context and one 4,096-token cache. NVML sampling at roughly 6 ms intervals can miss brief peaks. The driver reserved 471 MiB at idle. A separate full 4,096-token prefill reached 654 tok/s with a peak of 1,648 MiB in `nvidia-smi`'s used-memory column. Additional slots require separate KV caches.
+| Median of seven runs | IBM Granite Base | lokal-n1 Granite |
+| --- | ---: | ---: |
+| Read 64 tokens | 1,211 tok/s | 1,187 tok/s |
+| Write 32 tokens after 64 | 247.0 tok/s | 248.3 tok/s |
 
-## Reproduce
+Each pair used fresh processes on the same GPU. IBM ran first for three pairs and lokal-n1 first for four. We took the faster of two synchronized reads after one warm-up. Greedy decoding followed a reset. The timers exclude loading and first-use compilation. The 0.5% difference in median generation speed applies to this short test.
 
-Use v0.4.1 on an otherwise idle GPU. For v0.3.0 and v0.4.0, omit `--kv-static --kv-bits 32`. Repeat each command seven times to compare medians. For a source build, use `./target/release/lokal` in place of `./lokal`.
+## System One latency
 
-```sh
-LOKAL_BENCH_SIZES=64 LOKAL_BENCH_REPS=2 ./lokal bench --kv-static --kv-bits 32 -m lokal-n1-granite --ctx 4096 -n 32
-LOKAL_BENCH_SIZES=64 LOKAL_BENCH_REPS=2 ./lokal bench --kv-static --kv-bits 32 -m ibm-granite/granite-3.0-1b-a400m-base --ctx 4096 -n 32
-LOKAL_BENCH_SIZES=4096 LOKAL_BENCH_NOGEN=1 LOKAL_BENCH_REPS=1 ./lokal bench --kv-static --kv-bits 32 -m lokal-n1-granite --ctx 4096
-```
+| Request | Input tokens | IBM median / p95 (ms) | lokal-n1 median / p95 (ms) |
+| --- | ---: | ---: | ---: |
+| Yes or no | 25 | 39.9 / 40.4 | 63.3 / 65.2 |
+| Four choices | 32 | 57.8 / 58.9 | 99.8 / 102.2 |
+| Three score levels | 33 | 55.5 / 56.2 | 92.4 / 94.8 |
+| All three together | 68 | 122.5 / 123.6 | 225.9 / 229.0 |
 
-The measurements used [the packed runtime](https://github.com/AssetsArt/lokal/commit/c49c4198936bcc7794db171ed480a6487bc23d82) with local snapshots. The shorthand names above are available in v0.3.0. The IBM snapshot was `d91cbed802d85eb1b32374623331f6ab2b37403a`. The [model checksums](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m/blob/main/SHA256SUMS) identify the compressed weights.
+Two resident servers received one request at a time over persistent local HTTP. We repeated the [circuit example](../tools/check_systemone.py) five times for warm-up and 100 times for measurement per model and case. Each round shuffled the cases and alternated which model went first. Timings cover sending a prepared request through reading the response body. IBM was faster in every case. Combining three questions reduced mean time by 20.1% for IBM and 11.6% for lokal-n1. The latency workload is separate from accuracy evaluation.
 
 ## Numerical checks
 
-The native runtime and the checkpoint's PyTorch reference chose identical top tokens across 9,216 next-token predictions in 48 English and 48 Thai passages. Pooled perplexity rounded to 11.273 for lokal and 11.275 for the reference in this check. Small numerical differences can affect close choices.
+| Test | IBM Granite Base | lokal-n1 Granite |
+| --- | ---: | ---: |
+| HellaSwag | 647 / 1,000 | 716 / 1,000 |
+| Reasoning | 246 / 512 | 283 / 512 |
+| English and Thai perplexity | 8.430 | 11.271 |
 
-With frozen token IDs and the checkpoint's trained choice scorers, native execution selected 716 correct answers out of 1,000 on HellaSwag and 283 out of 512 on the reasoning panel. One answer changed from the reference evaluation. The model card reports the reference results and describes the effects of scorer supervision. These checks measure agreement with this specific checkpoint.
+The offline FP32 choice scores matched the earlier native results on the same token IDs. IBM uses likelihood per character. lokal-n1 uses two trained scorers. An earlier diagnostic using likelihood on both gave lokal-n1 616 and 208 correct, respectively. IBM led under that scoring rule. For language evaluation we used FP16 KV on 9,216 targets across 48 English and 48 Thai passages. Lower perplexity is better. For lokal-n1, switching KV from FP32 to FP16 preserved the top prediction at 9,176 positions.
+
+## Reproduce
+
+Run each generation command seven times from the v0.4.1 release directory, with no other active GPU workloads.
+
+```sh
+LOKAL_BENCH_SIZES=64 LOKAL_BENCH_REPS=2 ./lokal bench -m ibm-granite/granite-3.0-1b-a400m-base --ctx 4096 -n 32
+LOKAL_BENCH_SIZES=64 LOKAL_BENCH_REPS=2 ./lokal bench -m lokal-n1-granite --ctx 4096 -n 32
+```
+
+For latency, start the servers in separate terminals and run the measurement client from the source checkout.
+
+```sh
+./lokal serve -m ibm-granite/granite-3.0-1b-a400m-base --port 8001
+./lokal serve -m lokal-n1-granite --port 8000
+python3 tools/measure_granite_systemone.py --base-port 8001 --lokal-port 8000
+```
+
+The [runtime commit](https://github.com/AssetsArt/lokal/commit/02b4a2b683923c0098aa8d89c9f6d920121f83eb), [IBM snapshot](https://huggingface.co/ibm-granite/granite-3.0-1b-a400m-base/tree/d91cbed802d85eb1b32374623331f6ab2b37403a) and [lokal-n1 checksums](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m/blob/main/SHA256SUMS) identify the test inputs. A [separate comparison](granite-kv.md) holds the model fixed and compares runtime versions. Its timings come from a different run.

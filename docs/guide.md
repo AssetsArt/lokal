@@ -133,7 +133,7 @@ Each slot grows in 64-token blocks, rounded to CUDA pages. System One releases i
 when the request finishes. Text generation retains the conversation for a follow-up
 and releases its pages when the slot is replaced or evicted. Requests share model weights.
 The table counts only the cache. IBM Base uses half as many KV planes.
-See [measurements on one L4](../bench/granite-kv.md) for total GPU use.
+See [IBM and lokal-n1 on one L4](../bench/lokal-n1-granite.md) for total GPU use above idle, or [compare v0.4.1 with v0.4.0](../bench/granite-kv.md) for the same model.
 
 **Overrides.** `--kv-bits 32`, `16` or `8` fixes one precision for all Granite requests.
 FP16 and INT8 can change predictions. INT8 uses one scale per head and token, separately for

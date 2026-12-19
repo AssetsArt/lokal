@@ -1,5 +1,7 @@
 # Granite cache memory and speed in lokal v0.4.1
 
+This test compares two runtime versions with the same checkpoint. See the [paired model comparison](lokal-n1-granite.md) for IBM Granite Base and lokal-n1 on v0.4.1.
+
 On one Colab L4, the new defaults reduced peak GPU memory by **46.0%** for the short requests below. With every text cache block in use, the reduction was **23.3%**. Median decision latency increased by about 1 ms. [Recorded samples](granite-kv.csv) · [Cache settings](../docs/guide.md#granite-kv-memory)
 
 Both releases used the same [lokal-n1 Granite](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m) weights, three middle passes, one slot and a 4,096-token limit. v0.4.0 reserved a full FP32 cache on startup. v0.4.1 uses FP16 for chat and text generation, and FP32 for System One. Both grow in 64-token blocks.

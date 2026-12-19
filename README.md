@@ -57,7 +57,9 @@ Start Granite once, then try either example in another terminal.
 ./lokal serve -m lokal-n1-granite
 ```
 
-**v0.4.1** uses a dynamic KV cache on the same server. Text and chat use **FP16**. System One uses **FP32**. Short requests used [46% less GPU memory on an L4](bench/granite-kv.md) than v0.4.0. [Cache settings](docs/guide.md#granite-kv-memory)
+**v0.4.1** chooses the [KV cache](docs/guide.md#granite-kv-memory) automatically. Text and chat use **FP16**. System One uses **FP32**.
+
+On one L4, a 64-token prompt with 32 output tokens used **0.932 GB** above idle, [67.8% less than IBM Granite Base](bench/lokal-n1-granite.md). [Full-context measurements](bench/lokal-n1-granite.md#gpu-memory-above-idle) · [Changes from v0.4.0](bench/granite-kv.md)
 
 ### Text completion · `POST /v1/completions`
 
