@@ -1,5 +1,5 @@
 // Granite 3.0 1B A400M. Each cache row holds 8 K heads followed by 8 V heads.
-// All matrix products, attention, cache and residual additions are FP32.
+// Matrix products, attention and residuals stay FP32 for all cache widths.
 __device__ float half_value(unsigned short h) {
     float f;
     asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
@@ -136,9 +136,44 @@ extern "C" __global__ void project(const float *x, const Weight *matrix, float *
     if (threadIdx.x%32==0) out[r]=(residual ? out[r] : 0.f) + scale*v;
 }
 
+// Static layout is layer-major. Dynamic layout groups all logical layers
+// for the same block of positions so a single range can be mapped at once.
+__device__ __forceinline__ int kv_offset(int p) {
+#if KV_PAGED
+    return ((p/KV_BLOCK)*KV_DEPTH*KV_BLOCK + p%KV_BLOCK)*KV_BYTES;
+#else
+    return p*KV_BYTES;
+#endif
+}
+
+__device__ __forceinline__ float kv_read(const unsigned char *row, int i) {
+#if KV_BITS == 8
+    return float(((const signed char*)row)[i])*((const float*)(row+1024))[i/64];
+#elif KV_BITS == 16
+    return half_value(((const unsigned short*)row)[i]);
+#else
+    return ((const float*)row)[i];
+#endif
+}
+
+// One warp per K or V head. Store 1024 signed bytes followed by 16 scales.
+extern "C" __global__ void quantize_kv(const float *stage, unsigned char *kv,
+                                       int pos, const unsigned *params) {
+    int z=blockIdx.z, lane=threadIdx.x%32, head=blockIdx.x*8+threadIdx.x/32;
+    int i=head*64+lane;
+    unsigned char *dst=kv+kv_offset((pos<0 ? params[1] : pos)+z);
+    float a=stage[z*1024+i], b=stage[z*1024+i+32];
+    float peak=fmaxf(fabsf(a),fabsf(b));
+    for(int k=16;k;k>>=1) peak=fmaxf(peak,__shfl_xor_sync(0xffffffff,peak,k));
+    float scale=fmaxf(peak/127.f,1.e-30f);
+    if(!lane) ((float*)(dst+1024))[head]=scale;
+    ((signed char*)dst)[i]=(signed char)__float2int_rn(fmaxf(-127.f,fminf(127.f,a/scale)));
+    ((signed char*)dst)[i+32]=(signed char)__float2int_rn(fmaxf(-127.f,fminf(127.f,b/scale)));
+}
+
 // Combine the three projections without concatenating the checkpoint weights.
 extern "C" __global__ void qkv_project(const float *x, const Weight *q, const Weight *k,
-                                       const Weight *v, float *out, float *kv,
+                                       const Weight *v, float *out, unsigned char *kv,
                                        int pos, const unsigned *params) {
     // Warps 0..1 and 2..3 produce corresponding halves of two RoPE pairs.
     int z=blockIdx.z, warp=threadIdx.x/32, h=blockIdx.x/16;
@@ -157,19 +192,35 @@ extern "C" __global__ void qkv_project(const float *x, const Weight *q, const We
             a=a*cosf(theta)+(warp<2 ? -b : b)*sinf(theta);
         }
         if(row<1024) out[z*1024+row]=a;
-        else kv[pos*1024+row-1024]=a;
+        else {
+#if KV_BITS == 8
+            ((float*)kv)[z*1024+row-1024]=a;
+#elif KV_BITS == 16
+            unsigned short bits;
+            float bounded=fmaxf(-65504.f,fminf(65504.f,a));
+            asm("cvt.rn.f16.f32 %0, %1;" : "=h"(bits) : "f"(bounded));
+            ((unsigned short*)(kv+kv_offset(pos)))[row-1024]=bits;
+#else
+            ((float*)(kv+kv_offset(pos)))[row-1024]=a;
+#endif
+        }
     }
 }
 
 // One block per query head. Eight warps split the causal prefix, including this token.
-extern "C" __global__ void attend(const float *q, const float *kv, int pos, const unsigned *params, float *out) {
+extern "C" __global__ void attend(const float *q, const unsigned char *kv, int pos, const unsigned *params, float *out) {
     if (pos<0) pos=params[1];
     int z=blockIdx.z; q+=z*1024; out+=z*1024; pos+=z;
     __shared__ float scores[4096];
     __shared__ float inv;
     int t=threadIdx.x, h=blockIdx.x, group=(h/2)*64;
     for(int p=t/32; p<=pos; p+=8) {
-        float v=dot(q+h*64,kv+p*1024+group,64);
+        const unsigned char *row=kv+kv_offset(p);
+        int j=t%32;
+        float v=0.f;
+        #pragma unroll
+        for(int i=j;i<64;i+=32) v+=q[h*64+i]*kv_read(row,group+i);
+        v=sum(v);
         if(t%32==0) scores[p]=v/64.f;
     }
     __syncthreads();
@@ -193,7 +244,7 @@ extern "C" __global__ void attend(const float *q, const float *kv, int pos, cons
     }
     __syncthreads();
     float v=0;
-    for(int p=t/64;p<=pos;p+=4) v+=scores[p]*inv*kv[p*1024+512+group+t%64];
+    for(int p=t/64;p<=pos;p+=4) v+=scores[p]*inv*kv_read(kv+kv_offset(p),512+group+t%64);
     partial[t]=v;
     __syncthreads();
     if(t<64) out[h*64+t]=(partial[t]+partial[t+64])+(partial[t+128]+partial[t+192]);

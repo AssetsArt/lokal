@@ -26,6 +26,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("--binary", type=Path, default=Path("target/release/lokal"))
+    parser.add_argument("--kv", action="store_true", help="also compare static and dynamic KV on CUDA")
     args = parser.parse_args()
     exe = args.binary.resolve(strict=True)
     folder = args.model.resolve(strict=True)
@@ -43,8 +44,8 @@ def main():
 
     rows = list(cases())
 
-    def score(inputs, ctx, **settings):
-        out = run("rank-ids", "--ctx", str(ctx), stdin="".join(
+    def score(inputs, ctx, *flags, **settings):
+        out = run("rank-ids", "--ctx", str(ctx), *flags, stdin="".join(
             json.dumps(row) + "\n" for row in inputs
         ), **settings)
         answers = [json.loads(line) for line in out.splitlines()]
@@ -70,6 +71,30 @@ def main():
     if not graph or graph != run("run", *options, LOKAL_NO_GRAPH="1"):
         raise ValueError("captured and uncaptured greedy completions differ")
     print(f"Passed {len(rows)} ranking cases and greedy graph replay")
+
+    if args.kv:
+        # The separator after a one-token option occupies position 4095.
+        full = dict(task="story", prefix=[105, 422] * 2047,
+                    options=[([23], 1), ([24], 1)])
+        # Greedy decoding crosses the first 64-token block boundary.
+        decode = ("--raw", "-t", "0", "-n", "32", "--ctx", "161",
+                  "-p", " the" * 63)
+        for bits in ("32", "16", "8"):
+            fixed = ("--kv-bits", bits)
+            paged = (*fixed, "--kv-dynamic")
+            scores = score(rows + [full], 4096, *fixed)
+            if bits == "32" and scores[:-1] != ref:
+                raise ValueError("explicit FP32 differs from default")
+            if score([full] + rows, 4096, *paged) != scores[-1:] + scores[:-1]:
+                raise ValueError(f"{bits}-bit cache changed scores after a full slot")
+            if score(rows, 161, *paged) != scores[:-1]:
+                raise ValueError(f"{bits}-bit cache changed scores with an uneven slot")
+            expected = run("run", *decode, *fixed)
+            if not expected or run("run", *decode, *paged) != expected or run(
+                "run", *decode, *paged, LOKAL_NO_GRAPH="1"
+            ) != expected:
+                raise ValueError(f"{bits}-bit cache changed greedy outputs")
+            print(f"Passed static vs dynamic {bits}-bit KV, including a full 4096-token slot")
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ use half::f16;
 use safetensors::{Dtype, SafeTensors};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     io::{Cursor, Read},
     path::Path,
 };
@@ -101,21 +102,33 @@ impl Archive {
     }
 }
 
-/// The archive is authenticated, so device offsets below refer to one fixed layout.
+/// Stage one projection at a time so the full archive never overlaps the
+/// packed model in device memory. All transfers and packing use one stream.
 pub struct Packed<'a> {
     tensors: SafeTensors<'a>,
-    bytes: &'a [u8],
+    capacity: usize,
     device: Ptr,
     gain: f32,
 }
 
 impl<'a> Packed<'a> {
     pub fn upload(d: &Cuda, archive: &'a Archive) -> Result<Self> {
-        let bytes = &archive.experts;
+        let tensors = SafeTensors::deserialize(&archive.experts)?;
+        let mut sizes = HashMap::<&str, usize>::new();
+        for name in tensors.names() {
+            let (layer, rest) = name.split_once('.').ok_or("missing layer")?;
+            let (label, _) = rest.split_once('.').ok_or("missing projection")?;
+            let key = &name[..layer.len() + label.len() + 1];
+            *sizes.entry(key).or_default() +=
+                tensors.tensor(name)?.data().len().next_multiple_of(16);
+        }
+        let capacity = sizes.into_values().max().ok_or("empty expert archive")?;
+        let device = d.alloc(capacity)?;
+        d.wait_for_initialization()?;
         Ok(Self {
-            tensors: SafeTensors::deserialize(bytes)?,
-            bytes,
-            device: d.upload(bytes)?,
+            tensors,
+            capacity,
+            device,
             gain: archive.gain,
         })
     }
@@ -135,9 +148,29 @@ impl<'a> Packed<'a> {
         let cols = if label == "gu" { 1024 } else { 512 };
         let key = format!("{layer}.{label}");
         let get = |k: &str| self.tensors.tensor(&format!("{key}.{k}"));
+        let prefix = format!("{key}.");
+        let mut offsets = HashMap::new();
+        let mut used = 0;
+        for name in self.tensors.names() {
+            if let Some(suffix) = name.strip_prefix(&prefix) {
+                let tensor = self.tensors.tensor(name)?;
+                let data = tensor.data();
+                let dst = self.device + used as u64;
+                used += data.len().next_multiple_of(16);
+                if used > self.capacity {
+                    return Err("expert staging buffer too small".into());
+                }
+                if !data.is_empty() {
+                    d.write(dst, data)?;
+                }
+                offsets.insert(suffix, dst);
+            }
+        }
         let addr = |k: &str| -> Result<Ptr> {
-            Ok(self.device
-                + (get(k)?.data().as_ptr() as usize - self.bytes.as_ptr() as usize) as u64)
+            offsets
+                .get(k)
+                .copied()
+                .ok_or_else(|| format!("missing {key}.{k}").into())
         };
         // Each warp consumes four groups of 32 inputs per 128-coefficient block.
         // Preserve every integer. Only the layout changes (trits -> pairs of bits,

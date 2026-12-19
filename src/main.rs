@@ -37,8 +37,9 @@ Usage:
 Options:
   -m, --model REPO|DIR   lokal-n1 name, Hugging Face repo or local folder
       --ctx N            context length in tokens [32768, Granite 4096]
+      --kv-dynamic       Granite: map KV memory in 64-token blocks on demand (requires CUDA VMM)
       --draft REPO|DIR   a DFlash2 drafter for speculative decoding (e.g. incoai/Inkling-2-Mini-DFlash2)
-      --kv-bits N        bits per cached key/value of the full-attention layers: 16, 8 or 4 [16], Granite 32 only
+      --kv-bits N        bits per cached key/value: Inkling 16, 8 or 4 [16], Granite 32, 16 or 8 [32]
                          (4: about 1/4 of the memory per token, e.g. --ctx 1048576 in ~8 GB)
       --effort X         thinking effort: 0-0.99 or none|minimal|low|medium|high|xhigh|max [medium] (serve: for requests without reasoning_effort)
   -t, --temp X           temperature [1.0]  (0 = greedy)
@@ -64,6 +65,7 @@ struct Args {
     draft: Option<String>,
     ctx: Option<usize>,
     kv_bits: Option<usize>,
+    kv_dynamic: bool,
     chunk: usize,
     parallel: usize,
     effort: String,
@@ -88,6 +90,7 @@ fn args() -> Result<Args> {
         draft: None,
         ctx: None,
         kv_bits: None,
+        kv_dynamic: false,
         chunk: 4096, // prompt tokens per step: 4096 reads 4K-8K prompts 4-6% faster than 1024 on an L4 (fuller expert tiles); about 2.4 GB of scratch
         parallel: 0,
         effort: "medium".into(),
@@ -123,6 +126,7 @@ fn args() -> Result<Args> {
             "-m" | "--model" => a.model = v()?,
             "--draft" => a.draft = Some(v()?),
             "--ctx" => a.ctx = Some(v()?.parse()?),
+            "--kv-dynamic" => a.kv_dynamic = true,
             "--kv-bits" => a.kv_bits = Some(v()?.parse()?),
             "--chunk" => a.chunk = v()?.parse()?,
             "--parallel" => a.parallel = v()?.parse()?,
@@ -174,7 +178,7 @@ fn load(a: &Args) -> Result<(Engine, chat::Template)> {
         _ => a.parallel.max(1),
     };
     let draft = a.draft.as_deref().map(hub::resolve).transpose()?;
-    let e = Engine::load(&dir, a.ctx, a.chunk, slots, a.kv_bits, draft)?;
+    let e = Engine::load(&dir, a.ctx, a.chunk, slots, a.kv_bits, a.kv_dynamic, draft)?;
     let tpl = chat::Template::load(&dir, e.format)?;
     let (free, total) = e.model.device().free_memory();
     eprintln!(

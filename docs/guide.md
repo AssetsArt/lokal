@@ -117,11 +117,35 @@ two-bit lanes and three-bit codes to nibbles. The coefficients retain their orig
 The kernel rotates activations using the signed Hadamard transform, then applies each
 selected expert and its low-rank correction separately. The token table and projections
 use BF16 storage only when every FP32 value in those tensors has zero low bits.
-The main arithmetic and all 48 KV planes remain FP32.
+The main arithmetic stays in FP32. All 48 KV planes use FP32 by default.
 
 A single 4,096-position slot needs about 1.45 GB for tensors and scratch buffers, excluding
 CUDA context, graph memory and allocator overhead. The [L4 benchmark](../bench/lokal-n1-granite.md) measured 1.73 GB total device use above idle with one slot.
-Each additional full-length slot needs another 805 MB for its cache.
+Each additional full-length FP32 slot needs another 805 MB for its cache.
+
+### Granite KV memory
+
+These options require a build from this branch. For short requests, start with
+`--kv-dynamic` to keep the full 4,096-token limit and the default numerical precision.
+
+```sh
+./target/release/lokal serve -m lokal-n1-granite --ctx 4096 --parallel 1 --kv-dynamic
+```
+
+On GPUs with CUDA virtual memory support, each slot grows in 64-token blocks, rounded
+to device pages. System One releases its pages after the request. Text generation keeps
+them for a follow-up and releases them when a new conversation replaces the old one.
+At full context the cache occupies as much space as a static cache of the same precision.
+
+| Cache setting | lokal-n1 KV per 4,096-token slot | What changes |
+|---|---:|---|
+| `--kv-bits 32` | 768 MiB | Default precision |
+| `--kv-bits 16` | 384 MiB | Stores keys and values in FP16 |
+| `--kv-bits 8` | 204 MiB | INT8 with an FP32 scale per head, per token, separately for K and V |
+
+These figures cover KV data alone. IBM Base uses half as many planes. Either compressed
+format can change token predictions and close decisions. Cache precision and dynamic
+allocation can be selected independently. Omit `--kv-dynamic` to reserve the full cache at startup.
 
 ### OpenAI Python client
 
@@ -193,8 +217,8 @@ M=lokal-n1-granite
 
 Both Granite variants use plain text completions and a simple Question/Answer format for chat.
 Neither model is instruction-tuned. Use `--raw` or `/v1/completions` to control the exact prefix.
-Images, tools, reasoning effort, draft models and compressed KV caches are unavailable. Granite uses
-FP32 KV, at most 4,096 positions and one slot by default. More slots reserve independent caches with
+Images, tools, reasoning effort and draft models are unavailable. Granite uses
+at most 4,096 positions and one slot by default. More slots have independent caches with
 `--parallel`. Their steps run sequentially. The original model uses 24 cache planes and the recurrent model uses 48.
 
 For exact evaluation inputs, `lokal rank-ids -m "$M"` reads one JSON object per line and
@@ -214,6 +238,7 @@ Both settings retain the compressed experts on lokal-n1 Granite.
 
 To test a local copy of the checkpoint, run the following from the repository root. The check compares synchronized and ordinary loads, FP32 and compact storage, tile
 boundaries, reordered requests and greedy completions with and without graph replay.
+Add `--kv` to the Python check to compare static and dynamic storage at all three precisions.
 
 ```sh
 hf download assetsart/lokal-n1-granite-3.0-1b-a400m --local-dir ./granite-files
@@ -237,7 +262,8 @@ lokal bench -m MODEL [options]          prompt-reading and writing speed
 |---|---|---|
 | `-m, --model REPO\|DIR` | | Built-in name, Hugging Face repo or local folder |
 | `--ctx N` | 32768 (Granite 4096) | context length in tokens |
-| `--kv-bits 16\|8\|4\|32` | 16 (Granite 32 only) | bits per cached key/value (4: about a quarter of the memory) |
+| `--kv-bits N` | 16 (Granite 32) | Inkling supports 16, 8 and 4. Granite supports 32, 16 and 8. |
+| `--kv-dynamic` | off | Allocate Granite KV pages as needed with CUDA virtual memory. |
 | `--draft REPO\|DIR` | | DFlash2 drafter for speculative decoding |
 | `--parallel N` | as many as fit, up to 32 (Granite 1) | conversations written at once |
 | `--effort X` | `medium` | thinking effort: 0-0.99 or `none` `minimal` `low` `medium` `high` `xhigh` `max` (names map to numbers in the model's chat template) |

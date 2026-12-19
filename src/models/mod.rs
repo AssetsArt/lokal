@@ -98,8 +98,10 @@ pub struct Options {
     pub chunk: usize,
     /// conversations held at once (0 = as many as fit)
     pub slots: usize,
-    /// bits per cached key/value of the full-attention layers: 16, 8 or 4
+    /// bits per cached key/value. Supported widths depend on the model.
     pub kv_bits: usize,
+    /// Map Granite cache pages on demand instead of allocating the full context.
+    pub kv_dynamic: bool,
     /// a DFlash2 drafter's folder (speculative decoding)
     pub draft: Option<std::path::PathBuf>,
 }

@@ -1,5 +1,6 @@
 //! IBM Granite 3.0 1B A400M and the lokal-n1 compressed variant.
 mod archive;
+mod kv;
 mod scoring;
 
 use super::{weights::Weights, Arch, Embeds, Model, Options};
@@ -70,8 +71,8 @@ fn validate(c: &serde_json::Value, opt: &Options) -> Result<bool> {
     if research && (c["expert_sha256"] != archive::SHA || c["loop_passes"] != 3) {
         return Err("expected the three-pass lokal-n1 Granite configuration".into());
     }
-    if opt.draft.is_some() || opt.kv_bits != 32 {
-        return Err("Granite uses FP32 KV and has no drafter".into());
+    if opt.draft.is_some() || !matches!(opt.kv_bits, 32 | 16 | 8) {
+        return Err("Granite requires --kv-bits 32, 16 or 8 and has no drafter".into());
     }
     if !(2..=4096).contains(&opt.ctx) || opt.slots > 32 {
         return Err("Granite needs --ctx 2..4096 and at most 32 slots".into());
@@ -104,7 +105,8 @@ struct Granite {
     gates: Ptr,
     ctx: usize,
     slots: usize,
-    kv: Ptr,
+    kv: kv::Cache,
+    kv_stage: Option<Ptr>,
     // Only the cache and output logits persist across calls. One workspace is shared by all slots.
     decode: Option<usize>,
     input_ids: Ptr,
@@ -156,17 +158,19 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
                 .filter(|k| compact_key(k))
                 .all(|k| f.bytes(k).is_ok_and(exact_bf16))
         });
-    let source = if compact {
-        concat!(
-            "#define GRANITE_BF16 1\n",
-            include_str!("nvidia/kernels.cu")
-        )
-    } else {
-        include_str!("nvidia/kernels.cu")
-    };
+    let page = if o.kv_dynamic { d.page() } else { 0 };
+    if o.kv_dynamic && page == 0 {
+        return Err("--kv-dynamic needs CUDA virtual memory (check LOKAL_VMM)".into());
+    }
+    let layout = kv::Layout::new(o.ctx, if research { 48 } else { 24 }, o.kv_bits, page);
+    let mut source = layout.defines();
+    if compact {
+        source.push_str("#define GRANITE_BF16 1\n");
+    }
+    source.push_str(include_str!("nvidia/kernels.cu"));
     let ks = d.kernels(
         "granite",
-        source,
+        &source,
         &[
             "set_token",
             "greedy",
@@ -181,6 +185,7 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
             "granite_norm",
             "project",
             "qkv_project",
+            "quantize_kv",
             "combine",
             "attend",
             "route",
@@ -267,7 +272,12 @@ fn load(dir: &Path, gpu: &Gpu, o: &Options) -> Result<Box<dyn Model>> {
         gates,
         ctx: o.ctx,
         slots,
-        kv: alloc(slots * if research { 48 } else { 24 } * o.ctx * WIDTH)?,
+        kv: kv::Cache::new(d, layout, slots)?,
+        kv_stage: if o.kv_bits == 8 {
+            Some(alloc(TILE * WIDTH)?)
+        } else {
+            None
+        },
         decode: None,
         input_ids: alloc(TILE)?,
         x: alloc(TILE * WIDTH)?,
@@ -384,10 +394,19 @@ impl Granite {
                 .p(l.k)
                 .p(l.v)
                 .p(self.query)
-                .p(kv)
+                .p(self.kv_stage.unwrap_or(kv))
                 .i(pos as i64)
                 .p(self.input_ids),
         )?;
+        if let Some(stage) = self.kv_stage {
+            self.launch(
+                batch,
+                "quantize_kv",
+                2,
+                256,
+                a().p(stage).p(kv).i(pos as i64).p(self.input_ids),
+            )?;
+        }
         self.launch(
             batch,
             "attend",
@@ -512,7 +531,7 @@ impl Granite {
     // All positions in this tile share one sequence. Each layer stores every
     // K/V before launching attention, whose per-row bound enforces causality.
     fn tile(
-        &self,
+        &mut self,
         slot: usize,
         tokens: &[u32],
         pos: usize,
@@ -530,6 +549,7 @@ impl Granite {
         {
             return Err("Granite token, position or slot out of range".into());
         }
+        self.kv.ensure(&self.d, slot, pos + batch)?;
         if batch == 1 && !capture && !all_logits && row == Some(0) {
             if let Some(id) = self.decode {
                 self.launch(
@@ -596,7 +616,7 @@ impl Granite {
                     _ => {}
                 }
             }
-            let kv = self.kv + ((slot * depth + step) * self.ctx * WIDTH * 4) as u64;
+            let kv = self.kv.plane(slot, step);
             // Revisit gates modify the residual before their first layer.
             // Other packed steps can consume the preceding fused RMSNorm.
             let next = if repeated && !matches!(step + 1, 18 | 30 | 48) {
@@ -668,9 +688,9 @@ impl Model for Granite {
     fn eos(&self) -> u32 {
         0
     }
-    // Attention only reads positions through the current one. New prompts overwrite every live row.
-    fn reset(&mut self, _: usize) -> Result<()> {
-        Ok(())
+    // Retain cache across conversation extensions. A new conversation drops its predecessor.
+    fn reset(&mut self, slot: usize) -> Result<()> {
+        self.kv.reset(&self.d, slot)
     }
     fn prefill(&mut self, slot: usize, ids: &[u32], pos: usize, embeds: &[Embeds]) -> Result<()> {
         if !embeds.is_empty() || ids.is_empty() || ids.len() > self.ctx.saturating_sub(pos) {
@@ -726,14 +746,24 @@ impl Model for Granite {
             .read(self.input_ids, bytemuck::cast_slice_mut(&mut ids))?;
         Ok(ids)
     }
-    fn decide(&mut self, slot: usize, state: &[u32], questions: &[crate::decision::Input]) -> Result<Vec<Vec<f32>>> {
+    fn decide(
+        &mut self,
+        slot: usize,
+        state: &[u32],
+        questions: &[crate::decision::Input],
+    ) -> Result<Vec<Vec<f32>>> {
         let ids = state.iter().chain(questions.iter().flat_map(|q| {
-            q.prefix.iter().chain(q.choices.iter().flat_map(|(tokens, _)| tokens.iter()))
+            q.prefix
+                .iter()
+                .chain(q.choices.iter().flat_map(|(tokens, _)| tokens.iter()))
         }));
         if ids.into_iter().any(|&id| id as usize >= VOCAB) {
             return Err("Granite token outside vocabulary".into());
         }
-        self.score_questions(slot, state, questions)
+        // Decisions cannot reuse their branch cache after returning.
+        let result = self.score_questions(slot, state, questions);
+        self.kv.reset(&self.d, slot)?;
+        result
     }
 }
 

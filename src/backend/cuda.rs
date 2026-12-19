@@ -165,6 +165,18 @@ impl Cuda {
                   on_side: std::sync::atomic::AtomicBool::new(false) })
     }
 
+    // Dynamic Granite slots give pages back to the driver on eviction.
+    // Inkling keeps using the recycling pool in Device::unmap.
+    pub fn release_unused_pages(&self) -> crate::Result<()> {
+        let mut v = self.vmm.lock().unwrap();
+        self.ctx.bind_to_thread()?;
+        while let Some(&handle) = v.free.last() {
+            unsafe { sys::cuMemRelease(handle) }.result()?;
+            v.free.pop();
+        }
+        Ok(())
+    }
+
     fn page_prop(ordinal: i32) -> sys::CUmemAllocationProp {
         let mut prop: sys::CUmemAllocationProp = unsafe { std::mem::zeroed() };
         prop.type_ = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;

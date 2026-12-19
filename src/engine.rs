@@ -177,14 +177,15 @@ fn sample(z: &[f32], p: &Params, rng: &mut impl Rng) -> u32 {
 impl Engine {
     /// `slots`: conversations held at once (0 = as many as fit in GPU memory).
     /// `draft`: a DFlash2 drafter's folder (speculative decoding).
-    pub fn load(dir: &std::path::Path, max_ctx: Option<usize>, chunk: usize, slots: usize, kv_bits: Option<usize>,
+    pub fn load(dir: &std::path::Path, max_ctx: Option<usize>, chunk: usize, slots: usize, kv_bits: Option<usize>, kv_dynamic: bool,
                 draft: Option<std::path::PathBuf>) -> crate::Result<Self> {
         let arch = crate::models::arch(dir)?;
         let granite = matches!(arch.format, Format::Granite);
+        if kv_dynamic && !granite { return Err("--kv-dynamic is for Granite only".into()); }
         let max_ctx = max_ctx.unwrap_or(if granite { 4096 } else { 32768 });
         let kv_bits = kv_bits.unwrap_or(if granite { 32 } else { 16 });
         let gpu = crate::backend::open()?;
-        let model = (arch.load)(dir, &gpu, &Options { ctx: max_ctx, chunk, slots, kv_bits, draft })?;
+        let model = (arch.load)(dir, &gpu, &Options { ctx: max_ctx, chunk, slots, kv_bits, kv_dynamic, draft })?;
         let tok = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}"))?;
         let slots = (0..model.slots()).map(|_| Slot::default()).collect();
         Ok(Self { model, format: arch.format, tok, image: arch.image, slots, clock: 0, rng: rand::rngs::StdRng::from_os_rng() })
@@ -323,7 +324,7 @@ impl Engine {
 
     pub fn decide(&mut self, batch: &crate::systemone::Batch) -> crate::Result<Vec<Vec<f32>>> {
         let (slot, _) = self.acquire(&[], &[])?;
-        let result = self.model.decide(slot, &batch.state, &batch.questions);
+        let result = self.with_room(&[slot], |e| e.model.decide(slot, &batch.state, &batch.questions));
         self.release(slot, false);
         result
     }
