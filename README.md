@@ -16,8 +16,9 @@
 | Model | Use it for | Model ID |
 | --- | --- | --- |
 | [Inkling 2 Mini](https://huggingface.co/assetsart/lokal-n1-inkling-2-mini) | Chat, images and tools | `lokal-n1-inkling-2-mini` |
-| [lokal-n1 Granite](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m) | Text completion and decisions | `lokal-n1-granite` |
+| [lokal-n1 Granite](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m) [(research)](docs/research/lokal-n1-moe.pdf) | Text completion and decisions | `lokal-n1-granite` |
 | [IBM Granite Base](https://huggingface.co/ibm-granite/granite-3.0-1b-a400m-base) | Base model for text completion | `ibm-granite/granite-3.0-1b-a400m-base` |
+| Inkling 2 Mini · adaptive low rank [(research)](docs/research/lokal-n1-moe.pdf) | Text generation experiments | Research only, weights unavailable |
 
 **Chat with Inkling** in the terminal. Type `/quit` to exit.
 
@@ -96,4 +97,4 @@ In our test, `answers.metal.noul` was **0.9784**. Values closer to 1 favor yes.
 
 ---
 
-[Granite paper](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m/resolve/main/lokal-n1-granite.pdf) · [Build from source](docs/guide.md#build-from-source) · [Migrating from v0.3.0](docs/guide.md#migrating-from-v030) · [MIT license](LICENSE)
+[MoE research paper](docs/research/lokal-n1-moe.pdf) · [Results](docs/research/) · [Build from source](docs/guide.md#build-from-source) · [Migrating from v0.3.0](docs/guide.md#migrating-from-v030) · [MIT license](LICENSE)

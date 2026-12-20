@@ -1,6 +1,6 @@
 # lokal-n1 Granite and IBM Granite Base
 
-[Research paper](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m/resolve/main/lokal-n1-granite.pdf) · [Generation samples](lokal-n1-granite.csv) · [Memory samples](granite-memory.csv) · [System One samples](granite-systemone.csv)
+[Research paper](../docs/research/lokal-n1-moe.pdf) · [Generation samples](lokal-n1-granite.csv) · [Memory samples](granite-memory.csv) · [System One samples](granite-systemone.csv)
 
 We tested both models with [lokal v0.4.2](https://github.com/AssetsArt/lokal/releases/tag/v0.4.2) on one Colab L4, driver 580.82.07. Both use one slot, a 4,096-token limit, dynamic FP16 KV for text and dynamic FP32 KV for decisions. The original visits 24 layers per token. The compressed model keeps all 768 experts and visits 48 layers by running layers 7–18 three times.
 

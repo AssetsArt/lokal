@@ -1,6 +1,6 @@
 # Benchmarks
 
-[lokal-n1 Granite research paper](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m/resolve/main/lokal-n1-granite.pdf) · [Model card](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m)
+[MoE research paper](../docs/research/lokal-n1-moe.pdf) · [Model card](https://huggingface.co/assetsart/lokal-n1-granite-3.0-1b-a400m)
 
 - [lokal-n1-inkling-2-mini](lokal-n1-inkling-2-mini.md)
 - [Granite dynamic KV memory and latency in v0.4.1](granite-kv.md)
